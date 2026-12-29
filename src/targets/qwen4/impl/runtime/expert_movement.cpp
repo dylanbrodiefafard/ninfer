@@ -1,5 +1,6 @@
 #include "targets/qwen4/impl/runtime/expert_movement.h"
 
+#include "core/expert_record_checksum.h"
 #include "targets/qwen4/impl/runtime/expert_helper_placement.h"
 
 #include <algorithm>

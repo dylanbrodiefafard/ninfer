@@ -1,7 +1,9 @@
 #include "serve/translate.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -11,6 +13,9 @@
 
 namespace ninfer::serve {
 namespace {
+
+// The tokens that open and close a reasoning block; the reasoning cap does not count them.
+constexpr std::uint32_t kReasoningFrameTokens = 2;
 
 std::uint64_t random_seed() {
     static thread_local std::mt19937_64 rng(std::random_device{}());
@@ -137,12 +142,26 @@ ResolvedRequestSemantics resolve_request_semantics(const GenerationRequest& requ
         .enable_thinking   = request.enable_thinking.value_or(server.enable_thinking),
         .reasoning_effort  = std::nullopt,
         .preserve_thinking = request.preserve_thinking.value_or(server.preserve_thinking),
+        .schema_strict_defaulted =
+            server.default_json_schema_strict && request.schema_strict_omitted,
     };
     const auto resolve_budget = [&] {
         if (request.thinking_token_budget && !result.enable_thinking) {
             invalid_prompt_option("thinking token budget requires enabled thinking",
                                   request.thinking_token_budget_param,
                                   "conflicting_template_option");
+        }
+        if (!result.enable_thinking && !capabilities.enable_thinking &&
+            server.thinking_off_budget) {
+            const std::uint32_t budget    = *server.thinking_off_budget;
+            result.enable_thinking        = true;
+            result.reasoning_effort       = ninfer::ReasoningEffort::Low;
+            result.thinking_token_budget  = budget;
+            result.hide_reasoning         = true;
+            result.output_token_allowance = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(std::uint64_t{budget} + kReasoningFrameTokens,
+                                        std::numeric_limits<std::uint32_t>::max()));
+            return result;
         }
         if (result.enable_thinking) {
             result.thinking_token_budget = request.thinking_token_budget_specified
@@ -162,7 +181,7 @@ ResolvedRequestSemantics resolve_request_semantics(const GenerationRequest& requ
     result.enable_thinking = enables_thinking;
 
     if (requested == RequestedReasoningEffort::None) {
-        if (!capabilities.enable_thinking) {
+        if (!capabilities.enable_thinking && !server.thinking_off_budget) {
             invalid_prompt_option("the loaded chat template cannot disable thinking",
                                   request.reasoning_effort_param, "reasoning_effort_not_supported");
         }
@@ -260,6 +279,9 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.tool_jsons            = prompt_tool_jsons(request);
     input.options.tool_choice           = prompt_tool_choice(request.tool_choice);
     input.options.output_constraint     = request.output_constraint;
+    if (semantics.schema_strict_defaulted) {
+        input.options.output_constraint.value().strict = true;
+    }
     apply_leading_system_prepend(input.messages, system_prepend);
     return input;
 }
@@ -268,9 +290,11 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
                                           const ServeOptions& server,
                                           const ResolvedRequestSemantics& semantics) {
     ninfer::RequestOptions options;
-    options.execution.requested_output_tokens    = static_cast<std::uint32_t>(request.max_tokens);
-    options.execution.allow_prefix_reuse         = server.allow_prefix_reuse;
-    options.execution.cache_write                = request.cache_write;
+    options.execution.requested_output_tokens = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        static_cast<std::uint64_t>(request.max_tokens) + semantics.output_token_allowance,
+        std::numeric_limits<std::uint32_t>::max()));
+    options.execution.allow_prefix_reuse      = server.allow_prefix_reuse;
+    options.execution.cache_write             = request.cache_write;
     options.execution.capture_context_checkpoint = request.capture_context_checkpoint;
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.thinking_token_budget   = semantics.thinking_token_budget;

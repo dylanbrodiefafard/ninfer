@@ -76,25 +76,32 @@ std::int32_t KvExtents::lendable_extents() const noexcept {
     return count;
 }
 
-void KvExtents::make_room(std::uint32_t pages, ExpertResidency& experts) {
-    for (std::size_t x = 0; x < lent_.size() && pool_.free_pages() < pages; ++x) {
-        if (lent_[x]) { continue; }
-        experts.borrow_copy_slots(static_cast<std::int32_t>(x) * slots_per_extent_,
-                                  slots_per_extent_, stream_);
+void KvExtents::make_room(std::uint32_t pages, RoutedExpertStore& experts) {
+    std::vector<std::int32_t> taken;
+    for (std::size_t x = 0; x < lent_.size(); ++x) {
+        const std::uint64_t free = pool_.free_pages() + std::uint64_t{kExtentPages} * taken.size();
+        if (free >= pages) { break; }
+        if (!lent_[x]) { taken.push_back(static_cast<std::int32_t>(x)); }
+    }
+    if (taken.empty()) { return; }
+    experts.reclaim(taken, stream_);
+    for (const std::int32_t extent : taken) {
+        const auto x = static_cast<std::size_t>(extent);
         pool_.restore_pages(extent_first_page(x), kExtentPages);
         lent_[x] = true;
     }
 }
 
-void KvExtents::give_back(ExpertResidency& experts) {
+void KvExtents::give_back(RoutedExpertStore& experts) {
+    std::vector<std::int32_t> returned;
     // Lending x withholds E free pages, so at least E stay free while 2 E are free before it.
     for (std::size_t x = lent_.size(); x-- > 0 && pool_.free_pages() >= 2 * kExtentPages;) {
         if (!lent_[x] || !pool_.pages_free(extent_first_page(x), kExtentPages)) { continue; }
         pool_.withhold_pages(extent_first_page(x), kExtentPages);
-        experts.return_copy_slots(static_cast<std::int32_t>(x) * slots_per_extent_,
-                                  slots_per_extent_);
+        returned.push_back(static_cast<std::int32_t>(x));
         lent_[x] = false;
     }
+    if (!returned.empty()) { experts.return_extents(returned, stream_); }
 }
 
 void KvExtents::record_tier_copy(cudaEvent_t done) const {

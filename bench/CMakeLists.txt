@@ -29,6 +29,7 @@ ninfer_add_op_bench(ninfer_gdn_gating_proj_bench SOURCES ops/gdn_gating_proj_ben
 ninfer_add_op_bench(ninfer_gated_delta_net_bench SOURCES ops/gated_delta_net_bench.cu)
 ninfer_add_op_bench(ninfer_gdn_replay_bench SOURCES ops/gdn_replay_bench.cu)
 ninfer_add_op_bench(ninfer_rope_bench SOURCES ops/rope_bench.cu)
+ninfer_add_op_bench(ninfer_rescore_logits_bench SOURCES ops/rescore_logits_bench.cpp)
 ninfer_add_op_bench(ninfer_add_bias_bench SOURCES ops/add_bias_bench.cu)
 ninfer_add_op_bench(ninfer_gelu_bench SOURCES ops/gelu_bench.cu)
 ninfer_add_op_bench(ninfer_layer_norm_bench SOURCES ops/layer_norm_bench.cu)
@@ -109,6 +110,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_executable(ninfer_moe_helper_experts_bench ops/r9700/moe_helper_experts_bench.hip)
   ninfer_hip_target(ninfer_moe_helper_experts_bench)
   target_link_libraries(ninfer_moe_helper_experts_bench PRIVATE ninfer_hip_ops)
+
+  add_executable(ninfer_moe_helper_nano_bench ops/r9700/moe_helper_nano_bench.hip)
+  ninfer_hip_target(ninfer_moe_helper_nano_bench)
+  target_link_libraries(ninfer_moe_helper_nano_bench PRIVATE ninfer_hip_ops ninfer_hip_core)
 
   # Hardware calibration probe of the expert mailbox's host <-> R9700 copies, not an Op bench.
   add_executable(ninfer_expert_helper_link_probe ${PROJECT_SOURCE_DIR}/tools/expert_helper_link_probe.hip)

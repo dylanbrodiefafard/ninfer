@@ -26,7 +26,9 @@ runtime, operator, and qualification documents.
 
 - One NVIDIA primary GPU, single resident model instance; Flash-Next alone may select one
   gfx1201 expert-compute helper at startup (not a general ROCm port or multi-GPU Engine);
-- `max_concurrency=C` is fixed at startup, and `C=1..12` is supported;
+- `max_concurrency=C` is fixed at startup: `C=1..24` on Mistral 5 Nano, `C=1..12` on the Qwen
+  targets. The scheduler carries twenty-four (`kMaximumConcurrency`) and each target checks its own
+  limit;
 - `0..C` admitted requests at run time;
 - Text and image/video prompts (text only for qwen3.8-flash-next, §1.4);
 - ordinary decoding and engine-wide speculative decoding;
@@ -46,7 +48,10 @@ scheduler policy. Helper-enabled numerical/lifecycle qualification remains pendi
 Startup concurrency determines the lane pool, replay/history capacity, graph frontier, and
 per-row metadata. Compact batch rows are transient: physical state-slot identities survive
 batch growth, cancellation, and compaction. FIFO admission and one packed decode batch per
-round boundary apply through C12.
+round boundary apply at every C. The row counts below are those of the Qwen targets; Mistral 5 Nano
+runs up to twenty-four rows and at most 48 packed columns (`kMaxRoundColumns`), so a round of more than
+twelve rows drafts at most two tokens and one of more than sixteen at most one. Wider rounds would read the MXFP8 weights twice and store
+the routed-expert contributions as BF16 instead of FP32. It runs without CUDA Graphs.
 
 Ordinary decode has at most twelve rows. DFlash chain verification packs B sequences of width W
 into T=B×W columns: K7 uses W8 and reaches T96; explicit W16 reaches T192. The target aggregate
@@ -333,6 +338,23 @@ token. Retry queue entries are bounded by admitted slots and checked against cur
 ownership. Other lanes still decode outside the exclusive retry prefill; a resident-miss
 host restore holds its lane in copy-hold like an admission, so they keep decoding while the
 RAM or disk image copies, and a failed host restore cold-prefills the same lane.
+
+A frontend whose format has no place for a recovery notice (`Frontend::can_continue_generation`:
+Mistral v15) gets loop cuts (`runtime/contract/short_loop.h`, and the 256-token rule for long loops)
+in place of clean retries. A cut uses the retry queue and its funding path but is not an attempt:
+the continuation prompt is the admitted prompt plus the attempt's kept tokens, and
+`continue_generation` replays those tokens through a fresh output session, so parser, grammar and
+stop state match a run that never looped. The prompt's checkpoint stays at the end of the admitted
+prompt, where the next turn and a later cut resume. Kept tokens move from the output reservation
+into the prompt and dropped tokens stay charged, so the continuation never exceeds the admitted
+completion envelope. The excluded token enters the plan's suppression list and therefore binds only
+the sample of the continuation's prefill, whatever the draft depth. Sampling is keyed by seed and
+position, and a continuation samples again at positions where the loop was drawn, so each cut
+advances the request's seed by one. Until the continuation is funded the lane keeps its settled
+attempt, so a cancellation at a round boundary retains it; one seen while the continuation is being
+started releases the lane, as for a retry. Reasoning withheld by the guard belongs to the request and is
+released before any other publication. The request's service projection is raised to that of a fresh
+request with the remaining allowance.
 
 Calls remain unpublished until recovery accepts the terminal result. Already streamed prose
 and reasoning cannot be retracted. All generated attempts consume the original token budget;
@@ -864,6 +886,11 @@ that round completes, the next membership establishes a new budget from the free
 When there is no decode-ready request, no progress debt is needed, and the Scheduler can keep
 processing finite pending snapshots.
 
+A target that overlaps prefill (Section 7.3) keeps bursts of short prompts shorter: a prompt whose last
+step ran Exclusive ends the burst, so one `DecodeRound` runs before the next admission. The other
+rows waited for that step, and a first token that is only a reasoning marker shows the client nothing
+until the round after it.
+
 One admission attempt successfully admits at most one request. Cleanup of cancellation, timeout, and
 permanent-invalid entries does not count as admission; the Scheduler may continue looking for a new
 head/candidate in the same frozen pending snapshot, but a candidate that fails under the same resource
@@ -1198,9 +1225,12 @@ KV-pressure planning releases no retained lane, and secures the recipient's larg
 when donors or its eligible victims could fund at least its smallest grant. VRAM retained physical state stays on its
 original lane, and the Planner selects the largest legal reuse among the free lanes. Ordinary consuming hits do not copy or migrate GPU page mappings; disposable forks
 copy payloads into independently owned mappings. Equal reuse prefers a free lane with no retained
-bundle; among equal-reuse dirty free lanes disposable state precedes ordinary state, then it covers the least-recently-admitted retained chat
-(monotonic occupy tick assigned after the first non-throwing `advance_prefill` in
-`start_prefill_lane`), then lowest lane index. An
+bundle; among equal-reuse dirty free lanes disposable state precedes ordinary state, then it covers the retained chat that has been idle longest
+(a monotonic idle tick assigned each time a lane becomes retained: when its request finishes or a
+cancelled prefill reverts to its checkpoint, when shutdown retains a running lane, and when a host
+restore lands ahead of its request; a request's start time and a fork that only reads the lane do not
+change it), then lowest lane index. A chat that is
+between two turns therefore outlasts one whose last turn ended earlier, however long those turns ran. An
 optional host-RAM second tier snapshots a completed
 bundle into pinned host memory at the admission site that is about to destroy it. A later hit
 restores the full SequenceState onto the chosen free lane and then uses the same prefix-reuse
@@ -1237,6 +1267,14 @@ the policy pushes its wake-up out by one second instead of spinning (a lane beco
 active clears that push); any later boundary where the condition holds evicts the oldest expired
 lane. A lane already in its capture phase is processed first and closes regardless of the
 condition.
+
+An expert floor (`--kv-expert-floor`, on by default for mistral5-nano with an expert helper) keeps a
+minimum of extents for the expert cache. While fewer are lendable, every idle lane but the most
+recent expires after `--kv-idle-floor-timeout`, longest idle first and whatever the demand. While the
+floor is met, a lane whose last reply ended with a tool call expires after `--kv-idle-timeout-tool`
+and every other one after `--kv-idle-timeout`. The executor learns the ending only after the lane was
+retained, so `complete_success` reports it separately, which changes neither the idle time nor the
+recency, and a fork of the lane keeps it. Failed captures wait `--kv-idle-timeout` in every case.
 
 At each safe scheduler boundary, expiry migrates an ordinary original through the complete-state
 RAM preservation path, bypassing preserve-off rewrite cutting, or releases disposable idle state.
@@ -1282,8 +1320,8 @@ returns a request-local overload; temporary active/copy/reclaim pressure queues 
 
 False requests suppress future-reuse captures while retaining required execution transaction
 state. Their valid terminal state carries disposable retention. Empty eligible lanes are preferred;
-among retained victims disposable state precedes ordinary state, then admission recency and lane
-index decide. Apply the same order to destination replacement and shared-page reclamation.
+among retained victims disposable state precedes ordinary state, then the time idle (longest
+first, §6.4) and lane index decide. Apply the same order to destination replacement and shared-page reclamation.
 All capture entry points and both shutdown passes reject disposable persistence. A later true
 continuation sets ordinary retention for its resulting state.
 
@@ -1403,8 +1441,8 @@ occupancy looks low.
 The planner picks the larger `reusable_prompt_tokens` between VRAM and RAM; equal reuse keeps
 VRAM. VRAM `FullReset` and RAM restore both prefer a free lane with no retained bundle and cover a
 dirty lane only when no empty lane is feasible. Among those equal-reuse dirty lanes, the victim is
-disposable before ordinary retention, then the least-recently-admitted bundle and lowest lane
-index. Flash-Next orders ordinary retention by release cost before recency: a continuation shorter
+disposable before ordinary retention, then the bundle that has been idle longest (the smallest idle
+tick) and lowest lane index. The paged-Program identities order ordinary retention by release cost before idle time: a continuation shorter
 than one 16,384-token super-chunk (title, tag and other side requests) first, then one already
 durable on disk, then the rest, and last one whose direct disk spill failed. Page-reclaim eviction of other free retained lanes uses the same order and never captures the selected lane twice.
 The admitted `RequestPlan` is the winner: RAM pass 1 keeps `evict_retained=false` even if the
@@ -1557,6 +1595,9 @@ else if a prefill owner exists:
         if the target can mix the owner's next chunk into DFlash verification:
             run mixed_forward_rounds - 1 ordinary DecodeRounds, then one DecodeRound
             containing the owner's next Shared-pace chunk
+        else if the target overlaps prefill (mistral5-nano with an expert helper):
+            run ordinary DecodeRounds until mixed_forward_rounds have run since the last chunk
+            started; start the next chunk and run DecodeRounds beside it until it has finished
         else:
             run mixed_forward_rounds ordinary DecodeRounds, then the next Shared-pace chunk
     else:
@@ -1571,6 +1612,15 @@ else:
     remain idle
 ```
 
+An overlapping chunk is open from the call that starts it (`PrefillStepResult::in_progress`) to the
+call that finds it finished. While it is open the executor only runs decode rounds: interruption,
+admission and recovery wait for its end, and a cancellation of its owner takes effect there. When
+the last decoding peer leaves, the executor waits for the chunk. Aborting or reverting the owner,
+and growing a lane by more KV pages than are free, waits for the open chunk first; other growth and
+releasing another lane's pages do not. Rounds beside a chunk do not train the draft picker's round-time model
+(`AdaptiveTimingSample::PrefillOverlap`). The Program runs the chunk on a second Forward with its
+own streams, workspace and host thread; the expert copies the chunk reads stay pinned in the cache.
+
 With prefill-first pacing (`mixed_forward = 0`, or every remaining suffix below the threshold),
 three cold startup requests follow:
 
@@ -1579,7 +1629,8 @@ Prefill[A, all chunks] -> Prefill[B, all chunks] -> Prefill[C, all chunks]
 -> DecodeRound[A,B,C] -> DecodeRound[A,B,C] -> ...
 ```
 
-When A is already decode-ready, B/C are also pending, and lanes/resources/budget are available, C is admitted immediately after B's complete prefill;
+When A is already decode-ready, B/C are also pending, and lanes/resources/budget are available, C is admitted immediately after B's complete prefill
+(on a target that overlaps prefill, after B's Exclusive prefill and one `DecodeRound`);
 `DecodeRound[A,B,C]` runs only after both B and C are decode-ready. If B reaches a token terminal during prefill, its bind still consumes
 budget, and continuing ingress cannot skip the mandatory donor decode.
 

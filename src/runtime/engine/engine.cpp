@@ -26,6 +26,7 @@ namespace {
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
                                                         SamplingMode mode, RequestOptions options) {
     runtime::ResolvedRequestOptions resolved;
+    resolved.observation_id = options.observation_id;
     resolved.execution.sampling =
         runtime::resolve_sampling(defaults, mode, options.execution.sampling);
     resolved.execution.requested_output_tokens    = options.execution.requested_output_tokens;
@@ -42,7 +43,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 }
 
 EngineOptions checked_startup_options(EngineOptions options) {
-    targets::validate_expert_helper_build(options.expert_helper_pci);
+    options.expert_helper_pci = targets::resolve_expert_helper_pci(options.expert_helper_pci);
+    targets::prepare_cuda_environment(options);
     return options;
 }
 
@@ -445,6 +447,25 @@ bool Engine::available() const { return impl_ != nullptr && impl_->available(); 
 RuntimeStats Engine::runtime_stats() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return impl_->visit([](const auto&, auto& executor) { return executor.runtime_stats(); });
+}
+
+PrefillChunkUpdate Engine::set_prefill_chunk(std::uint32_t tokens) {
+    return impl_->visit(
+        [tokens](const auto&, auto& executor) { return executor.set_prefill_chunk(tokens); });
+}
+
+std::uint32_t Engine::effective_prefill_chunk() const {
+    return impl_->visit(
+        [](const auto&, auto& executor) { return executor.effective_prefill_chunk(); });
+}
+
+std::vector<PrefillStepObservation> Engine::take_prefill_steps() {
+    return impl_->visit([](const auto&, auto& executor) { return executor.take_prefill_steps(); });
+}
+
+ServingLatency Engine::take_serving_latency() {
+    return impl_->visit(
+        [](const auto&, auto& executor) { return executor.take_serving_latency(); });
 }
 
 void Engine::reset_memory_peaks() noexcept {

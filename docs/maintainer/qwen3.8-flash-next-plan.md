@@ -313,8 +313,8 @@ suffix prefill restores a complete saved frontier; cancellation after decode ret
 input but never the unaccepted sampled output.
 
 On completion the lane releases growth reservation and retains only mapped prefix pages. Shared
-pool pressure and lane replacement prefer empty lanes, then disposable retention, then the least
-recently admitted ordinary lane. `cache_write: false` forks pages and continuation into independent
+pool pressure and lane replacement prefer empty lanes, then disposable retention, then the ordinary
+lane that has been idle longest. `cache_write: false` forks pages and continuation into independent
 allocations without consuming its source, captures no new checkpoints and cannot persist itself.
 With RAM off, an original that cannot coexist with its fork causes bounded overload.
 

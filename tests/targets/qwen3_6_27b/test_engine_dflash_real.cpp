@@ -22,7 +22,7 @@
 
 namespace {
 
-constexpr std::size_t kIsolationRequests = ninfer::kMaximumConcurrency;
+constexpr std::size_t kIsolationRequests = 12;
 using IsolationTokens = std::array<std::vector<ninfer::TokenId>, kIsolationRequests>;
 
 ninfer::EngineOptions base_engine_options(const char* artifact) {

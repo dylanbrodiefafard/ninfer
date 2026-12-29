@@ -89,10 +89,10 @@ void check_log(const std::filesystem::path& path) {
                                                            .link_5090_mb = 4.0};
     const std::vector<SpeculationLogRecord> too_many(SpeculationLogQueue::capacity + 1, round);
     {
-        SpeculationLog log(path);
+        SpeculationLog log(path, "speculation log");
         bool rejected = false;
         try {
-            const SpeculationLog competing_writer(path);
+            const SpeculationLog competing_writer(path, "speculation log");
         } catch (const std::system_error&) { rejected = true; }
         check(rejected, "a second writer acquired the same path");
         log.submit(too_many);
@@ -101,7 +101,7 @@ void check_log(const std::filesystem::path& path) {
         log.submit(batch);
     }
     {
-        SpeculationLog restarted(path);
+        SpeculationLog restarted(path, "speculation log");
         restarted.submit(std::span(&request, 1));
     }
     std::ifstream input(path);
@@ -172,7 +172,7 @@ void check_rejects_non_regular(const std::filesystem::path& directory,
     check(::mkfifo(fifo.c_str(), 0600) == 0, "cannot create test FIFO");
     bool rejected = false;
     try {
-        const SpeculationLog log(fifo);
+        const SpeculationLog log(fifo, "speculation log");
     } catch (const std::invalid_argument&) { rejected = true; }
     check(rejected, "a FIFO was accepted as the log path");
 
@@ -180,7 +180,7 @@ void check_rejects_non_regular(const std::filesystem::path& directory,
     std::filesystem::create_symlink(regular, link);
     rejected = false;
     try {
-        const SpeculationLog log(link);
+        const SpeculationLog log(link, "speculation log");
     } catch (const std::system_error& error) { rejected = error.code().value() == ELOOP; }
     check(rejected, "a symlinked log path was followed");
     check(std::filesystem::file_size(regular) == 0, "a rejected open wrote to the target");

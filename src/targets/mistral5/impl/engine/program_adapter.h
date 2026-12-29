@@ -17,10 +17,13 @@
 #include "targets/qwen3_6/impl/runtime/kv_disk_format.h"
 
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <numeric>
 #include <optional>
 #include <string>
+#include <tuple>
 
 #define NINFER_PAGED_PROGRAM_LEAF_NS NINFER_MISTRAL5_LEAF_NS
 
@@ -40,10 +43,27 @@ inline constexpr std::int32_t kPageTokens = ops::kDsaPageTokens;
     } else {
         out.kv_capacity_headroom_bytes = options.kv_capacity.automatic_headroom_bytes;
     }
-    out.prefill_chunk_tokens = static_cast<std::int32_t>(options.prefill_chunk);
+    out.prefill_chunk_tokens  = static_cast<std::int32_t>(options.prefill_chunk);
+    out.observe_serving       = options.observe_serving;
+    out.observe_prefill_waits = options.observe_prefill_steps;
     if (options.expert_ram_capacity_bytes) {
         out.expert_host_bytes = static_cast<std::size_t>(*options.expert_ram_capacity_bytes);
     }
+    out.expert_helper_pci = options.expert_helper_pci;
+    out.expert_helper_dispatch =
+        options.expert_helper_dispatch.value_or(ExpertHelperDispatch::Serial);
+    out.expert_helper_return = options.expert_helper_return;
+    out.routed_prepare       = options.routed_prepare;
+    // Only a shared step beside another request can overlap (ConcurrentExecutor's pace).
+    out.overlap_prefill =
+        options.prefill_overlap && options.mixed_forward != 0 && options.max_concurrency > 1;
+    out.overlap_prefill_sms        = options.prefill_overlap_sms;
+    out.helper_prefill_yields      = options.prefill_helper_yields;
+    out.expert_counts_path         = options.expert_counts_path;
+    out.expert_counts_history_path = options.expert_counts_history_path;
+    out.mirror_any_expert          = options.expert_mirror_any;
+    out.output_head                = options.output_head;
+    out.pinned_chat_bytes          = options.kv_ram_capacity_bytes;
     // The package bounds draft_tokens by kMaxDrafts; 0 with --spec mtp drafts the full depth.
     if (options.speculative.backend == SpeculativeBackend::Mtp) {
         out.draft_tokens = options.speculative.draft_tokens == 0
@@ -76,12 +96,48 @@ inline constexpr std::int32_t kPageTokens = ops::kDsaPageTokens;
 inline void log_program_startup(const Program& program, const ProgramOptions& options,
                                 bool idle_eviction, std::int64_t headroom_tokens,
                                 std::int64_t headroom_extents) {
-    const ExpertResidency& experts = program.experts();
-    std::clog << "mistral5 routed experts: " << experts.vram_slots() << " VRAM slots ("
-              << ExpertResidency::kSpareSlots << " spares), " << experts.host_slots()
-              << " pinned host slots of " << ExpertResidency::kRecords << " records, "
-              << experts.copy_slots() << " copy slots in " << program.extents().extents()
-              << " KV extents of " << program.extents().extent_pages() * kPageTokens << " tokens\n";
+    std::clog << "mistral5 routed experts: ";
+    if (const mistral5::ExpertPlacement* placement = program.expert_placement()) {
+        const auto homes = [placement](mistral5::ExpertHome home) {
+            return std::ranges::count(placement->home, home);
+        };
+        std::clog << homes(mistral5::ExpertHome::Primary) << " at home on the RTX 5090, ";
+        for (std::size_t h = 0; h < program.helper_count(); ++h) {
+            std::clog << homes(helper_home(h)) << " on helper " << h << ", ";
+        }
+        std::clog << homes(mistral5::ExpertHome::Host) << " in host memory with "
+                  << std::ranges::count(placement->host_copy, true) << " helper copies; "
+                  << program.extents().extents() << " cache extents of "
+                  << program.extents().slots_per_extent() << " slots and ";
+    } else {
+        const ExpertResidency& experts = program.experts();
+        std::clog << experts.vram_slots() << " VRAM slots (" << ExpertResidency::kSpareSlots
+                  << " spares), " << experts.host_slots() << " pinned host slots of "
+                  << ExpertResidency::kRecords << " records, " << experts.copy_slots()
+                  << " copy slots in " << program.extents().extents() << " KV extents of ";
+    }
+    std::clog << program.extents().extent_pages() * kPageTokens << " tokens\n";
+    if (const ExpertCountsFile* counts = program.expert_counts()) {
+        std::clog << "mistral5 expert counts: " << options.expert_counts_path;
+        if (!counts->usable()) {
+            std::clog << " IGNORED: it is not a counts file of this model. The experts are placed "
+                         "by the compiled counts, and the file is not written\n";
+        } else {
+            const auto stored = counts->stored();
+            std::clog << " with "
+                      << std::reduce(stored.begin(), stored.end()) /
+                             static_cast<std::uint64_t>(Geometry::moe_blocks * Geometry::moe.top_k)
+                      << " columns of own traffic\n";
+        }
+    }
+    if (options.mirror_any_expert) {
+        std::clog << "mistral5 expert mirrors: of any helper-owned expert\n";
+    }
+    if (!options.expert_counts_history_path.empty()) {
+        std::clog << "mistral5 expert counts history: " << options.expert_counts_history_path
+                  << ", a record every " << Program::kHistoryInterval.count()
+                  << " minutes with decode rounds\n";
+    }
     if (options.draft_tokens > 0) {
         std::clog << "mistral5 MTP drafter: "
                   << (options.draft_selection == DraftSelection::Adaptive ? "adaptive K0-"
@@ -97,12 +153,14 @@ inline void log_program_startup(const Program& program, const ProgramOptions& op
 
 // The continuation depends on the artifact, the DSA pool layout and the image size, which the
 // shared fingerprint already binds, and with the MTP drafter on the byte layout of its drafting
-// evidence, which a padded image size could hide.
+// evidence, which a padded image size could hide, and on the head that its tail logits come from.
 inline void complete_disk_fingerprint(qwen3_6::detail::DiskFingerprint& fingerprint,
                                       const EngineOptions& options,
                                       const ProgramOptions& /*program_options*/) {
     if (options.speculative.backend == SpeculativeBackend::Mtp) {
-        fingerprint.snapshot_version = kMtpEvidenceVersion;
+        fingerprint.snapshot_version =
+            kMtpEvidenceVersion |
+            (options.output_head == OutputHead::Mxfp8Rescore ? kRescoredTailVersionBit : 0U);
     }
 }
 
@@ -133,27 +191,44 @@ inline void log_program_request(Program& program, std::uint64_t request,
 // The residency's lookups by traffic class, its file reads and its current slots.
 [[nodiscard]] inline std::optional<RoutedExpertStats>
 routed_expert_stats(const Program& program) noexcept {
-    const ExpertResidency& experts    = program.experts();
-    const ExpertResidencyStats& stats = experts.stats();
-    const auto lookups                = [](const ExpertLookupStats& in) {
+    const ExpertResidencyStats stats = program.expert_stats();
+    const auto lookups               = [](const ExpertLookupStats& in) {
         return RoutedExpertLookups{.vram_hits    = in.vram_hits,
                                    .copy_hits    = in.copy_hits,
                                    .promotions   = in.promotions,
                                    .mapped_reads = in.mapped_reads};
     };
-    return RoutedExpertStats{
-        .decode            = lookups(stats.decode),
-        .prefill           = lookups(stats.prefill),
-        .decode_evictions  = stats.decode_evictions,
-        .file_reads        = stats.file_reads,
-        .file_read_seconds = stats.file_seconds,
-        .record_bytes      = ExpertResidency::kRecordBytes,
-        .records           = static_cast<std::uint32_t>(ExpertResidency::kRecords),
-        .vram_slots        = static_cast<std::uint32_t>(experts.vram_slots()),
-        .spare_slots       = static_cast<std::uint32_t>(ExpertResidency::kSpareSlots),
-        .host_slots        = static_cast<std::uint32_t>(experts.host_slots()),
-        .copy_slots        = static_cast<std::uint32_t>(experts.held_copy_slots()),
+    RoutedExpertStats out{
+        .decode                    = lookups(stats.decode),
+        .prefill                   = lookups(stats.prefill),
+        .decode_evictions          = stats.decode_evictions,
+        .file_reads                = stats.file_reads,
+        .file_read_seconds         = stats.file_seconds,
+        .record_bytes              = ExpertResidency::kRecordBytes,
+        .records                   = static_cast<std::uint32_t>(ExpertResidency::kRecords),
+        .concurrent_receive_rounds = program.concurrent_receive_rounds(),
     };
+    static_assert(kMaxExpertHelpers == std::tuple_size_v<HelperQueueEvictionStats>);
+    for (std::size_t h = 0; h < program.helper_count(); ++h) {
+        if (const auto evictions = program.helper_queue_evictions(h)) {
+            out.helper_queue_evictions[h] =
+                HelperQueueEvictions{.userptr = evictions->userptr, .other = evictions->other};
+        }
+    }
+    const ProgramMemory memory = program.memory();
+    out.vram_slots =
+        static_cast<std::uint32_t>(memory.resident_expert_bytes / ExpertResidency::kRecordBytes);
+    out.host_slots =
+        static_cast<std::uint32_t>(memory.tail_expert_bytes / ExpertResidency::kRecordBytes);
+    if (program.expert_cache() == nullptr) {
+        const ExpertResidency& experts = program.experts();
+        out.spare_slots                = static_cast<std::uint32_t>(ExpertResidency::kSpareSlots);
+        out.copy_slots                 = static_cast<std::uint32_t>(experts.held_copy_slots());
+    } else {
+        out.copy_slots = static_cast<std::uint32_t>(program.extents().lendable_extents() *
+                                                    program.extents().slots_per_extent());
+    }
+    return out;
 }
 
 // The routed-expert records read from the artifact on demand.

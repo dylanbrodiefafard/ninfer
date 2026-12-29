@@ -716,6 +716,45 @@ void test_spiky_timing() {
     expect(reference_share < 0.03, "isolated slow rounds rarely trigger K0 reference checks");
 }
 
+// One round stretched by a pause of the helper's queues or by a disk, reported as clean, at every
+// eighth of 64 consecutive positions. The pause stands for one duration, not for a slower arm:
+// over the next 1,024 rounds the controller keeps the pace of the same run without it.
+void test_paused_round() {
+    constexpr std::array<double, 3> kHops{0.67, 0.58, 0.50};
+    constexpr std::uint64_t kSettled = 1000, kAfter = 1024;
+    for (const std::uint32_t c : {1U, 4U, 12U}) {
+        for (const double pause : {5.0, 90.0}) {
+            double ratio            = 0.0;
+            std::uint32_t scenarios = 0;
+            for (std::uint64_t seed = 0; seed < kClosedLoopSeeds; ++seed) {
+                for (std::uint64_t at = kSettled; at < kSettled + 64; at += 8) {
+                    const auto rate = [&](double extra) {
+                        const World world{
+                            .seconds =
+                                [&](std::uint32_t k, std::uint32_t rows, std::uint64_t round) {
+                                    const double ms = 5.5 + 0.35 * rows + (k > 0 ? 0.6 : 0.0) +
+                                                      (0.35 + 0.20 * rows) * k;
+                                    return ms * 1e-3 + (round == at ? extra : 0.0);
+                                },
+                            .accept = [&](std::uint32_t hop, std::uint32_t,
+                                          std::uint64_t) { return kHops[hop - 1]; },
+                            .noise  = 0.04};
+                        Loop loop(3, c, 21 + 101 * seed);
+                        Run run;
+                        loop.run(world, c, at + 1 + kAfter, run);
+                        return window_rate(run, kAfter);
+                    };
+                    ratio += rate(pause) / rate(0.0);
+                    ++scenarios;
+                }
+            }
+            expect(ratio / scenarios >= 0.975, "one paused round does not mislead C" +
+                                                   std::to_string(c) + " (" +
+                                                   std::to_string(ratio / scenarios) + ")");
+        }
+    }
+}
+
 // One row driven directly at a chosen frontier and membership, every draft accepted or rejected,
 // with a noise-free round time per arm.
 class Probe {
@@ -967,6 +1006,7 @@ int main() {
     test_k0_recovery();
     test_crossover();
     test_spiky_timing();
+    test_paused_round();
     test_overpriced_k1_under_k0();
     test_shared_level();
     test_cold_choice();

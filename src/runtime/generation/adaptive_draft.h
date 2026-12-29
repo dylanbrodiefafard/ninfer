@@ -666,7 +666,7 @@ inline void adaptive_seed_time(AdaptiveRoundTimeState& table, std::uint32_t arm,
     return next;
 }
 
-enum class AdaptiveTimingSample : std::uint8_t { Clean, KvCopyOverlap };
+enum class AdaptiveTimingSample : std::uint8_t { Clean, KvCopyOverlap, PrefillOverlap };
 
 // Only clean replays fit the round-time model. Keep arm 0 eligible: against the batch's own
 // line its replay can also measure the cost of the drafter pass.
@@ -674,7 +674,7 @@ inline void adaptive_observe_round_time(AdaptiveRoundTimeModel& model, std::uint
                                         std::uint32_t arm, float seconds,
                                         std::uint32_t length_tokens,
                                         AdaptiveTimingSample sample = AdaptiveTimingSample::Clean) {
-    if (sample == AdaptiveTimingSample::KvCopyOverlap || rows == 0 || rows > kMaximumConcurrency ||
+    if (sample != AdaptiveTimingSample::Clean || rows == 0 || rows > kMaximumConcurrency ||
         arm >= kAdaptiveTBins || !(seconds > 0.0f)) {
         return;
     }

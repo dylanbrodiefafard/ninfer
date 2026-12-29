@@ -38,6 +38,17 @@ bool complete(hipError_t status) {
 }
 } // namespace
 
+void require_hip_driver_memory() {
+    for (const char* const name : {"HSA_USE_SVM", "HSA_USERPTR_FOR_PAGED_MEM"}) {
+        const char* const value = std::getenv(name);
+        if (value == nullptr || std::string_view(value) != "0") {
+            throw HipError(std::string("expert helper needs ") + name +
+                           "=0 in the environment: without it, reclaimed host pages stop the "
+                           "helper's queues");
+        }
+    }
+}
+
 HipDevice::HipDevice(std::string_view pci) : pci_(normalize_helper_pci(pci)) {
     if (const hipError_t status = hipDeviceGetByPCIBusId(&ordinal_, pci_.c_str());
         status != hipSuccess) {
@@ -49,8 +60,8 @@ HipDevice::HipDevice(std::string_view pci) : pci_(normalize_helper_pci(pci)) {
             std::getenv("HIP_VISIBLE_DEVICES") == nullptr) {
             message += "; CUDA_VISIBLE_DEVICES is set and HIP_VISIBLE_DEVICES is not, and HIP "
                        "applies CUDA_VISIBLE_DEVICES as its device filter: set "
-                       "HIP_VISIBLE_DEVICES=0 and ROCR_VISIBLE_DEVICES to the helper's ROCm "
-                       "UUID (the Uuid of its gfx1201 agent in rocminfo)";
+                       "ROCR_VISIBLE_DEVICES to the selected helpers' ROCm UUIDs and "
+                       "HIP_VISIBLE_DEVICES to their visible indices (0, or 0,1 for two)";
         }
         throw HipError(message);
     }
@@ -81,9 +92,17 @@ HipDeviceInfo HipDevice::info() const {
     return result;
 }
 
-HipStream::HipStream() : device_(current_device()) {
+HipStream::HipStream(HipStreamPriority priority) : device_(current_device()) {
     hipStream_t stream = nullptr;
-    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    if (priority == HipStreamPriority::High) {
+        // HIP's three classes are -1, 0 and 1, a lower number being the higher priority, and each
+        // has hardware queues of its own.
+        constexpr int kHighest = -1;
+        check(hipStreamCreateWithPriority(&stream, hipStreamNonBlocking, kHighest),
+              "create high-priority stream");
+    } else {
+        check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    }
     stream_ = stream;
 }
 

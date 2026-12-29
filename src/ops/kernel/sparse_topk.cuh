@@ -18,9 +18,10 @@ inline constexpr int kSelectThreads = 1024;
 inline constexpr int kSelectWarps   = kSelectThreads / kWarpSize;
 inline constexpr int kSelectTile    = 8 * kSelectThreads; // listing tile: eight items per thread
 inline constexpr int kRadixBins     = 256;
-// Chunks of at most kSelectClusterQueries queries whose rows exceed one listing tile are selected
-// by a cluster of kSelectClusterCtas CTAs per query; larger chunks fill the GPU with one CTA per
-// query, and a short row is cheaper on one CTA than across a cluster.
+// Chunks of few queries whose rows exceed one listing tile are selected by a cluster of
+// kSelectClusterCtas CTAs per query; larger chunks fill the GPU with one CTA per query, and a short
+// row is cheaper on one CTA than across a cluster. kSelectClusterQueries is the largest such chunk
+// of qsa.cu; dsa.cu has its own rule.
 inline constexpr int kSelectClusterCtas    = 8;
 inline constexpr int kSelectClusterQueries = 16;
 static_assert(kSelectWarps == kWarpSize && kRadixBins == 8 * kWarpSize);
@@ -148,63 +149,58 @@ void for_each_select_chunk(std::int32_t width, std::int32_t rows, std::int32_t c
     }
 }
 
-// One query's selection by the CTAs of a cluster of Ctas (1: a single CTA), block kSelectThreads,
-// CTA r (rank) owning items [items*r/Ctas, items*(r+1)/Ctas) of `row`, the query's FP32 scores
-// of its `items` complete items, items > budget. `visible` slots (visible >= ItemTokens * items)
-// are the query's causal prefix; slots [ItemTokens * items, visible) are its incomplete tail.
-// Writes output[0, selected_slots) (the ItemTokens * budget slots of the selected items, then the
-// tail, then -1) and *count. Every CTA of the cluster must call it, with the same arguments but
-// rank. Steps:
-//  1. A four-pass most-significant-digit radix select over the orderable score keys finds the key
-//     T of the budget-th best item and how many items with key T to take (remaining). Each pass
-//     histograms the 8-bit digit of the keys matching the decided prefix (shared histogram [256],
-//     warp-aggregated shared atomics); in a cluster every CTA adds its nonzero bins into every
-//     CTA's `combined` sums (distributed shared-memory reductions, two buffers alternating per
-//     pass, each cleared after its pass's decision and before the next cluster barrier), so no CTA
-//     waits on a remote load. Warp 0 scans the sums from the highest digit (lane l owns digits
-//     255-8l .. 248-8l) and publishes the next prefix and remaining rank to its CTA.
-//  2. Each CTA counts its items with key > T (above) and key == T (ties) and adds both into the
-//     `before` counts of every higher-ranked CTA; after a cluster barrier every CTA knows the
-//     items of each kind before its range. No remote access follows, so CTAs may exit freely.
-//  3. Tiles of 8192 items, eight consecutive per thread: one CTA-wide exclusive scan of the packed
-//     per-thread counts (ties << 16 | above; a tile holds at most 8192 of each) gives every item
-//     its global count of earlier above items A and ties G; an above item lands at entry
-//     A + min(G, remaining) and a tie with G < remaining at A + G.
-// Cluster barriers: the initial clear, one per pass, and one after the range counts. CTA 0 lists
-// the tail and the count. Each CTA reads its range of the row (L2-resident) six times: four radix
-// passes, the count, and the listing.
-template <int Ctas, int ItemTokens>
-__device__ __forceinline__ void select_top_items(const float* __restrict__ row, int items,
-                                                 int budget, int visible, int selected_slots,
-                                                 int rank, std::int32_t* __restrict__ output,
-                                                 std::int32_t* __restrict__ count) {
+// The score at `key`: score_key's inverse.
+__device__ __forceinline__ float score_at(std::uint32_t key) {
+    return __uint_as_float((key & 0x80000000U) != 0 ? key & 0x7FFFFFFFU : ~key);
+}
+
+// How far a search for the key T of the budget-th best item has come: T's leading digits, the mask
+// of the decided bits, and the rank of T among the items that share them.
+struct Threshold {
+    std::uint32_t prefix  = 0;
+    std::uint32_t decided = 0;
+    int remaining         = 0;
+};
+
+// Passes [first_pass, last_pass) of a four-pass most-significant-digit radix select over the
+// orderable score keys of one query's row, by the CTAs of a cluster of Ctas (1: a single CTA),
+// block kSelectThreads, each CTA with its own items [first, last). `threshold` holds the outcome
+// of the passes before first_pass (a budget and nothing decided before pass 0) and receives that
+// of the last. Each pass histograms the 8-bit digit of the keys matching the decided prefix
+// (shared histogram [256], warp-aggregated shared atomics); in a cluster every CTA adds its
+// nonzero bins into every CTA's `combined` sums (distributed shared-memory reductions, two buffers
+// alternating per pass, a buffer that a later pass reuses being cleared after its pass's decision
+// and before the next cluster barrier), so no CTA waits on a remote load. Warp 0 scans the sums
+// from the highest digit (lane l owns digits 255-8l .. 248-8l) and publishes the next prefix and
+// remaining rank to its CTA. The search is over the keys minus `origin`, modulo 2^32, as
+// `threshold` then is too. Every CTA of the cluster must call it with the same passes, threshold
+// and origin. Cluster barriers: one after the initial clear and one per pass.
+template <int Ctas>
+__device__ __forceinline__ void narrow_threshold(const float* __restrict__ row, int first, int last,
+                                                 int first_pass, int last_pass,
+                                                 Threshold& threshold, std::uint32_t origin = 0U) {
     __shared__ int histogram[kRadixBins];   // this CTA's digit counts of the current pass
     __shared__ int combined[2][kRadixBins]; // the cluster's digit counts, alternating per pass
-    __shared__ int before[2];               // above items and ties of lower-ranked CTAs
-    __shared__ int warp_totals[kSelectWarps];
     __shared__ std::uint32_t pass_prefix;
     __shared__ int pass_remaining;
     const int thread      = static_cast<int>(threadIdx.x);
     const int lane        = thread % kWarpSize;
     const int warp        = thread / kWarpSize;
-    const int first       = items * rank / Ctas;
-    const int last        = items * (rank + 1) / Ctas;
-    std::uint32_t prefix  = 0;
-    std::uint32_t decided = 0;
-    int remaining         = budget;
+    std::uint32_t prefix  = threshold.prefix;
+    std::uint32_t decided = threshold.decided;
+    int remaining         = threshold.remaining;
     if constexpr (Ctas > 1) {
         // Every CTA's sums are cleared before any CTA adds into them.
         for (int i = thread; i < 2 * kRadixBins; i += kSelectThreads) { (&combined[0][0])[i] = 0; }
-        if (thread < 2) { before[thread] = 0; }
         cluster_sync();
     }
-    for (int pass = 0; pass < 4; ++pass) {
+    for (int pass = first_pass; pass < last_pass; ++pass) {
         const int shift = 24 - 8 * pass;
         if (thread < kRadixBins) { histogram[thread] = 0; }
         __syncthreads();
         for (int base = first; base < last; base += kSelectThreads) {
             const int item          = base + thread;
-            const std::uint32_t key = item < last ? score_key(row[item]) : 0U;
+            const std::uint32_t key = item < last ? score_key(row[item]) - origin : 0U;
             const bool counted      = item < last && (key & decided) == prefix;
             const unsigned active   = __ballot_sync(kFullWarpMask, counted);
             if (counted) { histogram_add(histogram, (key >> shift) & 0xFFU, active, lane); }
@@ -252,10 +248,49 @@ __device__ __forceinline__ void select_top_items(const float* __restrict__ row, 
         decided |= 0xFFU << shift;
         if constexpr (Ctas > 1) {
             // Cleared for pass + 2: every CTA adds into it only after the next pass's cluster
-            // barrier, which this CTA reaches after clearing.
-            if (thread < kRadixBins) { combined[pass % 2][thread] = 0; }
+            // barrier, which this CTA reaches after clearing. The next call clears both itself.
+            if (pass + 2 < last_pass && thread < kRadixBins) { combined[pass % 2][thread] = 0; }
         }
     }
+    threshold = {prefix, decided, remaining};
+}
+
+// One query's selection by the CTAs of a cluster of Ctas (1: a single CTA), block kSelectThreads,
+// CTA r (rank) owning items [items*r/Ctas, items*(r+1)/Ctas) of `row`, the query's FP32 scores
+// of its `items` complete items, items > budget. `visible` slots (visible >= ItemTokens * items)
+// are the query's causal prefix; slots [ItemTokens * items, visible) are its incomplete tail.
+// Writes output[0, selected_slots) (the ItemTokens * budget slots of the selected items, then the
+// tail, then -1) and *count. `threshold` is what the first first_pass passes of narrow_threshold
+// over this row leave: {0, 0, budget} for first_pass 0. Every CTA of the cluster must call it, with
+// the same arguments but rank. Steps:
+//  1. narrow_threshold finds the key T of the budget-th best item and how many items with key T to
+//     take (remaining).
+//  2. Each CTA counts its items with key > T (above) and key == T (ties) and adds both into the
+//     `before` counts of every higher-ranked CTA; after a cluster barrier every CTA knows the
+//     items of each kind before its range. No remote access follows, so CTAs may exit freely.
+//  3. Tiles of 8192 items, eight consecutive per thread: one CTA-wide exclusive scan of the packed
+//     per-thread counts (ties << 16 | above; a tile holds at most 8192 of each) gives every item
+//     its global count of earlier above items A and ties G; an above item lands at entry
+//     A + min(G, remaining) and a tie with G < remaining at A + G.
+// Cluster barriers: narrow_threshold's, the first of which covers the clear of `before`, and one
+// after the range counts. CTA 0 lists the tail and the count. Each CTA reads its range of the row
+// (L2-resident) once per radix pass, for the count and for the listing.
+template <int Ctas, int ItemTokens>
+__device__ __forceinline__ void
+select_top_items(const float* __restrict__ row, int items, int budget, int visible,
+                 int selected_slots, int rank, std::int32_t* __restrict__ output,
+                 std::int32_t* __restrict__ count, int first_pass, Threshold threshold) {
+    __shared__ int before[2]; // above items and ties of lower-ranked CTAs
+    __shared__ int warp_totals[kSelectWarps];
+    const int thread = static_cast<int>(threadIdx.x);
+    const int first  = items * rank / Ctas;
+    const int last   = items * (rank + 1) / Ctas;
+    if constexpr (Ctas > 1) {
+        if (thread < 2) { before[thread] = 0; }
+    }
+    narrow_threshold<Ctas>(row, first, last, first_pass, 4, threshold);
+    const std::uint32_t prefix = threshold.prefix;
+    const int remaining        = threshold.remaining;
 
     // Items above the threshold key and ties in this CTA's range, added into every higher-ranked
     // CTA's `before` counts.

@@ -11,6 +11,7 @@
 
 #include <ninfer/targets/qwen3_6/frontend_resources.h>
 
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -54,6 +55,11 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 }
 
 void Package::validate_options(const EngineOptions& options) {
+    if (options.max_concurrency == 0 ||
+        options.max_concurrency > static_cast<std::uint32_t>(kMaxLanes)) {
+        throw std::invalid_argument("mistral5-nano --max-concurrency must be in [1, " +
+                                    std::to_string(kMaxLanes) + "]");
+    }
     // The MTP head is the only drafter: --spec mtp with at most kMaxDrafts drafts (0 selects
     // kMaxDrafts), fixed or adaptive.
     const SpeculativeOptions& speculative = options.speculative;
@@ -78,6 +84,17 @@ void Package::validate_options(const EngineOptions& options) {
          *speculative.forced_draft_tokens > ceiling)) {
         throw std::invalid_argument("mistral5-nano --qualify-draft-tokens requires --spec mtp "
                                     "--adaptive-draft and K in [0, ceiling]");
+    }
+    // A qualification width runs in every round, so it must fit one with every request active.
+    // Fixed and adaptive drafting instead lower the count of a round with too many rows.
+    if (const std::int32_t most =
+            round_draft_limit(static_cast<std::int32_t>(options.max_concurrency));
+        speculative.forced_draft_tokens &&
+        *speculative.forced_draft_tokens > static_cast<std::uint32_t>(most)) {
+        throw std::invalid_argument("mistral5-nano --qualify-draft-tokens is at most " +
+                                    std::to_string(most) + " at --max-concurrency " +
+                                    std::to_string(options.max_concurrency) + ": a round holds " +
+                                    std::to_string(kMaxRoundColumns) + " packed columns");
     }
     reject(speculative.backend != SpeculativeBackend::Mtp && !options.speculation_log_path.empty(),
            "--speculation-log without --spec mtp");

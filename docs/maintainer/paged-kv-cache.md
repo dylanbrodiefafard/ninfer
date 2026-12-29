@@ -22,7 +22,7 @@ algorithm and the CUDA kernel code are not specified here.
 
 ## 1. Requirements
 
-- Active requests with `max_concurrency=1..12` share every kind of growing KV capacity;
+- Active requests (`max_concurrency=1..12`, `1..24` on Mistral 5 Nano) share every kind of growing KV capacity;
 - A single request may use most of the capacity of the main KV pool; capacity is not split evenly
   per slot;
 - The physical KV of different requests need not be contiguous;
@@ -1053,7 +1053,7 @@ after each image's fence, so they overlap the entry's KV/GDN D2H or H2D; that st
 ready; unpack is not ordered behind block-table publish on the compute stream. Restore writes the
 host image onto a new page mapping of the chosen free lane (an empty lane
 first; a dirty lane only when none is empty, and among equal-reuse dirty lanes the
-disposable bundle before ordinary bundles, then the least-recently-admitted bundle), records H2D completion on the same event, then
+disposable bundle before ordinary bundles, then the bundle that has been idle longest), records H2D completion on the same event, then
 `device.stream` waits on that event only immediately before this lane's `start_prefill_lane`.
 Capture and restore both require a selected
 free lane; a queued request that cannot admit does not dump in-flight or other retained GPU

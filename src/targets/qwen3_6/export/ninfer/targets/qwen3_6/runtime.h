@@ -239,7 +239,6 @@ public:
                                             std::uint32_t& rewrite_frontier) const;
     [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t lane);
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
-    [[nodiscard]] std::uint64_t retained_use_tick(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool retained_lane_precedes(std::uint32_t left,
                                               std::uint32_t right) const noexcept;

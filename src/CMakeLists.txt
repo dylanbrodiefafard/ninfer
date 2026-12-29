@@ -21,6 +21,7 @@ add_library(ninfer_core STATIC
   core/arena.cu
   core/device.cu
   core/device_copy.cu
+  core/sm_partition.cpp
   core/stream_delay.cu
   core/dtype.cpp
   core/gdn_replay_records.cpp
@@ -32,10 +33,13 @@ add_library(ninfer_core STATIC
   core/layout.cpp
   core/tensor.cpp
   core/host_memory.cpp
+  core/unrecoverable_failure.cpp
+  core/expert_stall_watch.cpp
   core/paged_row_store.cpp
   core/decode_graph.cpp
   runtime/engine/admission_policy.cpp
   runtime/engine/kv_capacity.cpp
+  runtime/engine/paged_program/kv_idle_log.cpp
   runtime/engine/public_types.cpp
   runtime/engine/request_memory.cpp
   runtime/generation/chain_log.cpp
@@ -44,7 +48,7 @@ ninfer_internal_includes(ninfer_core)
 ninfer_cuda_archive(ninfer_core)
 target_link_libraries(ninfer_core
   PUBLIC CUDA::cudart CUDA::nvtx3
-  PRIVATE Threads::Threads)
+  PRIVATE CUDA::cuda_driver Threads::Threads)
 
 # Generic .ninfer framing, binding, and direct final materialization.
 add_library(ninfer_artifact STATIC
@@ -78,6 +82,7 @@ target_link_libraries(ninfer_nvfp4_tma PRIVATE ninfer_core CUDA::cudart CUDA::cu
 add_library(ninfer_ops STATIC
   ops/launcher/add_bias.cu
   ops/launcher/argmax.cu
+  ops/launcher/rescore_logits.cu
   ops/launcher/nll_from_logits.cu
   ops/launcher/token_logprobs.cu
   ops/launcher/cast.cu
@@ -221,10 +226,12 @@ add_library(ninfer_ops STATIC
   ops/linear/fp8/fp8_a16_mixer_out.cu
   ops/linear/fp8/mxfp8_a8.cu
   ops/linear/fp8/mxfp8_linear.cu
+  ops/linear/fp8/mxfp8_encode.cu
   ops/linear/fp8/fp8_a8.cu
   ops/linear/fp8/fp8_dispatch.cpp
   ops/wrapper/add_bias.cpp
   ops/wrapper/argmax.cpp
+  ops/wrapper/rescore_logits.cpp
   ops/wrapper/nll_from_logits.cpp
   ops/wrapper/token_logprobs.cpp
   ops/wrapper/cast.cpp
@@ -343,11 +350,13 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   ninfer_hip_target(ninfer_hip_core)
   target_link_libraries(ninfer_hip_core PRIVATE hip::host)
   target_sources(ninfer_core PRIVATE
+    core/anonymous_pinned_memory.cpp
     core/expert_mailbox.cpp
-    core/expert_mailbox.cu)
+    core/expert_mailbox.cu
+    core/kfd_queue_evictions.cpp)
   target_link_libraries(ninfer_core PRIVATE ninfer_hip_core)
 
-  # gfx1201 HIP Ops of the Flash-Next expert helper (cmake/hip_expert_helper.cmake).
+  # gfx1201 HIP Ops of the expert helper (cmake/hip_expert_helper.cmake).
   add_library(ninfer_hip_ops STATIC
     ops/r9700/moe_helper_experts.hip
     ops/r9700/moe_helper_experts_grouped.hip)

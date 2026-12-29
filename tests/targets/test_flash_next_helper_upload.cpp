@@ -1,5 +1,6 @@
 #include "targets/qwen4/impl/runtime/expert_helper_upload.h"
-#include "targets/qwen4/impl/runtime/expert_helper_placement.h"
+#include "core/expert_record_checksum.h"
+#include "ninfer/ops/moe_expert_record.h"
 
 #include <cstdint>
 #include <cstdio>

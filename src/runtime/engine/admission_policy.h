@@ -51,6 +51,8 @@ public:
                             std::uint32_t membership_slots);
     [[nodiscard]] bool allows_admission() const noexcept;
     void consume_admission();
+    // Ends the burst: with decode-ready lanes, the next admission waits for a decode.
+    void require_decode() noexcept;
     void complete_decode() noexcept;
 
     [[nodiscard]] std::optional<std::uint32_t> remaining_budget() const noexcept {

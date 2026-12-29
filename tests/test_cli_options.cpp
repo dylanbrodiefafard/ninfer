@@ -26,6 +26,57 @@ ninfer::cli::Options parse(std::vector<std::string> arguments) {
 
 int main() {
     int failures = 0;
+    failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).routed_prepare,
+                      "CLI treated omitted routed preparation as explicit");
+    failures +=
+        check(parse({"ninfer", "model.ninfer", "--prompt", "hi", "--routed-prepare", "host"})
+                      .routed_prepare == ninfer::RoutedPrepare::Host,
+              "CLI lost explicit host preparation");
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--routed-prepare", "auto"});
+        failures += check(false, "CLI accepted an invalid routed preparation");
+    } catch (const std::invalid_argument&) {
+        // Qualification selects an explicit arm or leaves the option unset.
+    }
+    failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_return,
+                      "CLI treated omitted helper return as explicit");
+    const auto return_mode = [](const char* value) {
+        return parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-return", value})
+            .expert_helper_return;
+    };
+    const auto serial     = return_mode("serial");
+    const auto concurrent = return_mode("concurrent");
+    const auto wide       = return_mode("concurrent:48");
+    const auto all        = return_mode("concurrent:1");
+    failures += check(serial && !serial->concurrent_at(48) && concurrent &&
+                          !concurrent->concurrent_at(32) && concurrent->concurrent_at(33) && wide &&
+                          !wide->concurrent_at(47) && wide->concurrent_at(48) && all &&
+                          all->concurrent_at(1),
+                      "CLI selected the wrong helper return cutover");
+    for (const auto* invalid : {"auto", "serial:32", "concurrent:", "concurrent:0", "concurrent:49",
+                                "concurrent:-1", "concurrent:2x"}) {
+        bool rejected = false;
+        try {
+            static_cast<void>(return_mode(invalid));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "CLI accepted an invalid helper return option");
+    }
+    failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_dispatch,
+                      "CLI treated omitted helper dispatch as explicit");
+    for (const auto& [text, mode] : {std::pair{"serial", ninfer::ExpertHelperDispatch::Serial},
+                                     std::pair{"paired", ninfer::ExpertHelperDispatch::Paired}}) {
+        failures += check(
+            parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-dispatch", text})
+                    .expert_helper_dispatch == mode,
+            "CLI lost an explicit helper dispatch");
+    }
+    try {
+        (void)parse(
+            {"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-dispatch", "auto"});
+        failures += check(false, "CLI accepted an invalid helper dispatch");
+    } catch (const std::invalid_argument&) {
+        // The mode is closed at startup.
+    }
     failures +=
         check(parse({"ninfer", "model.ninfer", "--prompt", "hi", "--speculation-log", "spec.jsonl"})
                       .speculation_log_path == "spec.jsonl",
@@ -40,12 +91,13 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "CLI accepted an empty or missing speculation log path");
     }
-    failures += check(!parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_pci,
+    failures += check(parse({"ninfer", "model.ninfer", "--prompt", "hi"}).expert_helper_pci.empty(),
                       "CLI enabled an expert helper by default");
-    failures += check(
-        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci", "ABCD:EF:1F.7"})
-                .expert_helper_pci == "abcd:ef:1f.7",
-        "CLI did not normalize the complete helper PCI address");
+    failures += check(parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci",
+                             "ABCD:EF:1F.7", "--expert-helper-pci", "abcd:ef:1e.7"})
+                              .expert_helper_pci ==
+                          std::vector<std::string>{"abcd:ef:1f.7", "abcd:ef:1e.7"},
+                      "CLI did not normalize the complete helper PCI address");
     for (const char* pci : {"", "13:00.0", "0000:13:20.0", "0000:13:00.8", "0000:gg:00.0",
                             "0000:13:00.00", " 0000:13:00.0", "0000:13:00.0x"}) {
         bool rejected = false;
@@ -55,6 +107,23 @@ int main() {
             rejected = std::string(error.what()).find("--expert-helper-pci") != std::string::npos;
         }
         failures += check(rejected, "CLI accepted a malformed or empty helper PCI address");
+    }
+    for (const char* last : {"ABCD:EF:1F.7", "abcd:ef:1d.7"}) {
+        bool rejected = false;
+        try {
+            if (std::string_view(last) == "ABCD:EF:1F.7") {
+                (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci",
+                             "abcd:ef:1f.7", "--expert-helper-pci", last});
+            } else {
+                (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci",
+                             "abcd:ef:1f.7", "--expert-helper-pci", "abcd:ef:1e.7",
+                             "--expert-helper-pci", last});
+            }
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string_view(error.what()).find("--expert-helper-pci") !=
+                       std::string_view::npos;
+        }
+        failures += check(rejected, "invalid repeated helper option is rejected");
     }
     bool missing_helper = false;
     try {
@@ -120,6 +189,13 @@ int main() {
         (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--kv-idle-headroom", "-1"});
     } catch (const std::invalid_argument&) { negative_idle_headroom = true; }
     failures += check(negative_idle_headroom, "CLI accepted negative idle headroom");
+
+    const auto idle_rule =
+        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--kv-expert-floor", "0",
+               "--kv-idle-floor-timeout", "12", "--kv-idle-timeout-tool", "45"});
+    failures += check(idle_rule.kv_expert_floor == 0U && idle_rule.kv_idle_floor_timeout == 12U &&
+                          idle_rule.kv_idle_tool_timeout == 45U,
+                      "the expert floor or its idle times were lost");
 
     const auto system_cache = parse({"ninfer", "model.ninfer", "--prompt", "hi",
                                      "--kv-ram-capacity", "1024", "--kv-ram-system-prompts", "3"});
@@ -209,6 +285,25 @@ int main() {
             !parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-ram-capacity", "all"})
                  .expert_ram_capacity_bytes,
         "--expert-ram-capacity all|N was not parsed");
+    failures +=
+        check(omitted.expert_counts_path.empty() &&
+                  parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-counts", "e.counts"})
+                          .expert_counts_path == "e.counts",
+              "--expert-counts was not parsed");
+    failures += check(!omitted.expert_mirror_any && parse({"ninfer", "model.ninfer", "--prompt",
+                                                           "hi", "--expert-mirrors", "any"})
+                                                        .expert_mirror_any,
+                      "--expert-mirrors was not parsed");
+    failures += check(
+        omitted.output_head == ninfer::OutputHead::Bf16 &&
+            parse({"ninfer", "model.ninfer", "--prompt", "hi", "--output-head", "mxfp8-rescore"})
+                    .output_head == ninfer::OutputHead::Mxfp8Rescore,
+        "--output-head was not parsed");
+    failures += check(omitted.expert_counts_history_path.empty() &&
+                          parse({"ninfer", "model.ninfer", "--prompt", "hi",
+                                 "--expert-counts-history", "e.jsonl"})
+                                  .expert_counts_history_path == "e.jsonl",
+                      "--expert-counts-history was not parsed");
     failures += check(nano.reasoning_effort == ninfer::ReasoningEffort::Max,
                       "--reasoning-effort max was not parsed");
     for (const char* invalid : {"0", "-1", "17592186044416"}) {

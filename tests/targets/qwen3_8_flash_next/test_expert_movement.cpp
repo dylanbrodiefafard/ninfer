@@ -29,6 +29,7 @@
 // covers the executor, not ExpertMovementCudaHip; the real-artifact adaptive-residency Engine
 // modes cover that.
 
+#include "core/expert_record_checksum.h"
 #include "targets/qwen4/impl/runtime/expert_directory.h"
 #include "targets/qwen4/impl/runtime/expert_helper_placement.h"
 #include "targets/qwen4/impl/runtime/expert_movement.h"

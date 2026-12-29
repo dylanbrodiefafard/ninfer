@@ -67,6 +67,7 @@ struct ResolvedExecutionOptions {
 };
 
 struct ResolvedRequestOptions {
+    std::uint64_t observation_id = 0;
     ResolvedExecutionOptions execution;
     StopPolicy stop;
     OutputOptions output;
@@ -183,18 +184,39 @@ struct BatchedGeneratedRound {
 
 // Whether other requests are decode-ready while a prefill step runs. An Exclusive step advances
 // up to the startup prefill chunk; a Shared step advances up to the startup mixed-forward width so
-// the decode-ready requests run between steps.
+// the decode-ready requests run between steps. A target that runs decode rounds beside a prefill
+// step only starts a Shared one (PrefillStepResult::in_progress); an Exclusive call then waits for
+// the end of a step that is under way.
 enum class PrefillPace : std::uint8_t {
     Exclusive,
     Shared,
 };
 
+// An observer can latch the Program's configured width under the same lock as its ingress
+// snapshot. The caller owns the context for start/advance; the Program never retains it.
+struct PrefillStepLatch {
+    void* context                      = nullptr;
+    std::uint32_t (*read_width)(void*) = nullptr;
+};
+
 struct PrefillStepResult {
+    // The step runs beside decode rounds and nothing else here is set. Later calls of
+    // advance_prefill_lane return the same until the one that finds the step finished.
+    bool in_progress = false;
     BeginSummary summary;
     GeneratedRound round;
     std::uint32_t processed_prompt_tokens = 0;
     bool complete                         = false;
     bool host_input_consumed              = false;
+    std::uint64_t service_work            = 1;
+    std::uint32_t chunk_tokens            = 0;
+    std::uint32_t context_tokens          = 0;
+    double wall_seconds                   = 0.0;
+    double route_id_wait_seconds          = 0.0;
+    double helper_join_seconds            = 0.0;
+    double admission_setup_seconds        = 0.0;
+    double resident_prefix_setup_seconds  = 0.0;
+    double first_token_setup_seconds      = 0.0;
 };
 
 // A decode round that also advanced the prefill owner by one step: a mixed DFlash round, whose

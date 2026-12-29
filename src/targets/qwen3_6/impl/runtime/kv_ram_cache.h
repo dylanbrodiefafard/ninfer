@@ -257,6 +257,8 @@ public:
     bool evict_system_prompt();
     // Ordinary conversations only; system snapshots never enter disk spill enumeration.
     [[nodiscard]] std::vector<std::uint64_t> fifo_ids() const;
+    // Execution frontier and prefix hash of every ordinary conversation in the index.
+    [[nodiscard]] std::vector<std::pair<std::uint32_t, PrefixHash128>> held_prefixes() const;
     // Ordinary FIFO ids that are neither claimed nor pinned for I/O.
     [[nodiscard]] std::vector<std::uint64_t> unpinned_ids() const;
     // Pins a live entry's block for a reader outside the cache; a retired entry cannot be pinned.

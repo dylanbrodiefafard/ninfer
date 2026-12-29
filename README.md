@@ -263,7 +263,8 @@ and repeated reasoning confirm an unproductive loop; legitimate repeats remain p
 Retries preserve the prompt and real tool results, omit the failed attempt from the retry context,
 and add feedback asking for progress. Already streamed text remains visible. If recovery fails after
 two retries, the request returns an error. Long reasoning alone does not trigger recovery; internal
-retries exclude media and raw output. See the [serving guide](docs/serving.md#function-tools) for the full conditions.
+retries exclude media and raw output. Mistral 5 Nano has no retries: a loop in its reasoning or tool
+arguments is cut and the same attempt continues from before it. See the [serving guide](docs/serving.md#function-tools) for the full conditions.
 
 ## Run
 
@@ -429,8 +430,8 @@ build/apps/ninfer-serve models/mistral5-nano-mxfp4-mxfp8.ninfer \
   --host 127.0.0.1 --port 8080 --max-context 131072 --max-concurrency 4
 ```
 
-One to twelve requests share the KV pool with the same retention, RAM/SSD tiers and suspension as
-the other models; prompts are processed in `--prefill-chunk` steps, 16,384 tokens by default.
+One to twenty-four requests share the KV pool with the same retention, RAM/SSD tiers and suspension as
+the other models (more than sixteen has not been measured yet); prompts are processed in `--prefill-chunk` steps, 16,384 tokens by default.
 P-less sampling defaults to temperature 1.0, chosen by the ladder benchmark. Reasoning effort is `low`,
 `high` (the default) or `max`, and reasoning cannot be disabled. Its MTP head drafts up to three
 tokens per round (`--spec mtp`, on by default with an adaptive draft count). Tool calls, forced
@@ -490,7 +491,7 @@ the base artifact wins the measured high-concurrency HTTP cases.
 
 ### Experimental R9700 expert helper
 
-Flash-Next alone accepts `--expert-helper-pci 0000:13:00.0` in a build configured with
+Flash-Next accepts one `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` in a build configured with
 `-DNINFER_ENABLE_HIP_EXPERT_HELPER=ON`. It selects one gfx1201 Radeon AI PRO R9700 that computes
 an immutable subset of the routed experts in decode, verification and prefill; one RTX 5090
 remains the primary. Routing, shared experts, the draft network and all request state stay on
@@ -498,7 +499,15 @@ CUDA. This is not a general ROCm port or
 a multi-GPU Engine. The flag defaults off; ordinary OFF builds discover no HIP toolchain and
 reject the option explicitly. See the [dual-card build recipe](docs/maintainer/code-quality.md#opt-in-dual-card-development-container).
 
-Dual-card runs need `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` (the `Uuid` of the `gfx1201` agent
+Mistral 5 Nano accepts up to two distinct helpers by repeating the flag. With two helpers,
+`--expert-helper-dispatch paired` opts into paired decode and verification sends for
+qualification. Independently, `--expert-helper-return concurrent[:W]` opts into concurrent
+FP32 returns at packed widths of at least W (default 33). Both paths default to serial.
+`--routed-prepare published` opts into a separate qualification path for a layout without host
+homes. It requires a helper and does not change prefill; omission keeps host preparation.
+See the [CLI setup](docs/cli.md#experimental-expert-helper) for placement and device visibility.
+
+Flash-Next helper runs need `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` (the `Uuid` of the `gfx1201` agent
 in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime also honors
 `CUDA_VISIBLE_DEVICES` as its device filter, so a `CUDA_VISIBLE_DEVICES` that selects the NVIDIA
 primary hides the R9700 unless `HIP_VISIBLE_DEVICES` is set, and startup then fails naming this

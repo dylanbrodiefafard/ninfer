@@ -385,6 +385,20 @@ __launch_bounds__(Block) __global__
         x, weight, nullptr, out, A4Rows, rows, eps, codes, nullptr, scales, input_scale_divisor);
 }
 
+// The inverse RMS of one row of d values from every thread's sum of squares, equal in all threads
+// of the CTA, whose block size is a power of two of at most 256. Every thread of the CTA calls it;
+// it contains 1 + log2(block) block barriers.
+__device__ __forceinline__ float rmsnorm_block_inverse(float sum, std::int32_t d, float eps) {
+    __shared__ float scratch[256];
+    scratch[threadIdx.x] = sum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) { scratch[threadIdx.x] += scratch[threadIdx.x + stride]; }
+        __syncthreads();
+    }
+    return rsqrtf(scratch[0] / static_cast<float>(d) + eps);
+}
+
 // Functional fallback outside the aligned fast domains. It intentionally favors a simple complete
 // implementation over another family of shape-specific paths.
 template <RmsEpilogue Epilogue>
@@ -401,15 +415,7 @@ rmsnorm_generic_body(const __nv_bfloat16* x, const __nv_bfloat16* weight, const 
         sum += xv * xv;
     }
 
-    __shared__ float scratch[256];
-    scratch[threadIdx.x] = sum;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) { scratch[threadIdx.x] += scratch[threadIdx.x + stride]; }
-        __syncthreads();
-    }
-
-    const float inv = rsqrtf(scratch[0] / static_cast<float>(d) + eps);
+    const float inv = rmsnorm_block_inverse(sum, d, eps);
     for (std::int64_t i = threadIdx.x; i < static_cast<std::int64_t>(d); i += blockDim.x) {
         const std::int64_t index = base + i;
         const float xv           = __bfloat162float(x[index]);

@@ -715,8 +715,8 @@ int main() {
     // Lane-batched decode in place (each row reads and rewrites its own lane's slot, as the
     // Mistral 5 Nano Program does), a partial batch over a larger pool, a masked verification
     // shape and the widest single row.
-    failures += batched_split_snapshot_case(1, {3, 0, 7, 1, 2, 4, 5, 6, 8, 9, 11, 10},
-                                            {3, 0, 7, 1, 2, 4, 5, 6, 8, 9, 11, 10}, {}, 12, 6001U);
+    const std::vector<std::int32_t> lanes{3, 0, 7, 1, 12, 2, 4, 15, 5, 6, 8, 9, 14, 11, 10, 13};
+    failures += batched_split_snapshot_case(1, lanes, lanes, {}, 16, 6001U);
     failures += batched_split_snapshot_case(1, {5, 2}, {5, 2}, {}, 8, 6002U);
     failures += batched_split_snapshot_case(4, {12, 13, 14}, {0, 4, 8}, {4, 2, 1}, 15, 6004U);
     failures += batched_split_snapshot_case(16, {16}, {0}, {}, 17, 6016U);
@@ -726,6 +726,20 @@ int main() {
                                             SplitCall::Batch);
     failures +=
         batched_split_snapshot_case(1, {2, 0, 1}, {0, 1, 2}, {}, 3, 6101U, SplitCall::Batch);
+    // Nano's sixteen lanes at its widest row, four columns, with every valid count.
+    failures += batched_split_snapshot_case(4, lanes, lanes,
+                                            {4, 1, 2, 3, 4, 4, 1, 3, 2, 4, 1, 1, 3, 2, 4, 4}, 16,
+                                            6116U, SplitCall::Batch);
+
+    // Its twenty-four lanes, decoding in place and in a round of one draft.
+    std::vector<std::int32_t> widest(24);
+    std::vector<std::int32_t> valid(widest.size());
+    for (std::size_t row = 0; row < widest.size(); ++row) {
+        widest[row] = static_cast<std::int32_t>((7 * row + 5) % widest.size());
+        valid[row]  = static_cast<std::int32_t>(1 + row % 2);
+    }
+    failures += batched_split_snapshot_case(1, widest, widest, {}, 24, 6024U);
+    failures += batched_split_snapshot_case(2, widest, widest, valid, 24, 6124U, SplitCall::Batch);
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " causal_conv1d_silu\n";
     return failures == 0 ? 0 : 1;

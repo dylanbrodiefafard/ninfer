@@ -5,9 +5,11 @@
 
 #include "artifact/materializer.h"
 #include "core/device.h"
+#include "core/expert_record_checksum.h"
 #include "core/host_memory.h"
 #include "core/startup_phase.h"
 #ifdef NINFER_QWEN4_EXPERT_HELPER
+#    include "core/anonymous_pinned_memory.h"
 #    include "targets/qwen4/impl/runtime/expert_helper_profile.h"
 #    include "targets/qwen4/impl/runtime/expert_movement_cuda_hip.h"
 #endif
@@ -844,7 +846,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       expert_route_profile_path_(reserve_expert_route_profile(options.expert_route_profile_path)),
       speculation_log_(options.speculation_log_path.empty()
                            ? nullptr
-                           : std::make_unique<ProgramSpeculationLog>(options.speculation_log_path))
+                           : std::make_unique<ProgramSpeculationLog>(options.speculation_log_path,
+                                                                     "speculation log"))
 #if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
       ,
       chain_(static_cast<std::uint32_t>(options.lanes), options.context_tokens)
@@ -1180,8 +1183,10 @@ std::int32_t Program::verify_expert_residency(std::span<const std::int32_t> reco
         std::iota(all.begin(), all.end(), 0);
         records = all;
     }
-    PinnedHostBuffer buffer(
-        static_cast<std::size_t>(expert_record_bytes(ops::MoeExpertCodec::Nvfp4G16)));
+    // Registered with the helper while its queues exist: private anonymous memory.
+    const AnonymousPinnedMemory buffer(
+        static_cast<std::size_t>(expert_record_bytes(ops::MoeExpertCodec::Nvfp4G16)),
+        CudaHostAccess::Copies);
     const HipHostRegistration registration(buffer.data(), buffer.size());
     std::int32_t compared = 0;
     for (const std::int32_t record : records) {

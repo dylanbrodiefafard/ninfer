@@ -5,17 +5,31 @@
 
 #include <cuda_runtime.h> // cudaStream_t
 
+#include <array>
+#include <cstdint>
+#include <span>
+
 namespace ninfer::ops {
 
-// The RTX 5090 ends of the Qwen3.8-Flash-Next expert-helper split
-// (docs/maintainer/qwen3.8-flash-next-expert-helper.md, "Layer dataflow"): moe_expert_partition
-// packs the tokens with helper-owned routes for the R9700, moe_experts_local_partial
-// (ninfer/ops/moe_experts.h) computes the local share, and hyper_connection_inject_joined adds
-// the helper's FP32 partials before injecting the BF16 MoE output. Prefill has its own pair,
-// moe_expert_prefill_routes and moe_expert_prefill_join, without compaction.
+// The RTX 5090 ends of the expert-helper split at the two geometries that have one, Flash-Next
+// (H = 2560) and Nano (H = 768), whose hidden width H selects the geometry. Both route ten of 512
+// experts per token.
 //
-// Both Ops use a per-layer local-expert bitset local_experts: I32 [16] holding U32 bit patterns,
-// bit e % 32 of word e / 32 set when expert e is local (kMoeExpertMaskWords).
+// Flash-Next (docs/maintainer/qwen3.8-flash-next-expert-helper.md, "Layer dataflow"):
+// moe_expert_partition packs the tokens with helper-owned routes for the R9700,
+// moe_experts_local_partial (ninfer/ops/moe_experts.h) computes the local share, and
+// hyper_connection_inject_joined adds the helper's partials before injecting the BF16 MoE output.
+// Prefill has its own pair, moe_expert_prefill_routes and moe_expert_prefill_join, without
+// compaction.
+//
+// Nano takes the same partition, prefill routes and local partial, and joins the FP32 partials of
+// one or more helpers with moe_expert_join in decode and prefill. With several helpers, each has
+// its own partition (or prefill routes) call, whose local_experts is the complement of the experts
+// that helper computes, so every helper receives exactly its own routes.
+//
+// The partition and the prefill routes use a per-layer local-expert bitset local_experts: I32 [16]
+// holding U32 bit patterns, bit e % 32 of word e / 32 set when expert e is local
+// (kMoeExpertMaskWords).
 
 /**
  * The expert cache as moe_expert_partition sees one layer of it (ninfer/ops/moe_expert_cache.h):
@@ -61,13 +75,14 @@ struct MoePartitionMirrors {
  * The helper side passes the imported id and weight planes to moe_helper_experts as its routes.
  * The compact map stays on CUDA; no separate per-token helper mask is produced or needed.
  *
- * Shapes: x BF16 [2560,T]; expert_ids I32 [10,T] with ids in [0,512) (moe_route's output; an id
- * outside is clamped into [0,512), the Op then reads only documented buffers); route_weights FP32
- * [10,T]; local_experts I32 [16]; mirrors null or as MoePartitionMirrors; routed_local I32 [16];
- * compact_map I32 [T]; compact_count I32 [1] (a U32 count consumers may read as such); compact_x
- * BF16 [2560,C], compact_ids I32 [10,C] and compact_weights FP32 [10,C] for a capacity C >= T; 1 <=
- * T <= kMoeHelperMaxTokens. All are contiguous and 16-byte aligned (the activity and the side
- * 4-byte aligned); every output is disjoint from every input and from the other outputs.
+ * Shapes: x BF16 [H,T], H = 2560 or 768; expert_ids I32 [10,T] with ids in [0,512) (moe_route's
+ * output; an id outside is clamped into [0,512), the Op then reads only documented buffers);
+ * route_weights FP32 [10,T]; local_experts I32 [16]; mirrors null or as MoePartitionMirrors;
+ * routed_local I32 [16]; compact_map I32 [T]; compact_count I32 [1] (a U32 count consumers may read
+ * as such); compact_x BF16 [H,C], compact_ids I32 [10,C] and compact_weights FP32 [10,C] for a
+ * capacity C >= T; 1 <= T <= kMoeHelperMaxTokens. All are contiguous and 16-byte aligned (the
+ * activity and the side 4-byte aligned); every output is disjoint from every input and from the
+ * other outputs.
  *
  * Residency: activity[kMoeMirrorSlots] is 0 only when no expert outside S is resident (the cache
  * keeps that count exact, MoeMirrorState). The schedule must not make a routed expert of this layer
@@ -90,6 +105,30 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
                           Tensor& routed_local, Tensor& compact_map, Tensor& compact_count,
                           Tensor& compact_x, Tensor& compact_ids, Tensor& compact_weights,
                           cudaStream_t stream);
+
+// A Nano decode/verification destination. These are CUDA tensors: elsewhere I32 [16], map
+// and source I32 [T], count I32 [1], ids I32 [10,T], weights FP32 [10,T].
+struct MoePairedPartitionPanel {
+    Tensor elsewhere;
+    Tensor map;
+    Tensor count;
+    Tensor source;
+    Tensor ids;
+    Tensor weights;
+};
+
+/**
+ * Packs two independent Nano packets from aligned contiguous I32 ids and FP32 weights [10,T],
+ * 1 <= T <= 48. A clear bit of elsewhere sends a route, including a zero-weight slot. Each
+ * panel matches moe_expert_partition without mirrors (the complements already encode mirror
+ * selections), except that source[r] is the original column for compact row r instead of a
+ * copy of its activation row. For r >= count, source is -1 and metadata is not written.
+ * All tensors must be 16-byte aligned; outputs must be disjoint from all other tensors. Caller
+ * owns them through completion on stream. Invalid arguments throw before queuing work.
+ */
+void moe_expert_partition_paired(const Tensor& ids, const Tensor& weights,
+                                 const std::array<MoePairedPartitionPanel, 2>& panels,
+                                 cudaStream_t stream);
 
 /**
  * Op: moe_expert_prefill_routes
@@ -137,5 +176,52 @@ void moe_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_wei
  */
 void moe_expert_prefill_join(const Tensor& partial, const Tensor& helper, Tensor& y,
                              cudaStream_t stream);
+
+// The most helpers one moe_expert_join adds.
+inline constexpr std::int32_t kMoeJoinMaxHelpers = 2;
+
+/**
+ * One helper's partial sums as moe_expert_join reads them: sums FP32 [768,C] and column_of_token
+ * I32 [T], the helper's compact_map (moe_expert_partition), or empty (null data) when token t's sum
+ * is column t (prefill, whose requests are not compacted).
+ */
+struct MoeHelperPartial {
+    Tensor sums;
+    Tensor column_of_token;
+};
+
+/**
+ * Op: moe_expert_join
+ *
+ * The routed experts' sum over both cards and its RMSNorm. With c_h(t) = column_of_token_h[t], or t
+ * without a map:
+ *
+ *   m[:,t] = BF16(partial[:,t] + sum_h sums_h[:, c_h(t)])        over the helpers with c_h(t) >= 0
+ *   y[:,t] = m[:,t] * norm / sqrt((1/768) sum_d m[d,t]^2 + eps)
+ *
+ * The FP32 additions run in the order of `helpers`, starting from the 5090's unrounded local
+ * partial, and the sum is rounded once to BF16 (nearest even), so m is exact for given operands. y
+ * has the bits that ops::rmsnorm gives for m, and that Op's criterion. A token no helper serves has
+ * m = BF16(partial[:,t]), and columns that no token names are not read, so they may hold anything.
+ *
+ * nonfinite[h] becomes 1 when a sum read from helper h is infinite or NaN, and otherwise keeps its
+ * value: over the calls of a round it says whether any helper sent such a sum, which finite inputs
+ * never produce. Helpers beyond the given ones and the local partial are not judged.
+ *
+ * Shapes, at the Nano geometry only: partial FP32 [768,T]; one to kMoeJoinMaxHelpers helpers, each
+ * with sums FP32 [768,C], C >= T, and a map with entries in [-1,C) (a larger entry is clamped to
+ * C-1, so the Op reads only its operands); norm BF16 [768], the plain weight; eps positive and
+ * finite; y BF16 [768,T]; 1 <= T <= kMoeMaxTokens. All are
+ * contiguous, 16-byte aligned device memory, and y is disjoint from every input. nonfinite I32
+ * [kMoeJoinMaxHelpers], 16-byte aligned and disjoint from everything else, may be mapped host
+ * memory, since it is written only for such a sum. The sums must be
+ * complete in stream order; the Op does not wait for a helper and does not read a mailbox.
+ * Asynchronous on `stream`, one CTA per token, graph-capturable (the maps and sums are read on the
+ * device), no workspace. Invalid shapes, dtypes, alignment, aliasing or helper counts
+ * throw std::invalid_argument before any work is queued.
+ */
+void moe_expert_join(const Tensor& partial, std::span<const MoeHelperPartial> helpers,
+                     const Tensor& norm, float eps, Tensor& y, Tensor& nonfinite,
+                     cudaStream_t stream);
 
 } // namespace ninfer::ops

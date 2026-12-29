@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <string>
 
@@ -50,11 +51,36 @@ void mailbox_test_nonce(const void* x, const void* ids, const void* weights, voi
                         const std::uint32_t* count, std::uint64_t* flag, const std::uint64_t* value,
                         std::uint32_t* bad, const ninfer::HipStream& stream) {
     nonce<<<1, 256, 0, static_cast<hipStream_t>(stream.get())>>>(x, ids, weights, out, count, flag,
-                                                                  value, bad);
+                                                                 value, bad);
     const auto status = hipGetLastError();
     if (status != hipSuccess) {
         throw ninfer::HipError(std::string("nonce launch: ") + hipGetErrorString(status));
     }
+}
+
+// One CTA. Nano's prefill stand-in for the expert Op: FP32-sized word i of answer row r is word
+// i % 384 of the row's BF16 [768] activations XOR one id and one weight of the row, the request
+// seed and i, so a plane of another request or row shows. n is *count (0 after a failure).
+__global__ void nano_answer(const std::uint32_t* x, const std::uint32_t* ids,
+                            const std::uint32_t* weights, std::uint32_t* y,
+                            const std::uint32_t* count, std::uint32_t seed, bool finite) {
+    constexpr std::uint32_t kX = 384, kRoutes = 10, kY = 768;
+    for (std::uint32_t w = threadIdx.x; w < *count * kY; w += blockDim.x) {
+        const std::uint32_t row = w / kY, i = w % kY;
+        const auto bits = x[row * kX + i % kX] ^ ids[row * kRoutes + i % kRoutes] ^
+                          weights[row * kRoutes + i / kRoutes % kRoutes] ^ (seed << 20U) ^ i;
+        y[w]            = finite ? (bits & 0x807fffffU) | 0x3f000000U : bits;
+    }
+}
+
+void mailbox_test_nano_answer(const void* x, const void* ids, const void* weights, void* y,
+                              const std::uint32_t* count, std::uint32_t seed,
+                              const ninfer::HipStream& stream, bool finite) {
+    nano_answer<<<1, 256, 0, static_cast<hipStream_t>(stream.get())>>>(
+        static_cast<const std::uint32_t*>(x), static_cast<const std::uint32_t*>(ids),
+        static_cast<const std::uint32_t*>(weights), static_cast<std::uint32_t*>(y), count, seed,
+        finite);
+    if (hipGetLastError() != hipSuccess) { throw ninfer::HipError("nano answer launch failed"); }
 }
 
 // Single-writer injected runtime failure, before any real packet processing.
@@ -75,15 +101,15 @@ void mailbox_test_fail(ninfer::ExpertMailboxView view, const ninfer::HipStream& 
     }
 }
 
-void mailbox_test_delay(const ninfer::HipStream& stream) {
+void mailbox_test_delay(const ninfer::HipStream& stream, std::chrono::milliseconds hold) {
     int device = 0, rate = 0;
     auto status = hipGetDevice(&device);
     if (status == hipSuccess) {
         status = hipDeviceGetAttribute(&rate, hipDeviceAttributeWallClockRate, device);
     }
     if (status != hipSuccess || rate <= 0) { throw ninfer::HipError("nonce clock query failed"); }
-    delay<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(static_cast<std::uint64_t>(rate) *
-                                                               20);
+    delay<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(
+        static_cast<std::uint64_t>(rate) * static_cast<std::uint64_t>(hold.count()));
     status = hipGetLastError();
     if (status != hipSuccess) { throw ninfer::HipError("nonce delay launch failed"); }
 }
@@ -92,7 +118,7 @@ void mailbox_test_delay(const ninfer::HipStream& stream) {
 // stream joinable even if the test fails before writing the cancellation line.
 __global__ void wait_for_cancel(ninfer::ExpertWireLines view, std::uint64_t ticks) {
     const auto sequence = view.control->sequence;
-    const auto start = static_cast<std::uint64_t>(wall_clock64());
+    const auto start    = static_cast<std::uint64_t>(wall_clock64());
     while (__hip_atomic_load(&view.cancellation->sequence, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_SYSTEM) != sequence &&
            static_cast<std::uint64_t>(wall_clock64()) - start < ticks) {
@@ -121,7 +147,9 @@ void mailbox_test_wait_for_cancel(ninfer::ExpertPrefillView view, const ninfer::
 // rows (1280 words per row) is the activation word XOR seed. n is *count (0 after a failure).
 __global__ void prefill_echo(const std::uint32_t* x, std::uint32_t* out, const std::uint32_t* count,
                              std::uint32_t seed) {
-    for (std::uint32_t i = threadIdx.x; i < *count * 1280; i += blockDim.x) { out[i] = x[i] ^ seed; }
+    for (std::uint32_t i = threadIdx.x; i < *count * 1280; i += blockDim.x) {
+        out[i] = x[i] ^ seed;
+    }
 }
 
 void mailbox_test_prefill_echo(const void* x, void* out, const std::uint32_t* count,
@@ -141,7 +169,9 @@ std::uint64_t wall_clock_ticks_per_second(const ninfer::HipStream& stream) {
     if (status == hipSuccess) {
         status = hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, device);
     }
-    if (status != hipSuccess || rate_khz <= 0) { throw ninfer::HipError("fuzz clock query failed"); }
+    if (status != hipSuccess || rate_khz <= 0) {
+        throw ninfer::HipError("fuzz clock query failed");
+    }
     return static_cast<std::uint64_t>(rate_khz) * 1000;
 }
 
@@ -201,8 +231,8 @@ __global__ void fuzz_reader(const std::uint64_t* word, const std::uint64_t* stop
 
 void mailbox_test_fuzz_writer(std::uint64_t* word, std::uint64_t* stop, double seconds,
                               std::uint64_t* steps, const ninfer::HipStream& stream) {
-    const auto ticks = static_cast<std::uint64_t>(seconds * static_cast<double>(
-                                                                wall_clock_ticks_per_second(stream)));
+    const auto ticks = static_cast<std::uint64_t>(
+        seconds * static_cast<double>(wall_clock_ticks_per_second(stream)));
     fuzz_writer<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(word, stop, ticks, steps);
     if (hipGetLastError() != hipSuccess) { throw ninfer::HipError("fuzz writer launch failed"); }
 }
@@ -226,8 +256,9 @@ void mailbox_test_hip_copy_loop(const std::atomic<bool>& stop, const ninfer::Hip
     const auto queue = static_cast<hipStream_t>(stream.get());
     for (bool upload = true; !stop.load(std::memory_order_relaxed); upload = !upload) {
         auto status =
-            upload ? hipMemcpyAsync(device.data(), host.data(), kBytes, hipMemcpyHostToDevice, queue)
-                   : hipMemcpyAsync(host.data(), device.data(), kBytes, hipMemcpyDeviceToHost, queue);
+            upload
+                ? hipMemcpyAsync(device.data(), host.data(), kBytes, hipMemcpyHostToDevice, queue)
+                : hipMemcpyAsync(host.data(), device.data(), kBytes, hipMemcpyDeviceToHost, queue);
         if (status == hipSuccess) { status = hipStreamSynchronize(queue); }
         if (status != hipSuccess) {
             throw ninfer::HipError(std::string("fuzz copy loop: ") + hipGetErrorString(status));

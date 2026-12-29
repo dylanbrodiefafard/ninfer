@@ -138,7 +138,9 @@ Mistral 5 Nano uses its MTP head when present (`--spec mtp`, selected by default
 applied up to three times. `--draft-tokens N` sets the ceiling in 0..3, where 0 selects 3. Adaptive
 MTP (`--adaptive-draft`, the default) chooses K0 through that ceiling. Draft steps use greedy
 proposals from the NVFP4 output-head copy. Verification uses the BF16 head and one-hot proposals
-under every sampler. Nano rejects `--lm-head-draft` and the DFlash options.
+under every sampler. A round holds at most 48 packed columns (requests times drafts plus one), so a
+round of 13 to 16 requests drafts at most two tokens and one of 17 to 24 at most one: fixed and
+adaptive drafting both lower their count for that round. Nano rejects `--lm-head-draft` and the DFlash options.
 
 On these two models the [chain controller](maintainer/concurrent-inference-architecture.md#adaptive-chain-width)
 selects one width per compact batch. A K0 round still verifies the root, so the speculative
@@ -183,7 +185,10 @@ The RTX 5090 tree investigation is in
 | `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-idle-timeout SECONDS` | paged-Program identities (Flash-Next, Qwen4-35B-A3B, mistral5-nano) with a RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with such an identity's RAM tier enabled; otherwise `0` |
-| `--kv-idle-headroom TOKENS` | paged-Program idle expiry stops once the expert cache can hold its flex demand (zero on Qwen4-35B-A3B) plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
+| `--kv-idle-headroom TOKENS` | paged-Program idle expiry stops once the expert cache can hold its flex demand (zero on Qwen4-35B-A3B) plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000`; `0` for mistral5-nano with `--expert-helper-pci`, whose cache measures its demand |
+| `--kv-idle-timeout-tool SECONDS` | paged-Program identities: the idle timeout of a lane whose last reply ended with a tool call, while the expert floor is met; requires an enabled idle timeout | `60`, or `--kv-idle-timeout` if longer, for mistral5-nano with `--expert-helper-pci`; otherwise `--kv-idle-timeout` |
+| `--kv-expert-floor TOKENS` | paged-Program identities: KV tokens (rounded up to whole extents) kept free for the expert cache; while fewer are free, every idle lane but the most recent leaves after `--kv-idle-floor-timeout`, whatever the cache's demand; `0` disables; requires an enabled idle timeout | `522240` for mistral5-nano with `--expert-helper-pci`; otherwise `0` |
+| `--kv-idle-floor-timeout SECONDS` | the idle timeout below the expert floor; at most the other two | `15`, or the shortest of the other two |
 | `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes inside the RAM budget; nonzero requires RAM capacity | `0` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
@@ -206,8 +211,14 @@ The RTX 5090 tree investigation is in
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | Qwen4-family identities (qwen3.8-flash-next and qwen4-35b-a3b) only, and required by them: the target's 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | Qwen4-family identities only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value Flash-Next's real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. On qwen4-35b-a3b a 4 GiB tier shortened prose decode rounds by 5–6% at 8–12 concurrent requests and code or single-request rounds by at most 1%. Other targets reject it | `off` |
-| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM holding routed-expert records its VRAM cache does not, read through mapped memory; the records neither holds are read from the artifact on demand. `all` pins every record outside VRAM (about 23 GiB beside a 23 GiB VRAM placement). Other targets reject it | `all` |
-| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
+| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM holding routed-expert records its VRAM cache does not, read through mapped memory; the records neither holds are read from the artifact on demand. `all` pins every record outside VRAM (about 23 GiB beside a 23 GiB VRAM placement). With `--expert-helper-pci` it sizes the shared pool of copies of helper-owned records instead (unset or `all`: 8192), and the experts at home in host RAM are pinned besides. Other targets reject it | `all` |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental gfx1201 R9700 expert helper for decode, verification and prefill: one address for Flash-Next, up to two for mistral5-nano by repeating the flag; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
+| `--expert-helper-return serial\|concurrent[:W]` | Startup-only Nano FP32 returns for decode and verification. Explicit selection requires exactly two helpers. Concurrent mode uses one acquire/copy launch at packed widths ≥ W (1–48, default 33); below W it uses serial | `serial` (omitted) |
+| `--expert-helper-dispatch serial\|paired` | Startup-only Nano decode/verification dispatch qualification. `paired` packs routes in one pass and publishes both requests from one CUDA launch. Explicit `serial` or `paired` requires mistral5-nano with exactly two helpers. Neither changes prefill | `serial` (omitted) |
+| `--expert-counts PATH` | mistral5-nano with `--expert-helper-pci` only: a local file with one decode count per routed expert, and nothing about any request. The server reads it to place the experts, adds its own counts every five minutes while idle and at shutdown, and the next start uses them. Each layer keeps the weight of at most a million columns, so old use fades. A missing file starts from the compiled counts; a file that is not this model's counts file is ignored with a warning and never written | unset |
+| `--expert-mirrors ram\|any` | mistral5-nano with `--expert-helper-pci` only: which helper-owned experts can also have a copy in the RTX 5090's expert cache: those that `--expert-ram-capacity` holds in host RAM, or any, read back from their owning helpers in the background. `any` pins about 27 MB more host RAM per helper and works with a small `--expert-ram-capacity` | `ram` |
+| `--output-head bf16\|mxfp8-rescore` | mistral5-nano with `--spec mtp` only: the logits of speculative rounds. `mxfp8-rescore` computes them with an 8-bit copy of the output head, made at startup, and computes the best ones of every position (at most 192, and as many of the allowed tokens under a token mask) again with the BF16 head. Rounds of more than 45 columns, prompts and scoring keep the BF16 head. The copy takes 792 MiB of device memory, which would otherwise hold 249 routed experts | `bf16` |
+| `--expert-counts-history PATH` | mistral5-nano with `--expert-helper-pci` only: appends the expert use of every ten minutes with decode rounds as one JSON line, from which a default placement can be made ([Expert counts history](serving.md#expert-counts-history)). Not the file of `--expert-counts` | unset |
 | `--expert-residency static\|adaptive` | Flash-Next with `--expert-helper-pci` only: `adaptive` moves routed-expert records between the 5090's fixed slots, the helper's bank and pinned host RAM while serving, following decayed decode/verification lookup rates ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)); `static` keeps the startup placement. Adaptive adds 8 empty host slots per codec and registers the host pool with HIP | `static` |
 | `--expert-residency-half-life LOOKUPS` | adaptive only: routed-set lookups over which a record's rate decays by half; the re-move guard is a quarter of it | `33554432` |
 | `--expert-residency-hysteresis RATIO` | adaptive only: an exchange needs the promoted record's rate at least `RATIO` times the demoted one's (plus 16 lookups); at least 1 | `1.25` |
@@ -318,22 +329,46 @@ conditions remain active, and raw output does not apply this structured-output g
 
 Run `./build/apps/ninfer --help` for the exact option contract.
 
-### Experimental Flash-Next expert helper
+### Experimental expert helper
 
-`--expert-helper-pci 0000:13:00.0` selects a full PCI address (four hex domain digits, two bus,
-two device, one function; device 00–1f and function 0–7), normalized to lowercase. Empty,
-malformed or abbreviated addresses are rejected. Only `qwen3.8-flash-next` accepts the option;
-OFF builds report that `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` is required. Use the
-[dual-card build](maintainer/code-quality.md#opt-in-dual-card-development-container); the default
-CUDA-only build and execution remain unchanged.
+`--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` selects a full PCI address (four hex domain
+digits, two bus, two device, one function; device 00–1f and function 0–7), normalized to lowercase.
+Repeat the flag once for a second `mistral5-nano` helper; list the faster-link card first if the
+links differ. `qwen3.8-flash-next` accepts exactly one address when the flag is used. Duplicate,
+empty, malformed or abbreviated addresses are rejected. Both targets require a build with
+`NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; omitting the option keeps the CUDA-only path.
 
-Dual-card runs need `ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` (the `Uuid` of the `gfx1201` agent
-in `rocminfo`) and `HIP_VISIBLE_DEVICES=0` in the environment: the HIP runtime also honors
-`CUDA_VISIBLE_DEVICES` as its device filter, so a `CUDA_VISIBLE_DEVICES` that selects the NVIDIA
-primary hides the R9700 unless `HIP_VISIBLE_DEVICES` is set, and startup then fails naming this
-cause. The dual-card container script sets both.
+Set `ROCR_VISIBLE_DEVICES` to the selected ROCm GPU UUIDs (from `rocminfo`; comma-separated for
+two) and `HIP_VISIBLE_DEVICES` to `0` or `0,1`, respectively. Without the HIP override, a
+`CUDA_VISIBLE_DEVICES` selecting the NVIDIA primary can hide the helpers. Nano also requires
+`HSA_USE_SVM=0` and `HSA_USERPTR_FOR_PAGED_MEM=0`.
 
-The helper owns immutable resident experts chosen from the compiled CALIB profile and computes
+Nano places every routed expert at one fixed home: the RTX 5090, one of the helper banks, or
+pinned host RAM. Each helper computes its own routes in decode, verification and prefill. The
+primary caches eligible copies in the rest of its expert memory and in KV extents no request
+reserves. See the [Nano placement and execution contract](maintainer/mistral5-nano-expert-helper.md#startup-placement-and-execution)
+for the split and [serving](serving.md#experimental-expert-helper-startup) for failure behavior.
+
+`--routed-prepare host|published` is a startup-only Nano option on both the CLI and server.
+Omission selects `host` during qualification. Explicit `published` requires a helper backend,
+no host-home experts in the finalized placement, and all enabled MTP experts at home on the
+primary. Host copies of bank records are mirror sources, not a host tail. An ineligible request
+fails startup; the readiness log names the selected mode and why. Published preparation removes
+the per-layer host route-ID wait in decode, verification and MTP drafting; prefill is unchanged.
+
+The periodic `expert uses` console line appends at most 512 bytes of helper statistics from
+previously settled rounds, including discarded work. It combines decode and verification in packed-width classes
+(1–4, 5–16, and 17–48 columns, including verification padding), splitting a class at the
+cutover if needed. Each class is tagged `S` (serial) or `C` (concurrent). Each helper’s tuple reports its share of trunk
+layers and, when stamped, the mean tile-zero poll time per routed layer and the sum of its poll
+times averaged over stamped rounds, in microseconds. Concurrent polls can overlap and are not
+additive measures of exposed time. Bank-backed mirror decisions use a separate concurrent
+sample: the maximum exposed reply wait per layer, excluding CTA scheduling and payload copies.
+`skew-us` is helper 1’s publish-end time minus helper 0’s,
+averaged over stamped layers served by both. `--expert-mirrors ram` does not fetch CUDA stamps;
+transport experiments then report just the shares and mode tags. The base counters are unchanged.
+
+For Flash-Next, the helper owns immutable resident experts chosen from the compiled CALIB profile and computes
 them in decode, verification and prefill; prefill sends it the routed-expert activations in the
 `--expert-prefill-activation` form (E4M3 rows with FP32 scales by default). Idle KV extents lent to the primary's
 expert cache hold host-tail experts and mirrors (copies) of helper F3 experts in one pool ranked
@@ -450,10 +485,12 @@ read from the artifact. Its KV pool holds the FP8 state of
 its eight sparse-attention blocks (about 5.2 KiB per token, `--kv-dtype fp8`); `--kv-capacity auto`
 reserves `--max-concurrency` × `--max-context` tokens, and an explicit pool must hold at least one
 request's context. A prompt is processed in `--prefill-chunk`-token steps (at most and by default 16,384), the
-unit between which other requests decode. A step wider than 4,096 tokens runs layer-major over
+unit between which other requests decode. The CLI fixes this size at startup. In `ninfer-serve` it
+is the workspace limit; the [internal prefill control](serving.md#mistral-5-nano-prefill-control)
+can change the effective dispatch size at the next step boundary. A step wider than 4,096 tokens runs layer-major over
 4,096-token sub-chunks with one expert staging per MoE layer, so a wider step prefills a long
 prompt faster for about 0.1 GiB more activation memory per 4,096 tokens, and holds other
-requests' decode longer. It serves one to twelve requests with the retention,
+requests' decode longer. It serves one to twenty-four requests with the retention,
 RAM/SSD tier, window and suspension behavior described here, without CUDA Graphs
 (`--no-cuda-graph` changes nothing); its MTP head is its only drafter (see speculative decoding
 above). It rejects `--spec dflash`, `--lm-head-draft`, `--dflash-*`, `--context-checkpoints`,

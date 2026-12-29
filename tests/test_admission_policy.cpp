@@ -191,6 +191,14 @@ int main() {
         check(!burst.remaining_budget() && burst.admissions() == 0 && burst.allows_admission(),
               "decode completion did not start a fresh admission interval");
 
+    burst.observe_membership(3, 1, 1);
+    burst.consume_admission();
+    burst.require_decode();
+    burst.observe_membership(3, 2, 2);
+    failures += check(!burst.allows_admission(), "a required decode did not end the burst");
+    burst.complete_decode();
+    failures += check(burst.allows_admission(), "a required decode outlived the decode");
+
     // Empty membership is startup/pure-prefill mode, not decode debt. Membership transitions
     // reset stale debt, while malformed worker snapshots are rejected before scheduling work.
     burst.observe_membership(3, 0, 0);

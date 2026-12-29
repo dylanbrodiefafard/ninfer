@@ -10,8 +10,24 @@ ninfer_mistral5_leaf(ninfer_mistral5_nano mistral5_nano)
 # LoadedModel retains the frontend resource in the shared frontend's resource type.
 target_include_directories(ninfer_mistral5_nano PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
-target_link_libraries(ninfer_mistral5_nano PUBLIC ninfer_artifact ninfer_core ninfer_ops)
+target_link_libraries(ninfer_mistral5_nano PUBLIC ninfer_mistral5_expert_cache_policy
+  ninfer_artifact ninfer_core ninfer_ops)
 ninfer_internal_includes(ninfer_mistral5_nano)
+
+if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  add_library(ninfer_mistral5_nano_helper_hip STATIC
+    ${NINFER_MISTRAL5_DIR}/impl/runtime/expert_helper.hip)
+  ninfer_hip_target(ninfer_mistral5_nano_helper_hip)
+  target_include_directories(ninfer_mistral5_nano_helper_hip PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  # The HIP translation unit needs only the leaf namespace (impl/leaf_namespace.h).
+  target_compile_definitions(ninfer_mistral5_nano_helper_hip PRIVATE
+    NINFER_MISTRAL5_LEAF_NS=mistral5_nano)
+  target_link_libraries(ninfer_mistral5_nano_helper_hip PRIVATE ninfer_hip_core ninfer_hip_ops)
+  target_sources(ninfer_mistral5_nano PRIVATE ${NINFER_MISTRAL5_HELPER_SOURCES})
+  # Every includer of Program and Forward must see the same members.
+  target_compile_definitions(ninfer_mistral5_nano PUBLIC NINFER_ENABLE_HIP_EXPERT_HELPER)
+  target_link_libraries(ninfer_mistral5_nano PRIVATE ninfer_mistral5_nano_helper_hip)
+endif()
 
 # The package, the leaf's EngineProgram and its registry entry compile into ninfer_engine, as this
 # leaf.

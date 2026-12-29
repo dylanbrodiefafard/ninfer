@@ -13,6 +13,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -30,10 +31,13 @@ struct CloseFile {
 using File = std::unique_ptr<std::FILE, CloseFile>;
 
 // Opens `path` for one exclusive append session and writes the session header
-// {"type":"session","version":version}. Rejects a symlink as the final component and every
-// non-regular file before any lock or write; a torn tail of an earlier session is separated by a
-// newline. Throws std::system_error, std::invalid_argument or std::runtime_error with the path.
-[[nodiscard]] File open(const std::filesystem::path& path, int version);
+// {"type":"session","version":version}. A file of `max_bytes` or more is first renamed to
+// `path`.1, replacing that one. `name` begins the messages. Rejects a symlink as the final
+// component and every non-regular file before any lock or write; a torn tail of an earlier session
+// is separated by a newline. Throws std::system_error, std::invalid_argument or std::runtime_error
+// with the path.
+[[nodiscard]] File open(const std::filesystem::path& path, int version, const char* name,
+                        std::uint64_t max_bytes);
 // Appends one line; throws std::system_error on a short write.
 void append_line(std::FILE* file, std::string_view line);
 // Appends {"type":"drops","count":count}.
@@ -84,22 +88,28 @@ private:
  * writer after it drains the at most one ringful still queued, appends the final drops record,
  * flushes and closes; these writes cannot be interrupted, so a stalled filesystem stalls
  * destruction until its writes return. An output error disables the log, reports it once on
- * stderr and counts every later batch as dropped.
+ * stderr and counts every later batch as dropped. Once the session has written max_bytes, full()
+ * tells the producer to end it; later batches are still written.
  */
 template <class Record, std::string (*Encode)(const Record&), int Version>
 class RecordLog {
 public:
     using Queue = RecordQueue<Record>;
 
-    explicit RecordLog(const std::filesystem::path& path)
-        : file_(record_log::open(path, Version)),
+    static constexpr std::uint64_t kUnlimited = std::numeric_limits<std::uint64_t>::max();
+
+    // `name` begins the messages on stderr; a string literal.
+    RecordLog(const std::filesystem::path& path, const char* name,
+              std::uint64_t max_bytes = kUnlimited)
+        : name_(name), max_bytes_(max_bytes),
+          file_(record_log::open(path, Version, name, max_bytes)),
           writer_([this](const std::stop_token& stop) { run(stop); }) {}
 
     ~RecordLog() {
         writer_.request_stop();
         writer_.join();
         file_.reset();
-        std::clog << "speculation log: dropped records=" << dropped() << '\n';
+        std::clog << name_ << ": dropped records=" << dropped() << '\n';
     }
 
     RecordLog(const RecordLog&)            = delete;
@@ -115,18 +125,25 @@ public:
         return dropped_.load(std::memory_order_relaxed);
     }
 
+    // Whether the session has written max_bytes.
+    [[nodiscard]] bool full() const noexcept { return full_.load(std::memory_order_relaxed); }
+
 private:
     void run(const std::stop_token& stop) noexcept {
         try {
             std::uint64_t reported_drops = 0;
+            std::uint64_t written        = 0;
             for (;;) {
                 const bool stopping = stop.stop_requested();
                 Record record;
                 std::size_t count = 0;
                 while (count < Queue::capacity && queue_.try_pop(record)) {
-                    record_log::append_line(file_.get(), Encode(record));
+                    const std::string line = Encode(record);
+                    record_log::append_line(file_.get(), line);
+                    written += line.size() + 1;
                     ++count;
                 }
+                if (written >= max_bytes_) { full_.store(true, std::memory_order_relaxed); }
                 const auto drops  = dropped();
                 const bool report = drops != reported_drops || stopping;
                 if (report) {
@@ -142,16 +159,18 @@ private:
             }
         } catch (const std::exception& error) {
             failed_.store(true, std::memory_order_relaxed);
-            std::cerr << "speculation log disabled after output error (pending records may be "
-                         "lost): "
+            std::cerr << name_ << " disabled after output error (pending records may be lost): "
                       << error.what() << '\n';
         }
     }
 
+    const char* name_;
+    std::uint64_t max_bytes_;
     record_log::File file_;
     Queue queue_;
     std::atomic<std::uint64_t> dropped_{0};
     std::atomic<bool> failed_{false};
+    std::atomic<bool> full_{false};
     std::jthread writer_;
 };
 

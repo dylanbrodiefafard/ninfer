@@ -45,6 +45,10 @@ public:
     static constexpr std::size_t window                  = 256;
     static constexpr std::size_t minimum_repeated_tokens = 4096;
 
+    // After detection: where the second copy of the passage that proved the repetition begins, in
+    // tokens of the observed span.
+    [[nodiscard]] std::size_t second_copy() const noexcept { return second_copy_; }
+
     [[nodiscard]] bool observe(std::span<const TokenId> generated) {
         if (generated.size() < processed_) { *this = {}; }
         while (processed_ < generated.size()) {
@@ -68,18 +72,24 @@ public:
                 }
                 if (processed_ - occurrence.last_end >= window) {
                     occurrence.last_end = processed_;
-                    has_three_ |= ++occurrence.copies >= 3;
+                    if (++occurrence.copies == 2) { occurrence.second_begin = begin; }
+                    has_three_ |= occurrence.copies >= 3;
                 }
-                if (has_three_ && repeated_tokens_ >= minimum_repeated_tokens) { return true; }
+                if (has_three_ && repeated_tokens_ >= minimum_repeated_tokens) {
+                    // An overlapping window has not completed a second copy yet; its own begin
+                    // is then the latest bound.
+                    second_copy_ = occurrence.copies >= 2 ? occurrence.second_begin : begin;
+                    return true;
+                }
                 break;
             }
-            if (!found) { occurrences_.emplace(hash_, Occurrence{begin, processed_, 1}); }
+            if (!found) { occurrences_.emplace(hash_, Occurrence{begin, processed_, 1, begin}); }
         }
         return false;
     }
 private:
     struct Occurrence {
-        std::size_t first_begin, last_end, copies;
+        std::size_t first_begin, last_end, copies, second_begin;
     };
 
     static constexpr std::uint64_t atom(TokenId token) {
@@ -94,8 +104,9 @@ private:
     }();
     std::size_t processed_       = 0;
     std::size_t repeated_tokens_ = 0, covered_end_ = 0;
-    bool has_three_     = false;
-    std::uint64_t hash_ = 0;
+    std::size_t second_copy_ = 0;
+    bool has_three_          = false;
+    std::uint64_t hash_      = 0;
     std::unordered_multimap<std::uint64_t, Occurrence> occurrences_;
 };
 
@@ -104,12 +115,17 @@ private:
 // A proved repeat stays latched even if the same decode round later reaches EOS.
 class RepeatedChannelSpan {
 public:
+    RepeatedChannelSpan() = default;
+
+    // Observes an attempt from token `position` on.
+    explicit RepeatedChannelSpan(std::size_t position) : position_(position) {}
+
     void observe(std::span<const TokenId> tokens,
                  std::span<const std::optional<OutputChannel>> channels, OutputChannel channel) {
         if (tokens.size() != channels.size()) {
             throw std::logic_error("repetition attribution size mismatch");
         }
-        for (std::size_t i = 0; i < tokens.size() && !detected_; ++i) {
+        for (std::size_t i = 0; i < tokens.size() && !detected_; ++i, ++position_) {
             if (channels[i] != channel) {
                 tokens_.clear();
                 detector_ = {};
@@ -117,11 +133,19 @@ public:
             }
             tokens_.push_back(tokens[i]);
             detected_ = detector_.observe(tokens_);
+            if (detected_) {
+                second_copy_ = position_ + 1 - tokens_.size() + detector_.second_copy();
+            }
         }
     }
 
     [[nodiscard]] bool detected() const noexcept { return detected_; }
+
+    // After detection: RepeatedTokenSpan::second_copy() in token indices of the attempt.
+    [[nodiscard]] std::size_t second_copy() const noexcept { return second_copy_; }
 private:
+    std::size_t position_    = 0;
+    std::size_t second_copy_ = 0;
     std::vector<TokenId> tokens_;
     RepeatedTokenSpan detector_;
     bool detected_ = false;

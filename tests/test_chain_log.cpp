@@ -95,7 +95,7 @@ void check_records(const std::filesystem::path& path) {
                             .temperature   = 1.0F,
                             .outcome       = rt::ChainLogOutcome::Cancelled}};
     {
-        rt::ChainLog log(path);
+        rt::ChainLog log(path, "speculation log");
         log.submit(batch);
         const std::vector<rt::ChainLogRecord> too_many(rt::ChainLog::Queue::capacity + 1,
                                                        batch.front());

@@ -3,6 +3,7 @@
 #include "targets/qwen4/impl/config.h"
 
 #include "core/expert_mailbox.h"
+#include "targets/qwen4/impl/runtime/expert_helper_link.h"
 #include "targets/qwen4/impl/runtime/expert_helper_placement.h"
 #include "targets/qwen4/impl/runtime/expert_directory.h"
 #include "targets/qwen4/impl/runtime/expert_side_table.h"
@@ -49,7 +50,7 @@ struct ExpertRoundPanels {
     // Whole-round FP32 sums in token order. The split ring reads its slice from the primary
     // ring's panel instead, so its own local_partial is null.
     float* local_partial;
-    ExpertDecodeResult* remote_partial;
+    HelperResult* remote_partial;
     std::uint16_t* compact_x;
     std::int32_t* compact_ids;
     float* compact_weights;
@@ -94,8 +95,8 @@ struct ExpertHelperCudaView {
     std::int32_t* prefill_ids;
     float* prefill_weights;
     std::uint16_t* prefill_remote;
-    std::array<float*, kExpertPrefillRing> prefill_partial;
-    std::array<float*, kExpertPrefillRing> prefill_write_scale;
+    std::array<float*, kHelperPrefillEntries> prefill_partial;
+    std::array<float*, kHelperPrefillEntries> prefill_write_scale;
 };
 
 inline constexpr std::uint32_t kHelperPrefillMaxTokens = 4096;
@@ -157,9 +158,10 @@ public:
     ExpertHelper& operator=(const ExpertHelper&) = delete;
     // CUDA device bytes of the helper's panels: each ring's ExpertRoundPanels (routed local set,
     // partials and compact sources; with a split ring also the halves' round inputs and write
-    // scales) for decode/verify rounds of up to max_tokens in [1, kExpertMailboxMaxTokens] columns
-    // and second halves of pipelined rounds of up to split_tokens in [0, kExpertMailboxMaxTokens]
-    // columns (0: no pipelined round, no split ring). Only the split ring needs the round-wide
+    // scales) for decode/verify rounds of up to max_tokens in [1, kMaxLanes * kDflashWidth]
+    // columns and second halves of pipelined rounds of up to split_tokens in [0, kMaxLanes *
+    // kDflashWidth] columns (0: no pipelined round, no split ring). Only the split ring needs the
+    // round-wide
     // routed-id panel of max_tokens columns the second half admits from. The total also includes
     // the side table and the prefill panels for requests of prefill_tokens.
     [[nodiscard]] static std::size_t cuda_device_bytes(std::uint32_t max_tokens,

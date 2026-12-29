@@ -169,9 +169,9 @@ int run_lanes_bench(const Options& options, std::span<const std::int32_t> stream
         if (!dump) { throw std::runtime_error("cannot write generated token dump"); }
         const double rate = static_cast<double>(measured_tokens) / decode_seconds;
         report << "{\"expert_helper_pci\":";
-        if (options.expert_helper_pci) {
+        if (!options.expert_helper_pci.empty()) {
             // The parser limits this value to canonical hexadecimal PCI notation.
-            report << '"' << *options.expert_helper_pci << '"';
+            report << '"' << options.expert_helper_pci.front() << '"';
         } else {
             report << "null";
         }

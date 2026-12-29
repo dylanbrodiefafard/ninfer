@@ -86,6 +86,15 @@ void* allocate_registered_host(std::size_t capacity_bytes, std::size_t& mapping_
         mapping_bytes = 0;
         throw std::system_error(errno, std::generic_category(), "mmap HostPinnedArena");
     }
+    // A fork would write-protect the pages for copy-on-write. An expert helper that also registers
+    // the range (Flash-Next's adaptive residency) has every queue of the process stopped by that,
+    // as by any other invalidation of the range.
+    if (::madvise(mapping, mapping_bytes, MADV_DONTFORK) != 0) {
+        const int error = errno;
+        (void)::munmap(mapping, mapping_bytes);
+        mapping_bytes = 0;
+        throw std::system_error(error, std::generic_category(), "madvise HostPinnedArena");
+    }
 #ifdef MADV_NOHUGEPAGE
     // CUDA registration must pin every base page. Avoid first building transparent huge pages
     // that the driver immediately has to split while registering the same range.

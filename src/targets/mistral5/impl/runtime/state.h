@@ -8,6 +8,7 @@
 #include "targets/mistral5/impl/config.h"
 
 #include "core/arena.h"
+#include "core/cuda_handles.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
@@ -40,6 +41,10 @@ struct MtpLaneState {
 // The schema tag of MtpLaneState in continuation images: the snapshot version of an MTP Program's
 // SSD tier.
 inline constexpr std::uint32_t kMtpEvidenceVersion = 0x4D540001U;
+// Set in that version when the images' tail logits can come from the MXFP8 output head: a Program
+// with it computes them again from the pending hidden column (Forward::sample_retained), one
+// without it would sample from them.
+inline constexpr std::uint32_t kRescoredTailVersionBit = 0x8000U;
 
 /**
  * The recurrent and attention state of `lanes` lanes, in one device allocation. Lane l owns slot l
@@ -60,13 +65,15 @@ inline constexpr std::uint32_t kMtpEvidenceVersion = 0x4D540001U;
  *   allowed      U32 [kAllowedTokenWordStride,lanes]: column l is lane l's token-eligibility
  *                bitset (ops::SamplingConfig::allowed_token_words).
  *   tail_logits  BF16 [kVocabRows,lanes]: column l is the head's output for lane l's last
- *                committed token, the distribution its next token is sampled from.
+ *                committed token, the distribution its next token is sampled from. With
+ *                OutputHead::Mxfp8Rescore a round leaves its rescored logits here, and the next
+ *                token is sampled from the BF16 head's output for mtp_hidden instead.
  *
  * With MtpExecution::Enabled the State also holds the MTP drafter's state
  * (docs/maintainer/mistral5-nano-model.md, Section 6):
  *
- *   records      ops::GdpFoldRecords of every GDP block for one verification round of up to
- *                `lanes` rows of kVerifyWidth columns (column capacity kVerifyWidth x lanes): the
+ *   records      ops::GdpFoldRecords of every GDP block for one verification round of
+ *                at most `lanes` rows (column capacity max_round_columns(lanes)): the
  *                round reads the lane slots without publishing and leaves its GDP inputs here,
  *                and fold_round applies each row's accepted columns to its lane slot once the
  *                round's accepted lengths are known.
@@ -95,7 +102,10 @@ inline constexpr std::uint32_t kMtpEvidenceVersion = 0x4D540001U;
  *
  * All device work is enqueued on the caller's stream in call order; host bookkeeping is immediate
  * and safe because every later use of a returned page is enqueued after its release on the same
- * stream. Not thread-safe.
+ * stream. The one exception is fold_round, whose stream may be another one: every member function
+ * that reads or writes GDP slots first makes its own stream wait for the latest fold, and a caller
+ * that uses the slots or the round records through the accessors does so with join_fold. Not
+ * thread-safe.
  */
 class State {
 public:
@@ -178,8 +188,8 @@ public:
     void settle_recurrent(std::span<const std::int32_t> lanes, cudaStream_t stream) const;
 
     // GDP block g's record planes for a verification round of `columns` packed columns (at most
-    // kVerifyWidth x lanes): where the round's convolution input, keys, values, decays and betas
-    // go. Requires the drafter; throws std::logic_error without it.
+    // max_round_columns(lanes)): where the round's convolution input, keys, values, decays and
+    // betas go. Requires the drafter; throws std::logic_error without it.
     struct RoundRecords {
         Tensor input; // BF16 [gdp_conv_channels, columns]
         Tensor key;   // BF16 [gdp_key_rows, columns]
@@ -191,8 +201,13 @@ public:
     [[nodiscard]] RoundRecords round_records(std::int32_t gdp_block, std::int32_t columns) const;
     // Applies each row's leading columns of the round of width `width` recorded by round_records
     // to its open lane's GDP slot (ops::gated_delta_product_fold; state_slot is the lane). Requires
-    // the drafter; throws std::logic_error without it.
+    // the drafter; throws std::logic_error without it. `stream` may differ from the one that the
+    // State's other work is enqueued on; the caller orders it after the work that wrote the records
+    // and the rows' slots or still reads those slots.
     void fold_round(std::int32_t width, std::span<const ops::GdpFoldRow> rows, cudaStream_t stream);
+    // Makes later work on `stream` wait for the latest fold_round. Comes before any use of the GDP
+    // slots or the round records through the accessors below and round_records.
+    void join_fold(cudaStream_t stream) const;
 
     [[nodiscard]] Tensor tail_logits(std::int32_t lane) const;
     // Raw transfer access for the shared host tiers; the allocation remains lane-owned.
@@ -242,6 +257,8 @@ private:
     DeviceBuffer backing_;
     LinearAttentionStatePool gdp_;
     ops::GdpFoldRecords records_; // null planes without the drafter
+    // Completes with the latest fold_round; a wait for it is empty before the first one.
+    CudaEvent folded_{cudaEventDisableTiming};
     std::unique_ptr<PagedKVPool> pool_;
     // The attention blocks' DSA planes, then the MTP head's when the drafter is enabled.
     std::array<ops::DsaPagedState, Geometry::attention_blocks.size() + 1> dsa_{};

@@ -715,6 +715,15 @@ last message (`mistral_common/tokens/tokenizers/instruct.py:90-96, 193-277`):
   The model then generates `[THINK]…[/THINK]answer</s>`, or
   `[THINK]…[/THINK][TOOL_CALLS]f[ARGS]{…}</s>`; generation stops at EOS (id 2).
 
+With `--kv-ram-system-prompts`, the RAM checkpoint ends after the leading system messages and
+any tool list immediately following them, before `[MODEL_SETTINGS]`. Tools are emitted only
+before the first user turn, including when later turns replay the history, so the boundary
+stays stable. Without leading system messages there is no system checkpoint. Prefill splits at
+the exact token frontier and saves the DSA pages, GDP recurrent and convolution state, and tail
+logits. With MTP enabled, it also saves the draft KV planes and pending hidden state so suffix
+prefill can build the next draft history row. Draft acceptance evidence starts fresh for each
+request.
+
 ### 9.3 Output parsing and constrained decoding
 * Both parser flags resolve to `MistralParser` (`fetched/vllm_parser_mistral.py`, fork path
   `vllm/parser/mistral.py`; adapters in `fetched/vllm_reasoning_mistral_reasoning_parser.py:1-6`

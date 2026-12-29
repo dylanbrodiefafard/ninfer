@@ -15,7 +15,7 @@
 //               kv_capacity_headroom_bytes), ProgramMemory, and the contract vocabulary of
 //               program_types.h (LaneSampling, PrefillStep, PrefillTail, RestorePhase,
 //               RoundLogprobs, kTopLogprobs);
-//   constants   kMaxLanes (equal to kMaximumConcurrency), kVocabRows, kTokenDomain,
+//   constants   kMaxLanes (at most kMaximumConcurrency), kVocabRows, kTokenDomain,
 //               kAllowedTokenWords, kRoundWidth (the widest per-lane decode round: the draft chain
 //               plus one) and kPageTokens (tokens of one KV page);
 //   hooks       make_program_options(EngineOptions), prefill_step_tokens(ProgramOptions) (the
@@ -34,7 +34,9 @@
 // read when the round reports them.
 //
 // The Program owns the paged pool and per-lane continuation state behind open/close/reuse/
-// restore/resize_lane, prefill_step/finish_prompt, decode_round/resolve_round, set_sampling,
+// restore/resize_lane, prefill_step/finish_prompt (and, if it can run decode rounds beside a
+// prefill step, overlaps_prefill and the halves start_prefill_step, prefill_step_finished,
+// finish_prefill_step and drop_prefill_step), decode_round/resolve_round, set_sampling,
 // set_allowed_tokens, flush_context, score and memory. State packs and unpacks the continuation
 // image, copies a lane's prefix, settles deferred recurrent state (settle_recurrent) and exposes
 // the pool and the per-lane sampling counts. extents() orders tier copies against KV pages lent
@@ -46,6 +48,8 @@
 #endif
 
 #include "runtime/engine/idle_lane_policy.h"
+#include "runtime/engine/prefill_control.h"
+#include "runtime/engine/paged_program/kv_idle_log.h"
 #include "targets/startup_options.h"
 
 #include "core/cuda_handles.h"
@@ -61,11 +65,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <future>
+#include <iostream>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -122,6 +129,43 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     return options.kv_ram_capacity_bytes == 0 ? 2U : 3U;
 }
 
+// A Program that can run decode rounds beside a prefill step splits prefill_step in two halves
+// (mistral5 Program::start_prefill_step). The others run the whole step in the first half.
+template <class P>
+concept OverlapsPrefill = requires(const P& program) { program.overlaps_prefill(); };
+
+template <class P>
+[[nodiscard]] bool program_overlaps_prefill(const P& program) noexcept {
+    if constexpr (OverlapsPrefill<P>) { return program.overlaps_prefill(); }
+    return false;
+}
+
+template <class P>
+void start_program_prefill(P& program, Lane lane, std::span<const TokenId> remaining,
+                           std::int32_t token_limit, PrefillTail tail, PrefillStep& result) {
+    if constexpr (OverlapsPrefill<P>) {
+        program.start_prefill_step(lane, remaining, token_limit, tail);
+    } else {
+        result = program.prefill_step(lane, remaining, token_limit, tail);
+    }
+}
+
+template <class P>
+[[nodiscard]] bool program_prefill_finished(const P& program) {
+    if constexpr (OverlapsPrefill<P>) { return program.prefill_step_finished(); }
+    return true;
+}
+
+template <class P>
+void finish_program_prefill(P& program, PrefillStep& result) {
+    if constexpr (OverlapsPrefill<P>) { result = program.finish_prefill_step(); }
+}
+
+template <class P>
+void drop_program_prefill(P& program) {
+    if constexpr (OverlapsPrefill<P>) { program.drop_prefill_step(); }
+}
+
 [[noreturn]] void unsupported(const char* operation) {
     throw std::logic_error(leaf_message("has no ") + operation);
 }
@@ -139,23 +183,42 @@ public:
         : device(context), capacity(options.max_context), kv_cache(options.kv_cache),
           weights_bytes(model.materialization_stats().device_capacity_bytes),
           program_options(make_program_options(options)),
+          observe_serving(options.observe_serving &&
+                          runtime::kSupportsServingPrefillControl<Package>),
           image_slots(checkpoint_images_per_lane(options)),
           host(timed_startup_phase("host-arenas-wait", [&] { return arenas.get(); })),
           program(model, program_options, context),
-          idle_lanes(std::chrono::seconds(resolve_kv_idle_timeout(
-              options.kv_idle_timeout, options.kv_ram_capacity_bytes, Package::model_id))),
-          idle_headroom_tokens(
-              resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
-                                       options.kv_ram_capacity_bytes, Package::model_id)),
+          idle_rule(resolve_kv_idle_rule(options, Package::model_id)),
+          idle_lanes(runtime::IdleTimes{.text      = std::chrono::seconds(idle_rule.text_seconds),
+                                        .tool_call = std::chrono::seconds(idle_rule.tool_seconds),
+                                        .below_floor =
+                                            std::chrono::seconds(idle_rule.below_floor_seconds)}),
+          idle_headroom_tokens(resolve_kv_idle_headroom(
+              options.kv_idle_headroom, options.kv_idle_timeout, options.kv_ram_capacity_bytes,
+              Package::model_id, !options.expert_helper_pci.empty())),
           idle_headroom_extents(0) {
+        if (observe_serving &&
+            !runtime::valid_prefill_chunk(super_chunk_tokens(), super_chunk_tokens())) {
+            throw std::invalid_argument(leaf_message("invalid startup prefill chunk for serving"));
+        }
         if (program.lanes() != static_cast<std::int32_t>(options.max_concurrency)) {
             throw std::logic_error(leaf_message("Program lanes differ from the Engine's"));
         }
         const std::int64_t extent_tokens =
             std::int64_t{program.extents().extent_pages()} * kPageTokens;
         idle_headroom_extents = (idle_headroom_tokens + extent_tokens - 1) / extent_tokens;
+        // A pool smaller than the floor meets it when every extent is lendable.
+        expert_floor_extents =
+            std::min<std::int64_t>((idle_rule.floor_tokens + extent_tokens - 1) / extent_tokens,
+                                   program.extents().extents());
         log_program_startup(program, program_options, idle_lanes.enabled(), idle_headroom_tokens,
                             idle_headroom_extents);
+        if (expert_floor_extents > 0) {
+            std::clog << "idle chats leave after " << idle_rule.text_seconds << " s, after "
+                      << idle_rule.tool_seconds << " s when they wait for a tool, and after "
+                      << idle_rule.below_floor_seconds << " s while fewer than "
+                      << expert_floor_extents << " KV extents are left to the expert cache\n";
+        }
         const std::size_t image_bytes = program.state().continuation_bytes();
         // start_host_arenas sized the slab from the static image size before the State existed.
         if (host.checkpoint_slab == nullptr ||
@@ -167,7 +230,7 @@ public:
         for (std::uint32_t lane = 0; lane < options.max_concurrency; ++lane) {
             bind_images(records.at(lane), lane);
         }
-        suspended.reserve(kMaximumConcurrency);
+        suspended.reserve(kMaxLanes);
         system_prompt_limit = options.kv_ram_system_prompts;
         if (host.kv_ram) {
             ram = std::make_unique<tier::KVRamCache>(std::move(*host.kv_ram), system_prompt_limit);
@@ -198,6 +261,31 @@ public:
             config.logical_page_bytes = paged_kv_logical_page_bytes(program.state().pool());
             disk                      = std::make_unique<tier::KVDiskCache>(std::move(config));
         }
+        if (!options.kv_idle_log_path.empty()) {
+            const runtime::KvIdleLog::Settings settings{
+                .times = {.text        = std::chrono::seconds(idle_rule.text_seconds),
+                          .tool_call   = std::chrono::seconds(idle_rule.tool_seconds),
+                          .below_floor = std::chrono::seconds(idle_rule.below_floor_seconds)},
+                .floor_extents    = expert_floor_extents,
+                .headroom_extents = idle_headroom_extents,
+                .extent_tokens    = extent_tokens,
+                .extents          = program.extents().extents(),
+                .page_tokens      = kPageTokens,
+                .pool_pages       = program.kv_capacity_tokens() / kPageTokens,
+                .page_bytes =
+                    static_cast<std::int64_t>(paged_kv_logical_page_bytes(program.state().pool())),
+                .state_bytes = static_cast<std::int64_t>(image_bytes),
+                .lanes       = static_cast<std::int64_t>(options.max_concurrency),
+                .ram_bytes   = static_cast<std::int64_t>(options.kv_ram_capacity_bytes),
+                .disk_bytes  = static_cast<std::int64_t>(options.kv_disk_capacity_bytes)};
+            try {
+                idle_log = std::make_unique<runtime::KvIdleLog>(options.kv_idle_log_path, settings,
+                                                                log_moment());
+            } catch (const std::exception& error) {
+                if (options.kv_idle_log_required) { throw; }
+                std::cerr << "warning: running without the idle log: " << error.what() << '\n';
+            }
+        }
     }
 
     ~Impl() {
@@ -215,12 +303,7 @@ public:
         Retained, // an idle lane with exact continuation state and no growth reservation
     };
 
-    // Whether a retained lane's continuation, too large for the RAM tier, is on disk.
-    enum class DiskPersistence : std::uint8_t {
-        None,    // not written directly (it may still be in RAM, or a direct spill is pending)
-        Durable, // committed to the disk tier as disk_entry_id
-        Failed,  // the last direct spill of this retention failed
-    };
+    using DiskPersistence = runtime::DiskPersistence;
 
     struct LaneRecord {
         Phase phase = Phase::Idle;
@@ -235,6 +318,11 @@ public:
         bool cache_write   = true;
         bool turn_closed   = false;
         bool tier_restored = false;
+        // The lane holds pages for a request whose start the idle log has not recorded.
+        bool start_unlogged = false;
+        // tier_restored from an entry of the RAM tier's shared system prompts.
+        bool system_restored = false;
+        std::optional<Clock::time_point> restore_started;
         tier::ResidentPrefixIdentity identity;
         std::optional<std::uint32_t> system_capture;
         std::uint64_t disk_entry_id = 0;
@@ -253,7 +341,9 @@ public:
         cudaEvent_t capture_done              = nullptr;
         std::uint32_t window_output_tokens    = 0;
         std::uint32_t effective_output_tokens = 0;
-        std::uint64_t use_tick                = 0;
+        // Impl::idle_tick when the phase last became Retained (mark_retained); 0 in any lane
+        // that close() left idle.
+        std::uint64_t idle_tick = 0;
         std::optional<qwen3_6::RewriteCheckpointSpec> rewrite;
         std::optional<qwen3_6::RewriteCheckpointSpec> capture_rewrite;
         std::uint32_t rollback_frontier = 0;
@@ -279,6 +369,19 @@ public:
         GenerationTimings timings;
         // (tokens, seconds) of each prefill step of the current attempt, for the tail rate.
         std::vector<std::pair<std::uint32_t, double>> prefill_steps;
+    };
+
+    // The one open prefill step.
+    struct PrefillStepProgress {
+        std::uint32_t chunk_tokens   = 0;
+        double route_id_wait_seconds = 0.0;
+        double helper_join_seconds   = 0.0;
+        LaneRecord* entry            = nullptr;
+        std::size_t begin            = 0; // of the prompt: the step's range
+        std::size_t end              = 0;
+        std::size_t stop             = 0; // the end of the started segment
+        PrefillStep result;               // of the latest settled segment
+        Clock::time_point started;
     };
 
     struct Suspended {
@@ -343,7 +446,17 @@ public:
         return static_cast<std::uint32_t>(prefill_step_tokens(program_options));
     }
 
-    [[nodiscard]] std::uint64_t prefill_steps(std::uint32_t tokens) const noexcept {
+    [[nodiscard]] std::uint32_t effective_prefill_chunk() const noexcept {
+        const auto selected = runtime_prefill_chunk.load(std::memory_order_relaxed);
+        return selected != 0 ? selected : super_chunk_tokens();
+    }
+
+    [[nodiscard]] std::uint64_t service_work_scale() const noexcept {
+        return observe_serving ? runtime::prefill_work_scale(super_chunk_tokens()) : 1;
+    }
+
+    [[nodiscard]] std::uint64_t prefill_work(std::uint32_t tokens) const noexcept {
+        if (observe_serving) { return runtime::planned_prefill_work(tokens, super_chunk_tokens()); }
         const std::uint64_t step = super_chunk_tokens();
         return (tokens + step - 1) / step;
     }
@@ -395,6 +508,10 @@ public:
         }
     }
 
+    [[nodiscard]] runtime::ExpertFloor expert_floor() const {
+        return runtime::expert_floor(program.extents().lendable_extents(), expert_floor_extents);
+    }
+
     // Abandon only the expiry decision, not the completed original's optional RAM image.
     void lane_activity(std::uint32_t lane) {
         auto& captured = idle_capture_ids.at(lane);
@@ -405,11 +522,74 @@ public:
         idle_lanes.activity(lane);
     }
 
+    // --- Idle log ---------------------------------------------------------------------------
+
+    // The pool as the log's records explain it: pages of a request whose start is not yet recorded
+    // count as free.
+    [[nodiscard]] runtime::KvIdleLog::Moment log_moment() const {
+        std::int64_t free_pages = program.kv_free_tokens() / kPageTokens;
+        for (const LaneRecord& entry : records) {
+            if (entry.start_unlogged) { free_pages += pages_for_tokens(entry.reserve_tokens); }
+        }
+        return {.time = Clock::now(),
+                .pool = {.free_extents   = program.extents().lendable_extents(),
+                         .cache_extents  = program.extents().held_extents(),
+                         .demand_extents = program.flex_demand().extents,
+                         .free_pages     = free_pages}};
+    }
+
+    [[nodiscard]] runtime::SavedPrefixes held_prefixes() const {
+        runtime::SavedPrefixes held;
+        const auto add = [&](const auto& prefixes) {
+            for (const auto& [tokens, hash] : prefixes) { held.insert({tokens, hash.lo, hash.hi}); }
+        };
+        // RAM first: an entry that moves to the disk meanwhile is in at least one of the lists.
+        if (ram) { add(ram->held_prefixes()); }
+        if (disk) { add(disk->held_prefixes()); }
+        return held;
+    }
+
+    // The states of an idle chat by which a copy of it can be found once its lane is released.
+    [[nodiscard]] std::vector<runtime::SavedState> departure(const LaneRecord& entry) const {
+        std::vector<runtime::SavedState> result;
+        if (!entry.cache_write || entry.tokens.empty()) { return result; }
+        auto identity = entry.identity;
+        if (identity.size() < entry.tokens.size()) {
+            identity.append_generated(entry.tokens.size() - identity.size(), 0);
+        }
+        tier::ResidentPrefixHashes hashes;
+        const auto in_ram  = ram ? ram->held_prefixes() : decltype(ram->held_prefixes()){};
+        const auto on_disk = disk ? disk->held_prefixes() : decltype(disk->held_prefixes()){};
+        const auto add     = [&](std::size_t tokens) {
+            if (tokens == 0 || tokens > entry.tokens.size()) { return; }
+            const std::pair prefix{static_cast<std::uint32_t>(tokens),
+                                   hashes.at(entry.tokens, identity, tokens)};
+            std::optional<runtime::MoveTarget> tier;
+            if (std::ranges::find(in_ram, prefix) != in_ram.end()) {
+                tier = runtime::MoveTarget::Ram;
+            } else if (std::ranges::find(on_disk, prefix) != on_disk.end()) {
+                tier = runtime::MoveTarget::Ssd;
+            }
+            result.push_back({{prefix.first, prefix.second.lo, prefix.second.hi}, tier});
+        };
+        add(entry.tokens.size());
+        if (entry.rewrite) { add(entry.rewrite->frontier); }
+        add(entry.rollback_frontier);
+        return result;
+    }
+
     // Joins only this lane's tier uses before releasing pages. A pending disk destination is
     // cancelled here, so page safety does not depend on the executor draining scatter first.
     // The host-side reset precedes Program release and completes even if that release throws.
-    void close(LaneRecord& entry) {
-        if (const auto index = record_index(entry)) { lane_activity(*index); }
+    // `reason` is why an idle chat leaves, unless its timed expiry decided it.
+    void close(LaneRecord& entry, runtime::MoveReason reason = runtime::MoveReason::Lane) {
+        drop_prefill_step(entry);
+        const auto index   = record_index(entry);
+        const bool logged  = idle_log && index && entry.lane && !entry.start_unlogged;
+        const bool resting = entry.phase == Phase::Retained;
+        const auto leaving =
+            logged && resting ? departure(entry) : std::vector<runtime::SavedState>{};
+        if (index) { lane_activity(*index); }
         leave_retention(entry);
         const std::optional<Lane> lane = entry.lane;
         if (pending_disk_owner == &entry) {
@@ -428,16 +608,24 @@ public:
         entry.capture_rewrite.reset();
         entry.rollback_frontier = 0;
         entry.appended          = 0;
-        entry.use_tick          = 0;
+        entry.idle_tick         = 0;
         entry.cache_write       = true;
         entry.allow_reuse       = false;
         entry.tier_restored     = false;
-        entry.turn_closed       = false;
+        entry.start_unlogged    = false;
+        entry.system_restored   = false;
+        entry.restore_started.reset();
+        entry.turn_closed = false;
         entry.system_capture.reset();
         entry.disk_entry_id = 0;
         entry.identity.clear();
         entry.reserve_tokens = 0;
         if (lane) { program.close_lane(*lane); }
+        if (logged && resting) {
+            idle_log->moved(log_moment(), *index, reason, leaving);
+        } else if (logged) {
+            idle_log->end(log_moment(), *index);
+        }
     }
 
     void snapshot(LaneRecord& entry, void* image,
@@ -455,6 +643,13 @@ public:
         return std::nullopt;
     }
 
+    // The only transition to Retained: a finished or cancelled request, shutdown retention and a
+    // landed host restore all stamp the order that runtime::retained_lane_precedes releases in.
+    void mark_retained(LaneRecord& entry) noexcept {
+        entry.phase     = Phase::Retained;
+        entry.idle_tick = ++idle_tick;
+    }
+
     bool retain(LaneRecord& entry) {
         if (entry.phase == Phase::Retained) { return true; }
         if (!entry.lane || entry.tokens.empty() || !entry.allow_reuse) {
@@ -466,11 +661,18 @@ public:
         program.flush_context(lanes);
         program.resize_lane(*entry.lane, static_cast<std::int32_t>(entry.tokens.size()),
                             static_cast<std::int64_t>(entry.tokens.size()));
-        entry.phase          = Phase::Retained;
+        mark_retained(entry);
         entry.output         = nullptr;
         entry.reserve_tokens = static_cast<std::uint32_t>(entry.tokens.size());
         if (const auto index = record_index(entry)) {
             idle_lanes.idle(*index, !entry.cache_write, Clock::now());
+            if (idle_log) {
+                idle_log->idle(log_moment(), *index,
+                               {.tokens     = static_cast<std::int64_t>(entry.tokens.size()),
+                                .pages      = pages_for_tokens(entry.reserve_tokens),
+                                .idle_tick  = static_cast<std::int64_t>(entry.idle_tick),
+                                .disposable = !entry.cache_write});
+            }
         }
         return true;
     }
@@ -498,6 +700,12 @@ public:
     // releases its ticket; a durable one records the entry and frontier now on disk and a failed
     // one marks the retention, while a yielded one leaves a new spill to the caller.
     tier::DeviceSpillState settle_disk_spill(LaneRecord& entry, bool may_block) {
+        const auto log_persistence = [&] {
+            const auto index = record_index(entry);
+            if (idle_log && index && entry.phase == Phase::Retained) {
+                idle_log->saved(log_moment(), *index, entry.persistence);
+            }
+        };
         const auto result = may_block ? disk->wait_device_spill(entry.disk_spill)
                                       : disk->device_spill_state(entry.disk_spill);
         if (result.state == tier::DeviceSpillState::Pending) { return result.state; }
@@ -507,9 +715,11 @@ public:
             entry.disk_entry_id      = result.disk_entry_id;
             entry.persistence        = DiskPersistence::Durable;
             entry.persisted_frontier = entry.disk_spill_frontier;
+            log_persistence();
             break;
         case tier::DeviceSpillState::Failed:
             entry.persistence = DiskPersistence::Failed;
+            log_persistence();
             break;
         case tier::DeviceSpillState::Pending:
         case tier::DeviceSpillState::Yielded:
@@ -550,6 +760,9 @@ public:
                 if (!may_block) { return CaptureOutcome::Deferred; }
                 if (attempt == kYieldedSpillAttempts) {
                     entry.persistence = DiskPersistence::Failed;
+                    if (const auto index = record_index(entry); idle_log && index) {
+                        idle_log->saved(log_moment(), *index, entry.persistence);
+                    }
                     return CaptureOutcome::Dropped;
                 }
                 break;
@@ -738,59 +951,152 @@ public:
         }
     }
 
-    [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry) {
+    [[nodiscard]] runtime::PrefillStepResult advance(LaneRecord& entry, runtime::PrefillPace pace,
+                                                     runtime::PrefillStepLatch latch) {
+        // An exact hit has nothing to run beside rounds.
+        const bool overlap = pace == runtime::PrefillPace::Shared &&
+                             program_overlaps_prefill(program) &&
+                             (prefill_step || entry.appended < entry.prompt.size());
+        return overlap ? overlap_prefill_step(entry, latch) : run_prefill_step(entry, latch);
+    }
+
+    // Runs a whole step, or finishes the open one, waiting for it.
+    [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry,
+                                                              runtime::PrefillStepLatch latch) {
+        if (!prefill_step) { open_prefill_step(entry, latch); }
+        while (!settle_segment(entry, SegmentWait::Block)) {}
+        return finish_prefill_step(entry);
+    }
+
+    // Starts a step or looks after the open one, without waiting for the device. The result is
+    // in_progress until the call that finds the step finished.
+    [[nodiscard]] runtime::PrefillStepResult overlap_prefill_step(LaneRecord& entry,
+                                                                  runtime::PrefillStepLatch latch) {
+        if (!prefill_step) {
+            open_prefill_step(entry, latch);
+        } else if (settle_segment(entry, SegmentWait::Poll)) {
+            return finish_prefill_step(entry);
+        }
+        runtime::PrefillStepResult result;
+        result.in_progress = true;
+        return result;
+    }
+
+    void open_prefill_step(LaneRecord& entry, runtime::PrefillStepLatch latch) {
         if (entry.phase != Phase::Prefill || !entry.lane || entry.appended > entry.prompt.size()) {
             throw std::logic_error(leaf_message("lane has no prompt left to prefill"));
         }
-        const std::size_t begin = entry.appended;
-        const std::size_t end   = std::min(entry.prompt.size(), begin + super_chunk_tokens());
-        const auto started      = Clock::now();
-        PrefillStep step;
-        // Checkpoint boundaries are internal numerical boundaries, never scheduling boundaries.
+        const auto remaining = static_cast<std::uint32_t>(entry.prompt.size() - entry.appended);
+        const auto chunk     = remaining != 0 && latch.read_width ? latch.read_width(latch.context)
+                                                                  : effective_prefill_chunk();
+        prefill_step         = PrefillStepProgress{
+            .chunk_tokens = chunk,
+            .entry        = &entry,
+            .begin        = entry.appended,
+            .end          = entry.appended + runtime::prefill_dispatch_tokens(remaining, chunk),
+            .result       = {},
+            .started      = Clock::now()};
+        try {
+            start_segment(entry);
+        } catch (...) {
+            drop_prefill_step(entry);
+            throw;
+        }
+    }
+
+    // Checkpoint boundaries are internal numerical boundaries, never scheduling boundaries: a step
+    // runs one Program step per segment between them.
+    void start_segment(LaneRecord& entry) {
         // Pass the complete remaining suffix, so a Program that reads ahead (the Qwen4 n-gram
         // lookahead) sees it across checkpoint boundaries.
-        do {
-            const auto remaining = std::span<const TokenId>(entry.prompt).subspan(entry.appended);
-            std::size_t stop     = end;
-            auto split_at        = [&](std::uint32_t frontier) {
-                if (frontier > entry.appended) { stop = std::min(stop, std::size_t{frontier}); }
-            };
-            if (entry.capture_rewrite) { split_at(entry.capture_rewrite->frontier); }
-            if (entry.system_capture) { split_at(*entry.system_capture); }
-            const bool capture = entry.capture_rewrite && stop == entry.capture_rewrite->frontier;
-            const bool capture_tail =
-                capture || (entry.system_capture && stop == *entry.system_capture);
-            if (stop == entry.prompt.size()) { arm_token_mask(entry); }
-            step =
-                remaining.empty()
-                    ? program.finish_prompt(*entry.lane)
-                    : program.prefill_step(*entry.lane, remaining,
-                                           static_cast<std::int32_t>(stop - entry.appended),
-                                           capture_tail ? PrefillTail::Capture : PrefillTail::Skip);
-            entry.tokens.insert(entry.tokens.end(), remaining.begin(),
-                                remaining.begin() + step.consumed);
-            entry.appended += static_cast<std::size_t>(step.consumed);
-            if (entry.system_capture && entry.appended == *entry.system_capture) {
-                (void)this->capture(entry, nullptr, true, {}, true);
-                // A partial final KV page may be written by the next segment.
-                CUDA_CHECK(cudaStreamWaitEvent(device.stream, entry.capture_done, 0));
-                entry.system_capture.reset();
-            }
-            if (capture) {
-                snapshot(entry, entry.rewrite_image, State::HazardEvidence::Checkpoint);
-                entry.rewrite = entry.capture_rewrite;
-                entry.capture_rewrite.reset();
-            }
-        } while (entry.appended < end);
-        const bool final     = entry.appended == entry.prompt.size();
-        const auto processed = static_cast<std::uint32_t>(entry.appended - begin);
-        const double seconds = seconds_since(started);
+        const auto remaining = std::span<const TokenId>(entry.prompt).subspan(entry.appended);
+        std::size_t stop     = prefill_step->end;
+        const auto split_at  = [&](std::uint32_t frontier) {
+            if (frontier > entry.appended) { stop = std::min(stop, std::size_t{frontier}); }
+        };
+        if (entry.capture_rewrite) { split_at(entry.capture_rewrite->frontier); }
+        if (entry.system_capture) { split_at(*entry.system_capture); }
+        prefill_step->stop = stop;
+        if (stop == entry.prompt.size()) { arm_token_mask(entry); }
+        // An exact hit only samples from its retained logits, when the segment settles.
+        if (remaining.empty()) { return; }
+        const bool capture_tail =
+            (entry.capture_rewrite && stop == entry.capture_rewrite->frontier) ||
+            (entry.system_capture && stop == *entry.system_capture);
+        start_program_prefill(
+            program, *entry.lane, remaining, static_cast<std::int32_t>(stop - entry.appended),
+            capture_tail ? PrefillTail::Capture : PrefillTail::Skip, prefill_step->result);
+    }
+
+    enum class SegmentWait : std::uint8_t { Poll, Block };
+
+    // Commits the started segment and starts the next one. Returns whether the step is complete;
+    // with Poll also false while the segment still runs.
+    [[nodiscard]] bool settle_segment(LaneRecord& entry, SegmentWait wait) {
+        if (!prefill_step || prefill_step->entry != &entry) {
+            throw std::logic_error(leaf_message("the open prefill step belongs to another lane"));
+        }
+        const auto remaining = std::span<const TokenId>(entry.prompt).subspan(entry.appended);
+        PrefillStep& step    = prefill_step->result;
+        if (remaining.empty()) {
+            step = program.finish_prompt(*entry.lane);
+        } else {
+            if (wait == SegmentWait::Poll && !program_prefill_finished(program)) { return false; }
+            finish_program_prefill(program, step);
+        }
+        prefill_step->route_id_wait_seconds += step.route_id_wait_seconds;
+        prefill_step->helper_join_seconds += step.helper_join_seconds;
+        entry.tokens.insert(entry.tokens.end(), remaining.begin(),
+                            remaining.begin() + step.consumed);
+        entry.appended += static_cast<std::size_t>(step.consumed);
+        if (entry.system_capture && entry.appended == *entry.system_capture) {
+            (void)this->capture(entry, nullptr, true, {}, true);
+            // A partial final KV page may be written by the next segment.
+            CUDA_CHECK(cudaStreamWaitEvent(device.stream, entry.capture_done, 0));
+            entry.system_capture.reset();
+        }
+        if (entry.capture_rewrite && prefill_step->stop == entry.capture_rewrite->frontier) {
+            snapshot(entry, entry.rewrite_image, State::HazardEvidence::Checkpoint);
+            entry.rewrite = entry.capture_rewrite;
+            entry.capture_rewrite.reset();
+        }
+        if (entry.appended >= prefill_step->end) { return true; }
+        start_segment(entry);
+        return false;
+    }
+
+    // Waits for a step that `entry` has open and forgets it. The worker of an overlapping step
+    // reads the entry's prompt, so this comes before anything that changes the entry.
+    void drop_prefill_step(const LaneRecord& entry) {
+        if (!prefill_step || prefill_step->entry != &entry) { return; }
+        prefill_step.reset();
+        drop_program_prefill(program);
+    }
+
+    [[nodiscard]] runtime::PrefillStepResult finish_prefill_step(LaneRecord& entry) {
+        const PrefillStepProgress done = *std::exchange(prefill_step, std::nullopt);
+        const PrefillStep& step        = done.result;
+        const bool final               = entry.appended == entry.prompt.size();
+        const auto processed           = static_cast<std::uint32_t>(entry.appended - done.begin);
+        const double seconds           = seconds_since(done.started);
         entry.timings.prefill_seconds += seconds;
         entry.prefill_steps.emplace_back(processed, seconds);
 
         runtime::PrefillStepResult result;
         result.summary                 = entry.begin;
         result.processed_prompt_tokens = processed;
+        if (observe_serving) {
+            const auto reuse    = entry.begin.reused_prompt_tokens;
+            result.service_work = runtime::prefill_dispatch_work(
+                static_cast<std::uint32_t>(entry.prompt.size()) - reuse,
+                static_cast<std::uint32_t>(done.begin) - reuse, processed, super_chunk_tokens());
+            result.chunk_tokens              = done.chunk_tokens;
+            result.context_tokens            = static_cast<std::uint32_t>(entry.appended);
+            result.wall_seconds              = seconds;
+            result.route_id_wait_seconds     = done.route_id_wait_seconds;
+            result.helper_join_seconds       = done.helper_join_seconds;
+            result.first_token_setup_seconds = step.first_token_setup_seconds;
+        }
         // The prompt was copied when the lane opened; no host payload outlives it.
         result.host_input_consumed = true;
         result.complete            = final;
@@ -841,6 +1147,7 @@ public:
     const KvCacheStorage kv_cache;
     const std::uint64_t weights_bytes;
     const ProgramOptions program_options;
+    const bool observe_serving;
     const std::uint32_t image_slots;
     // Outlives Program, whose Forward destructor drains any copy queued before a request failed.
     // The KV RAM arena moves into ram once the Program exists.
@@ -854,44 +1161,53 @@ public:
     LaneRecord* pending_disk_owner = nullptr;
     bool tiers_shutdown            = false;
     CudaEvent copy_cancel{cudaEventDisableTiming};
+    KvIdleRule idle_rule;
     runtime::IdleLanePolicy idle_lanes;
     // Idle expiry runs only while the extents the expert cache can hold are fewer than its flex
     // demand plus this headroom, the option's tokens rounded up to whole extents
     // (runtime::idle_eviction_needed).
     std::int64_t idle_headroom_tokens;
     std::int64_t idle_headroom_extents;
+    std::unique_ptr<runtime::KvIdleLog> idle_log; // --kv-idle-log, or null
+    // When the request about to start in a lane arrived and was admitted.
+    std::array<std::pair<Clock::time_point, Clock::time_point>, kMaxLanes> request_times{};
+    // Extents kept for the expert cache (runtime::expert_floor); 0 without a floor.
+    std::int64_t expert_floor_extents = 0;
     // A two-phase expiry claims its complete RAM image until release or lane activity.
-    std::array<std::uint64_t, kMaximumConcurrency> idle_capture_ids{};
-    std::uint64_t use_tick = 0;
-    std::array<LaneFence, kMaximumConcurrency> lane_fences{};
-    std::array<LaneRecord, kMaximumConcurrency> records{};
+    std::array<std::uint64_t, kMaxLanes> idle_capture_ids{};
+    // Counts the transitions of a lane to Retained (mark_retained).
+    std::uint64_t idle_tick = 0;
+    std::array<LaneFence, kMaxLanes> lane_fences{};
+    std::array<LaneRecord, kMaxLanes> records{};
+    std::optional<PrefillStepProgress> prefill_step;
+    std::atomic<std::uint32_t> runtime_prefill_chunk{0};
     std::unordered_map<std::uint64_t, Suspended> suspended;
     std::vector<std::uint32_t> mask_words =
         std::vector<std::uint32_t>(static_cast<std::size_t>(kAllowedTokenWords));
     // The Program call of a decode round over its compacted rows.
-    static constexpr std::size_t kRoundTokens     = std::size_t{kMaximumConcurrency} * kRoundWidth;
+    static constexpr std::size_t kRoundTokens     = std::size_t{kMaxLanes} * kRoundWidth;
     static constexpr std::size_t kRoundTopEntries = kRoundTokens * kMaximumTopLogprobs;
-    std::array<Lane, kMaximumConcurrency> decode_lanes{};
-    std::array<TokenId, kMaximumConcurrency> decode_inputs{};
-    std::array<std::uint32_t, kMaximumConcurrency> decode_limits{}, pending_members{};
-    std::array<std::uint64_t, kMaximumConcurrency> pending_request_ids{};
+    std::array<Lane, kMaxLanes> decode_lanes{};
+    std::array<TokenId, kMaxLanes> decode_inputs{};
+    std::array<std::uint32_t, kMaxLanes> decode_limits{}, pending_members{};
+    std::array<std::uint64_t, kMaxLanes> pending_request_ids{};
     bool pending_logged_round = false;
     std::size_t pending_size  = 0;
     // Successful executor rows map back into the full Program packet. Matcher root
     // errors resolve with zero publication before their lanes can be closed.
-    std::array<std::size_t, kMaximumConcurrency> pending_program_rows{};
+    std::array<std::size_t, kMaxLanes> pending_program_rows{};
     std::size_t pending_program_size = 0;
     // Storage of the last decode round by membership row, which the executor reads until the
     // next round.
     std::array<TokenId, kRoundTokens> round_tokens{};
     std::array<float, kRoundTokens> round_logprobs{};
-    std::array<std::int32_t, kMaximumConcurrency> round_counts{};
+    std::array<std::int32_t, kMaxLanes> round_counts{};
     std::array<TokenId, kRoundTopEntries> round_top_ids{};
     std::array<float, kRoundTopEntries> round_top_logprobs{};
 };
 
 static_assert(static_cast<std::uint32_t>(kTopLogprobs) == kMaximumTopLogprobs);
-static_assert(static_cast<std::uint32_t>(kMaxLanes) == kMaximumConcurrency);
+static_assert(kMaxLanes > 0 && static_cast<std::uint32_t>(kMaxLanes) <= kMaximumConcurrency);
 
 std::future<EngineProgram::HostArenas>
 EngineProgram::start_host_arenas(const EngineOptions& options, const DeviceContext& device) {
@@ -981,14 +1297,17 @@ RequestBasePlan EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     summary.window_output_tokens = window_tokens;
     summary.transient_bytes      = 0;
     summary.transient_alignment  = 1;
-    // One quantum per prefill step (super-chunk) and per decoded token. A generation-recovery
-    // retry re-prefills a prompt bounded by the reserved context, at most maximum_attempts times.
-    const std::uint64_t decode_units =
+    // One service unit per startup-width prefill step and per decoded token. Serving represents
+    // each unit with finer quanta so a chunk switch does not invalidate admission credits.
+    // A retry re-prefills a prompt bounded by the reserved context.
+    const std::uint64_t decoded_tokens =
         summary.effective_output_tokens == 0 ? 0U : summary.effective_output_tokens - 1U;
-    summary.service_work_quanta = impl_->prefill_steps(summary.prompt_tokens) + decode_units;
+    const auto scale = impl_->service_work_scale();
+    summary.service_work_quanta =
+        impl_->prefill_work(summary.prompt_tokens) + decoded_tokens * scale;
     if (data.generation_recovery) {
         summary.service_work_quanta += qwen3_6::GenerationRecoveryContext::maximum_attempts *
-                                       (impl_->prefill_steps(lifetime_tokens) + 2U);
+                                       (impl_->prefill_work(lifetime_tokens) + 2U * scale);
     }
 
     base.sampling_ = options.sampling;
@@ -1046,10 +1365,10 @@ RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const Prepa
     }
     if (summary.reusable_prompt_tokens != 0) {
         summary.reuse_source = PrefixReuseSource::VramResident;
-        // Prefill finalization is one scheduling quantum even when the suffix is empty.
-        summary.service_work_quanta -= impl_->prefill_steps(summary.prompt_tokens);
+        // Prefill finalization costs one startup-width service unit even when the suffix is empty.
+        summary.service_work_quanta -= impl_->prefill_work(summary.prompt_tokens);
         summary.service_work_quanta += std::max<std::uint64_t>(
-            1, impl_->prefill_steps(summary.prompt_tokens - summary.reusable_prompt_tokens));
+            1, impl_->prefill_work(summary.prompt_tokens - summary.reusable_prompt_tokens));
     }
     return plan;
 }
@@ -1067,9 +1386,9 @@ RequestPlan EngineProgram::plan_ram_reuse(const PreparedPrompt& prompt,
     summary.ram_entry_id           = match->entry_id;
     summary.reusable_prompt_tokens = match->reuse_base;
     summary.disk_reuse_path        = match->reuse;
-    summary.service_work_quanta -= impl_->prefill_steps(summary.prompt_tokens);
+    summary.service_work_quanta -= impl_->prefill_work(summary.prompt_tokens);
     summary.service_work_quanta +=
-        std::max<std::uint64_t>(1, impl_->prefill_steps(summary.prompt_tokens - match->reuse_base));
+        std::max<std::uint64_t>(1, impl_->prefill_work(summary.prompt_tokens - match->reuse_base));
     return plan;
 }
 
@@ -1090,9 +1409,9 @@ RequestPlan EngineProgram::plan_disk_reuse(const PreparedPrompt& prompt,
     summary.disk_hash_f_lo            = match->hash_f.lo;
     summary.disk_hash_f_hi            = match->hash_f.hi;
     summary.disk_committed_generation = match->committed_generation;
-    summary.service_work_quanta -= impl_->prefill_steps(summary.prompt_tokens);
+    summary.service_work_quanta -= impl_->prefill_work(summary.prompt_tokens);
     summary.service_work_quanta +=
-        std::max<std::uint64_t>(1, impl_->prefill_steps(summary.prompt_tokens - match->reuse_base));
+        std::max<std::uint64_t>(1, impl_->prefill_work(summary.prompt_tokens - match->reuse_base));
     return plan;
 }
 
@@ -1122,7 +1441,7 @@ bool EngineProgram::can_admit_lane_after_releasing(
         return false;
     }
     // A disposable fork keeps its source.
-    std::array<std::uint32_t, kMaximumConcurrency> victims{};
+    std::array<std::uint32_t, kMaxLanes> victims{};
     std::size_t count = 0;
     for (const auto victim : release_lanes) {
         if (!(fork && victim == plan.lane_) && count < victims.size()) {
@@ -1144,7 +1463,7 @@ bool EngineProgram::kv_fits_after_releasing(
         return record.lane ? pages_for_tokens(record.reserve_tokens) : 0;
     };
     std::int64_t available = impl_->program.kv_free_tokens() / kPageTokens + reserved(lane);
-    std::array<bool, kMaximumConcurrency> counted{};
+    std::array<bool, kMaxLanes> counted{};
     counted.at(lane) = true;
     for (const auto victim : release_lanes) {
         if (victim >= lanes || counted.at(victim) || !has_retained_lane(victim)) { continue; }
@@ -1162,18 +1481,17 @@ bool EngineProgram::retained_lane_extended_by(std::uint32_t lane,
     }
     const auto& entry = impl_->records.at(lane);
     // A preserve-off next turn rewrites the previous reasoning, so it extends the previous
-    // prompt only through its turn-closure checkpoint.
+    // prompt only through its turn-closure checkpoint. A loop continuation's prompt also holds
+    // the kept tokens of its reply, and its checkpoint stays at the end of the admitted prompt.
     auto previous = static_cast<std::uint32_t>(entry.prompt.size());
-    if (entry.rewrite && entry.rewrite->kind == qwen3_6::RewriteCheckpointKind::TurnClosure) {
-        previous = std::min(previous, entry.rewrite->frontier);
-    }
+    if (entry.rewrite) { previous = std::min(previous, entry.rewrite->frontier); }
     // A VRAM plan reuses a prefix of the lane's committed tokens, which begin with its prompt.
     return previous != 0 && plan.summary().reusable_prompt_tokens >= previous;
 }
 
 bool EngineProgram::can_admit_lane_after_retained_eviction(std::uint32_t lane,
                                                            const RequestPlan& plan) const noexcept {
-    std::array<std::uint32_t, kMaximumConcurrency> victims{};
+    std::array<std::uint32_t, kMaxLanes> victims{};
     const auto count = static_cast<std::uint32_t>(impl_->program.lanes());
     for (std::uint32_t i = 0; i < count; ++i) { victims.at(i) = i; }
     return can_admit_lane_after_releasing(lane, plan, std::span(victims).first(count));
@@ -1192,11 +1510,12 @@ runtime::AdmissionResources EngineProgram::admission_capacity() const noexcept {
 
 runtime::PrefillStepResult
 EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, RequestPlan&& plan,
-                                  runtime::TransientRegion transient, runtime::PrefillPace /*pace*/,
-                                  const OutputSession* output) {
-    Impl::LaneRecord& entry = impl_->record(lane);
-    const RequestPlan owned = std::move(plan);
-    const auto reuse        = owned.summary().reusable_prompt_tokens;
+                                  runtime::TransientRegion transient, runtime::PrefillPace pace,
+                                  const OutputSession* output, runtime::PrefillStepLatch latch) {
+    const auto setup_started = impl_->observe_serving ? Clock::now() : Clock::time_point{};
+    Impl::LaneRecord& entry  = impl_->record(lane);
+    const RequestPlan owned  = std::move(plan);
+    const auto reuse         = owned.summary().reusable_prompt_tokens;
     if (entry.phase != Impl::Phase::Idle && entry.phase != Impl::Phase::Retained) {
         throw std::logic_error(leaf_message("prefill lane is occupied"));
     }
@@ -1222,6 +1541,21 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     sampling.seed              = base.sampling_.seed;
     sampling.suppressed_tokens = base.suppressed_tokens_;
     sampling.top_logprobs      = base.token_logprobs_;
+
+    // The idle log names the chat that a lane goes on with, or that gives the lane up.
+    const bool restored_state = entry.tier_restored;
+    const bool forked         = entry.start_unlogged && !restored_state;
+    const bool replaced       = impl_->idle_log && reuse != 0 && !restored_state && !forked &&
+                                entry.phase == Impl::Phase::Retained &&
+                                !retained_lane_extended_by(lane, owned);
+    const auto leaving = replaced ? impl_->departure(entry) : std::vector<runtime::SavedState>{};
+    std::function<runtime::SavedPrefix(std::uint32_t)> prompt_prefix;
+    if (impl_->idle_log && (reuse == 0 || restored_state)) {
+        prompt_prefix = [hashes = tier::prefix_hash_chain(data)](std::uint32_t tokens) {
+            const auto& hash = hashes.at(tokens);
+            return runtime::SavedPrefix{tokens, hash.lo, hash.hi};
+        };
+    }
 
     // The request mutates the lane's pages and images, so a direct disk spill must stop reading
     // them first; a committed one stays the lane's disk_entry_id for later extension.
@@ -1272,11 +1606,15 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     entry.allow_reuse   = base.allow_reuse_;
     entry.cache_write   = base.cache_write_;
     entry.begin         = runtime::BeginSummary{
-        .prompt_tokens        = base.summary_.prompt_tokens,
-        .reused_prompt_tokens = reuse,
-        .prefix_reuse_path    = owned.summary().disk_reuse_path,
-        .prefix_reuse_source  = owned.summary().reuse_source,
+        .prompt_tokens                  = base.summary_.prompt_tokens,
+        .reused_prompt_tokens           = reuse,
+        .prefix_reuse_path              = owned.summary().disk_reuse_path,
+        .prefix_reuse_source            = owned.summary().reuse_source,
+        .system_prompt_cache_hit_tokens = entry.system_restored ? reuse : 0,
     };
+    const auto prefix_started =
+        impl_->observe_serving && reuse != 0 ? Clock::now() : Clock::time_point{};
+    double resident_prefix = 0.0;
     if (reuse != 0) {
         impl_->program.extents().wait_tier_copy(entry.capture_done);
         // Only append may carry evidence. Shared checkpoint images contain none even if
@@ -1292,6 +1630,7 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
                                       std::span(entry.prompt).first(reuse), sampling, image, phase);
         }
         entry.tokens.assign(entry.prompt.begin(), entry.prompt.begin() + reuse);
+        if (impl_->observe_serving) { resident_prefix = seconds_since(prefix_started); }
     } else {
         entry.tokens.clear();
         entry.rewrite.reset();
@@ -1317,15 +1656,63 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     }
     entry.sampling = std::move(sampling);
     impl_->lane_activity(lane);
-    entry.phase    = Impl::Phase::Prefill;
-    auto result    = impl_->run_prefill_step(entry);
-    entry.use_tick = ++impl_->use_tick;
+    entry.phase = Impl::Phase::Prefill;
+    if (impl_->idle_log) {
+        using Source = runtime::KvIdleLog::Source;
+        if (replaced) {
+            entry.start_unlogged = true;
+            impl_->idle_log->moved(impl_->log_moment(), lane, runtime::MoveReason::Lane, leaving);
+        }
+        entry.start_unlogged = false;
+        const auto restored  = entry.system_restored ? Source::SystemPrompt
+                               : owned.summary().reuse_source == PrefixReuseSource::HostRam
+                                   ? Source::Ram
+                                   : Source::Ssd;
+        const auto [arrived, admitted] = impl_->request_times.at(lane);
+        impl_->idle_log->begin(impl_->log_moment(),
+                               {.lane            = lane,
+                                .source          = reuse == 0       ? Source::Cold
+                                                   : restored_state ? restored
+                                                   : forked         ? Source::Fork
+                                                   : replaced       ? Source::Replace
+                                                                    : Source::Lane,
+                                .parent_lane     = owned.lane_,
+                                .prompt_tokens   = static_cast<std::int64_t>(entry.prompt.size()),
+                                .reused_tokens   = reuse,
+                                .reserved_pages  = pages_for_tokens(entry.reserve_tokens),
+                                .disposable      = !entry.cache_write,
+                                .system_tokens   = data.system_prompt_frontier.value_or(0),
+                                .prefix          = std::move(prompt_prefix),
+                                .arrived         = arrived,
+                                .admitted        = admitted,
+                                .restore_started = entry.restore_started});
+    }
+    entry.restore_started.reset();
+    entry.system_restored          = false;
+    const double setup             = impl_->observe_serving ? seconds_since(setup_started) : 0.0;
+    auto result                    = impl_->advance(entry, pace, latch);
+    result.admission_setup_seconds = setup - resident_prefix;
+    result.resident_prefix_setup_seconds = resident_prefix;
     return result;
 }
 
+PrefillChunkUpdate EngineProgram::set_prefill_chunk(std::uint32_t tokens) noexcept {
+    if (!impl_->observe_serving) { return PrefillChunkUpdate::Unsupported; }
+    if (!runtime::valid_prefill_chunk(tokens, impl_->super_chunk_tokens())) {
+        return PrefillChunkUpdate::InvalidSize;
+    }
+    impl_->runtime_prefill_chunk.store(tokens, std::memory_order_relaxed);
+    return PrefillChunkUpdate::Applied;
+}
+
+std::uint32_t EngineProgram::effective_prefill_chunk() const noexcept {
+    return impl_->effective_prefill_chunk();
+}
+
 runtime::PrefillStepResult EngineProgram::advance_prefill_lane(std::uint32_t lane,
-                                                               runtime::PrefillPace /*pace*/) {
-    return impl_->run_prefill_step(impl_->record(lane));
+                                                               runtime::PrefillPace pace,
+                                                               runtime::PrefillStepLatch latch) {
+    return impl_->advance(impl_->record(lane), pace, latch);
 }
 
 runtime::BatchedGeneratedRound
@@ -1345,7 +1732,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     self.round_counts.fill(0);
     bool logprobs = false;
     // Rows that reach the Program, compacted; row_of maps them back to membership rows.
-    std::array<std::size_t, kMaximumConcurrency> row_of{};
+    std::array<std::size_t, kMaxLanes> row_of{};
     std::size_t sampled_rows = 0;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         Impl::LaneRecord& entry = self.record(lanes[row]);
@@ -1393,8 +1780,9 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
             std::span<const TokenId>(self.decode_inputs).first(sampled_rows),
             std::span<const std::uint32_t>(self.decode_limits).first(sampled_rows),
             logprobs ? RoundLogprobs::Report : RoundLogprobs::Skip,
-            overlaps_kv_copy ? runtime::AdaptiveTimingSample::KvCopyOverlap
-                             : runtime::AdaptiveTimingSample::Clean);
+            self.prefill_step  ? runtime::AdaptiveTimingSample::PrefillOverlap
+            : overlaps_kv_copy ? runtime::AdaptiveTimingSample::KvCopyOverlap
+                               : runtime::AdaptiveTimingSample::Clean);
         const double seconds      = seconds_since(started);
         width                     = static_cast<std::size_t>(packet.width);
         const bool deferred       = self.program.pending_speculative();
@@ -1448,7 +1836,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         }
         self.pending_size = pending_rows;
         if (pending_rows == 0) {
-            const std::array<std::int32_t, kMaximumConcurrency> discard{};
+            const std::array<std::int32_t, kMaxLanes> discard{};
             self.program.resolve_round(
                 std::span(discard).first(self.pending_program_size),
                 std::span(self.pending_request_ids).first(request_ids.empty() ? 0 : sampled_rows));
@@ -1489,6 +1877,10 @@ std::uint32_t EngineProgram::prefill_remaining_tokens(std::uint32_t lane) const 
 
 bool EngineProgram::prefill_suspendable(std::uint32_t lane) const {
     return impl_->record(lane).phase == Impl::Phase::Prefill;
+}
+
+bool EngineProgram::overlaps_prefill() const noexcept {
+    return program_overlaps_prefill(impl_->program);
 }
 
 void EngineProgram::resume_prefill_lane(std::uint32_t lane) const {
@@ -1557,7 +1949,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
         throw std::logic_error(
             leaf_message("resolution differs from its compact pending membership"));
     }
-    std::array<std::int32_t, kMaximumConcurrency> counts{};
+    std::array<std::int32_t, kMaxLanes> counts{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const Impl::LaneRecord& entry = self.record(lanes[row]);
         const bool discard            = !rejected.empty() && rejected[row] != 0;
@@ -1610,7 +2002,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
 }
 
 void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
-    if (lane >= kMaximumConcurrency) { return; }
+    if (lane >= kMaxLanes) { return; }
     // The executor aborts only once an outcome is decided (cancellation, a failed request, or
     // fail_all after a device fault). Releasing the Program lane issues device work; if that
     // fails, the device error is sticky and the next Program call reports it, while the record
@@ -1635,38 +2027,49 @@ bool EngineProgram::retained_lane_cache_writable(std::uint32_t lane) const noexc
 }
 
 bool EngineProgram::retained_lane_precedes(std::uint32_t left, std::uint32_t right) const noexcept {
-    const auto& a = impl_->records.at(left);
-    const auto& b = impl_->records.at(right);
-    if (a.cache_write != b.cache_write) { return !a.cache_write; }
-    // The cost of releasing a lane whose host copy may be missing: a continuation shorter than
-    // 16,384 tokens recomputes in about a second at either target's prefill rate (OpenWebUI title
-    // and tag requests); a long one costs nothing more when it is already durable on disk, and is
-    // kept longest when its direct disk spill failed, because releasing it then loses it.
-    constexpr std::size_t kCheapRecomputeTokens = 16384;
-    const auto release_cost                     = [](const Impl::LaneRecord& record) {
-        if (record.tokens.size() < kCheapRecomputeTokens) { return 0; }
-        switch (record.persistence) {
-        case Impl::DiskPersistence::Durable:
-            return 1;
-        case Impl::DiskPersistence::None:
-            return 2;
-        case Impl::DiskPersistence::Failed:
-            return 3;
-        }
-        return 2;
+    const auto candidate = [this](std::uint32_t lane) {
+        const auto& record = impl_->records.at(lane);
+        return runtime::RetainedLane{.disposable  = !record.cache_write,
+                                     .tokens      = record.tokens.size(),
+                                     .persistence = record.persistence,
+                                     .idle_tick   = record.idle_tick,
+                                     .lane        = lane};
     };
-    const int cost_a = release_cost(a);
-    const int cost_b = release_cost(b);
-    if (cost_a != cost_b) { return cost_a < cost_b; }
-    return a.use_tick < b.use_tick || (a.use_tick == b.use_tick && left < right);
+    return runtime::retained_lane_precedes(candidate(left), candidate(right));
 }
 
-void EngineProgram::evict_retained_lane(std::uint32_t lane) {
-    if (has_retained_lane(lane)) { impl_->close(impl_->record(lane)); }
+void EngineProgram::evict_retained_lane(std::uint32_t lane, std::uint32_t for_lane) {
+    if (!has_retained_lane(lane)) { return; }
+    impl_->close(impl_->record(lane),
+                 lane == for_lane ? runtime::MoveReason::Lane : runtime::MoveReason::Pages);
+}
+
+void EngineProgram::note_request_times(std::uint32_t lane, Clock::time_point arrived,
+                                       Clock::time_point admitted) {
+    impl_->request_times.at(lane) = {arrived, admitted};
+}
+
+std::optional<Clock::time_point> EngineProgram::service_idle_log(std::size_t waiting) {
+    if (!impl_->idle_log) { return std::nullopt; }
+    auto& log                = *impl_->idle_log;
+    const auto floor         = impl_->expert_floor();
+    const bool demand_missed = runtime::idle_eviction_needed(
+        impl_->program.extents().lendable_extents(), impl_->program.flex_demand().extents,
+        impl_->idle_headroom_extents);
+    if (log.state_due(Clock::now(), floor, demand_missed)) {
+        log.state(impl_->log_moment(), floor, demand_missed, static_cast<std::int64_t>(waiting),
+                  impl_->held_prefixes());
+    }
+    return log.deadline();
 }
 
 void EngineProgram::mark_turn_closed(std::uint32_t lane) noexcept {
     impl_->records.at(lane).turn_closed = true;
+}
+
+void EngineProgram::set_reply_ending(std::uint32_t lane, runtime::ReplyEnding ending) {
+    impl_->idle_lanes.set_ending(lane, ending);
+    if (impl_->idle_log) { impl_->idle_log->ending(impl_->log_moment(), lane, ending); }
 }
 
 bool EngineProgram::copy_reusable_prompt(std::uint32_t lane, std::uint32_t prompt_tokens,
@@ -1686,6 +2089,7 @@ bool EngineProgram::revert_cancelled_prefill_lane(std::uint32_t lane) {
     if (entry.phase != Impl::Phase::Prefill || !entry.allow_reuse || !entry.cache_write) {
         return false;
     }
+    impl_->drop_prefill_step(entry);
     const auto frontier = entry.rollback_frontier != 0
                               ? entry.rollback_frontier
                               : (entry.rewrite ? entry.rewrite->frontier : 0U);
@@ -1711,12 +2115,15 @@ void EngineProgram::fork_retained_lane(std::uint32_t destination, std::uint32_t 
     // A fork only reads the immutable retained source, so an expiry capture already claimed for
     // it stays valid; releasing it would make the later expiry store a duplicate entry, which
     // the RAM tier does not deduplicate.
+    const auto ending = impl_->idle_lanes.ending(source);
     impl_->idle_lanes.activity(source);
     try {
         to.lane = impl_->program.open_lane(plan.base_.reserve_tokens_, LaneSampling{});
         if (!to.lane) {
             throw std::logic_error(leaf_message("admitted fork cannot allocate its destination"));
         }
+        to.reserve_tokens = plan.base_.reserve_tokens_;
+        to.start_unlogged = true;
         impl_->program.state().copy_prefix(to.lane.value(), from.lane.value(),
                                            static_cast<std::int32_t>(frontier),
                                            impl_->device.stream);
@@ -1732,18 +2139,36 @@ void EngineProgram::fork_retained_lane(std::uint32_t destination, std::uint32_t 
         // admit another reader or recycle their lane.
         CUDA_CHECK(cudaStreamSynchronize(impl_->device.stream));
     } catch (...) {
-        impl_->idle_lanes.idle(source, !from.cache_write, Clock::now());
+        impl_->idle_lanes.idle(source, !from.cache_write, Clock::now(), ending);
         throw;
     }
-    impl_->idle_lanes.idle(source, !from.cache_write, Clock::now());
+    impl_->idle_lanes.idle(source, !from.cache_write, Clock::now(), ending);
+}
+
+void EngineProgram::report_decode_publication() {
+    const auto report = [](auto& program) {
+        if constexpr (requires { program.report_decode_publication(); }) {
+            program.report_decode_publication();
+        }
+    };
+    report(impl_->program);
 }
 
 std::optional<std::chrono::milliseconds> EngineProgram::service_expert_refill(bool allow_refill) {
     return impl_->program.service_expert_refill(allow_refill);
 }
 
+void EngineProgram::allow_slow_expert_refill(bool allow) noexcept {
+    const auto pass_on = [allow](auto& program) {
+        if constexpr (requires { program.allow_slow_expert_refill(allow); }) {
+            program.allow_slow_expert_refill(allow);
+        }
+    };
+    pass_on(impl_->program);
+}
+
 std::optional<Clock::time_point> EngineProgram::idle_lane_deadline() const {
-    return impl_->idle_lanes.deadline();
+    return impl_->idle_lanes.deadline(impl_->expert_floor());
 }
 
 std::optional<std::uint32_t> EngineProgram::expire_idle_lane() {
@@ -1751,7 +2176,7 @@ std::optional<std::uint32_t> EngineProgram::expire_idle_lane() {
     const bool eviction_needed = runtime::idle_eviction_needed(
         impl_->program.extents().lendable_extents(), impl_->program.flex_demand().extents,
         impl_->idle_headroom_extents);
-    const auto expired = impl_->idle_lanes.due(now, eviction_needed);
+    const auto expired = impl_->idle_lanes.due(now, eviction_needed, impl_->expert_floor());
     if (!expired) { return std::nullopt; }
     const auto lane = expired->lane;
     if (!has_retained_lane(lane)) {
@@ -1759,6 +2184,16 @@ std::optional<std::uint32_t> EngineProgram::expire_idle_lane() {
         return std::nullopt;
     }
     auto& entry = impl_->record(lane);
+    if (impl_->idle_log) {
+        impl_->idle_log->decide(now, lane,
+                                impl_->expert_floor() == runtime::ExpertFloor::Below
+                                    ? runtime::MoveReason::Floor
+                                    : runtime::MoveReason::Normal);
+    }
+    const auto failed = [&](runtime::MoveTarget target) {
+        impl_->idle_lanes.retry(lane, Clock::now());
+        if (impl_->idle_log) { impl_->idle_log->move_failed(impl_->log_moment(), lane, target); }
+    };
     if (!expired->disposable) {
         if (entry.disk_spill != 0) {
             // A direct disk spill, from this expiry or an admission, releases the lane only once
@@ -1770,7 +2205,7 @@ std::optional<std::uint32_t> EngineProgram::expire_idle_lane() {
             case tier::DeviceSpillState::Failed:
                 // Capacity failure never destroys optional idle state without admission
                 // pressure, and never promotes the lane to the newest-idle exemption.
-                impl_->idle_lanes.retry(lane, Clock::now());
+                failed(runtime::MoveTarget::Ssd);
                 return std::nullopt;
             case tier::DeviceSpillState::Durable:
             case tier::DeviceSpillState::Yielded:
@@ -1809,7 +2244,7 @@ std::optional<std::uint32_t> EngineProgram::expire_idle_lane() {
                 impl_->idle_lanes.await_capture(lane, now, kDiskSpillPoll);
                 return std::nullopt;
             case Impl::CaptureOutcome::Dropped:
-                impl_->idle_lanes.retry(lane, Clock::now());
+                failed(runtime::MoveTarget::Ram);
                 return std::nullopt;
             }
         }
@@ -1845,7 +2280,7 @@ SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const
 }
 
 GenerationTimings EngineProgram::generation_timings_lane(std::uint32_t lane) const noexcept {
-    if (lane >= kMaximumConcurrency) { return {}; }
+    if (lane >= kMaxLanes) { return {}; }
     return impl_->records.at(lane).timings;
 }
 

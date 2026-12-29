@@ -51,6 +51,18 @@ constexpr std::size_t kAlignment = 256;
 // 1/sqrt(128), the GDN query scale.
 constexpr float kGdnScale = 0.08838834764831845F;
 
+#ifdef NINFER_QWEN4_EXPERT_HELPER
+// The activation form of a helper prefill request under `profile`.
+constexpr ExpertPrefillForm helper_prefill_form(ops::MoeActivationProfile profile) {
+    return profile == ops::MoeActivationProfile::A8 ? kHelperGeometry.prefill_a8
+                                                    : expert_prefill_a16(kHelperGeometry);
+}
+
+static_assert(kHelperGeometry.activation_bytes == kHidden * sizeof(std::uint16_t) &&
+              kHelperGeometry.prefill_a8.activation_bytes == kHidden &&
+              kHelperGeometry.routes == kMoeTopK);
+#endif
+
 // Head columns of one score() group with LogitColumns::Last: wide enough that the FP8 head stays
 // at the DRAM roof (one weight read per group), small enough that the logits stay 32 MB.
 constexpr std::int32_t kScoreColumns = 64;
@@ -1859,7 +1871,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     // sub-chunk has overwritten the shared one, so each ring entry keeps its own; likewise each
     // half of a pipelined round, whose join follows the other half's mixer.
     Tensor write_scale =
-        helper_prefill ? Tensor(helper_view_.prefill_write_scale[request % kExpertPrefillRing],
+        helper_prefill ? Tensor(helper_view_.prefill_write_scale[request % kHelperPrefillEntries],
                                 DType::FP32, {ops::kHyperConnectionStreams, tokens})
         : chunk.half >= 0
             ? Tensor(helper_view_.rounds[static_cast<std::size_t>(chunk.half)].write_scale,
@@ -2013,12 +2025,10 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
         ops::moe_expert_prefill_routes(s.expert_ids, s.route_weights, eligible, helper_ids,
                                        helper_weights, stream_);
         const bool a8 = profile == ops::MoeActivationProfile::A8;
-        const ExpertPrefillShape shape{.request              = request,
-                                       .layer                = static_cast<std::uint32_t>(layer),
-                                       .tokens               = static_cast<std::uint32_t>(tokens),
-                                       .activation_row_bytes = a8 ? kHidden * std::size_t{1}
-                                                                  : kHidden * sizeof(std::uint16_t),
-                                       .row_scales           = a8};
+        const ExpertPrefillShape shape{.request = request,
+                                       .layer   = static_cast<std::uint32_t>(layer),
+                                       .tokens  = static_cast<std::uint32_t>(tokens),
+                                       .form    = helper_prefill_form(profile)};
         if (a8) {
             Tensor codes(helper_view_.prefill_codes, DType::FP8_E4M3FN, {kHidden, tokens});
             Tensor scales(helper_view_.prefill_scales, DType::FP32, {tokens});
@@ -2054,7 +2064,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
                                   mirrored ? &residency : nullptr, routed_local, map, count,
                                   compact_x, compact_ids, compact_weights, stream_);
         expert_mailbox_cuda_publish(panels.mailbox, static_cast<std::uint32_t>(layer),
-                                    compact_x.data, compact_ids.data, compact_weights.data,
+                                    compact_x.data, nullptr, compact_ids.data, compact_weights.data,
                                     panels.compact_count, static_cast<std::uint32_t>(tokens),
                                     stream_);
     }
@@ -2153,7 +2163,7 @@ void Forward::moe(std::int32_t layer, const SubChunk& chunk, bool streamed, bool
     } else if (helper_round || helper_prefill) {
         Tensor partial = helper_round
                              ? Tensor(panels.local_partial, DType::FP32, {kHidden, tokens})
-                             : Tensor(helper_view_.prefill_partial[request % kExpertPrefillRing],
+                             : Tensor(helper_view_.prefill_partial[request % kHelperPrefillEntries],
                                       DType::FP32, {kHidden, tokens});
         ops::moe_experts_local_partial(x, s.expert_ids, s.route_weights, s.shared_scale, bank,
                                        profile, helper_round ? routed_local : eligible, partial,
@@ -2209,15 +2219,12 @@ void Forward::moe_join_round(std::int32_t layer, const SubChunk& chunk) {
 
 void Forward::moe_join_prefill(std::int32_t layer, const SubChunk& chunk, std::uint32_t request) {
     const std::int32_t tokens = chunk.tokens();
-    const bool a8             = options_.prefill_activation == ops::MoeActivationProfile::A8;
-    helper_->collect_prefill(
-        {.request              = request,
-         .layer                = static_cast<std::uint32_t>(layer),
-         .tokens               = static_cast<std::uint32_t>(tokens),
-         .activation_row_bytes = a8 ? kHidden * std::size_t{1} : kHidden * sizeof(std::uint16_t),
-         .row_scales           = a8},
-        helper_view_.prefill_remote);
-    const std::size_t entry = request % kExpertPrefillRing;
+    helper_->collect_prefill({.request = request,
+                              .layer   = static_cast<std::uint32_t>(layer),
+                              .tokens  = static_cast<std::uint32_t>(tokens),
+                              .form    = helper_prefill_form(options_.prefill_activation)},
+                             helper_view_.prefill_remote);
+    const std::size_t entry = request % kHelperPrefillEntries;
     const Tensor partial(helper_view_.prefill_partial[entry], DType::FP32, {kHidden, tokens});
     const Tensor remote(helper_view_.prefill_remote, DType::BF16, {kHidden, tokens});
     Tensor y           = columns(chunk_.block_output, kHidden, tokens);

@@ -1,3 +1,4 @@
+#include "core/unrecoverable_failure.h"
 #include "product/load_progress/load_progress.h"
 #include "serve/console_log.h"
 #include "serve/generation_service.h"
@@ -5,14 +6,19 @@
 #include "serve/request_log.h"
 #include "serve/serve_options.h"
 
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <exception>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -22,6 +28,30 @@ std::atomic<ninfer::serve::HttpServer*> g_server{nullptr};
 void handle_signal(int) {
     ninfer::serve::HttpServer* server = g_server.load();
     if (server != nullptr) { server->stop(); }
+}
+
+// The server's end after a failure that it can neither report to its requests nor unwind from
+// (ninfer::unrecoverable_failure), as when the kernel has stopped an expert helper's queues for
+// good: EX_SOFTWARE of sysexits.h. A supervisor that restarts the server after a failure sees a
+// status other than 0; one line in the log names the cause.
+constexpr int kUnrecoverableExitStatus = 70;
+
+// The Engine's thread may be blocked in a device runtime for good, so nothing is joined, saved or
+// destroyed: open requests end with their connections, and chats not yet in a cache tier are lost.
+// The line goes to stderr with one write and without the console log's lock, which a thread that
+// will never run again may hold.
+void exit_on_unrecoverable_failure(std::string_view message) noexcept {
+    try {
+        const std::string line =
+            ninfer::serve::current_console_log_prefix(ninfer::serve::ConsoleLogLevel::Error) +
+            "unrecoverable failure, exiting with status " +
+            std::to_string(kUnrecoverableExitStatus) + ": " + std::string(message) + "\n";
+        // Nothing can be done about a failed or short write.
+        const ssize_t written = write(STDERR_FILENO, line.data(), line.size());
+        static_cast<void>(written);
+    } catch (...) { // NOLINT(bugprone-empty-catch): the exit below is what matters.
+    }
+    std::_Exit(kUnrecoverableExitStatus);
 }
 
 std::string format_bytes(std::size_t bytes) {
@@ -40,6 +70,7 @@ std::string format_bytes(std::size_t bytes) {
 } // namespace
 
 int main(int argc, char** argv) {
+    ninfer::set_unrecoverable_failure_handler(&exit_on_unrecoverable_failure);
     try {
         ninfer::serve::ServeOptions options = ninfer::serve::parse_serve_options(argc, argv);
         if (options.help_requested) {
@@ -54,6 +85,9 @@ int main(int argc, char** argv) {
             options.artifact_path, options.kv_cache_selection, options.kv_cache);
         options.prefill_chunk = ninfer::product::resolve_prefill_chunk_startup(
             options.artifact_path, options.prefill_chunk_selection, options.prefill_chunk);
+        options.kv_idle_log_required = options.kv_idle_log_path.has_value();
+        options.kv_idle_log_path     = ninfer::product::resolve_kv_idle_log_startup(
+            options.artifact_path, options.kv_idle_log_path, options.request_log_jsonl);
         using Clock = std::chrono::steady_clock;
         ninfer::serve::HttpServer server(options);
         if (!server.bind()) {

@@ -30,6 +30,31 @@ __global__ void copy_device_rows_kernel(Vector* __restrict__ destination,
     }
 }
 
+// The rows of one list copy, passed by value as a kernel parameter.
+struct RowList {
+    DeviceRowCopy rows[kMaxDeviceRowCopies];
+};
+
+// Grid y selects one listed row; grid x partitions it into tiles of 256 threads times kListUnits
+// vectors, so a row of 512 KiB takes 64 CTAs. Each thread copies the vectors at a stride of 256
+// from its own index, which keeps a warp's accesses contiguous, with a tail guard. There is no
+// shared memory or synchronization. Host validation bounds a row below 2^31 bytes, so the vector
+// index fits 32 bits. Rows are disjoint, so the restrict qualifiers hold.
+constexpr int kListUnits = 2;
+
+__global__ void copy_device_row_list_kernel(RowList list, int row_units) {
+    const DeviceRowCopy& row        = list.rows[blockIdx.y];
+    auto* __restrict__ destination  = static_cast<uint4*>(row.destination);
+    const auto* __restrict__ source = static_cast<const uint4*>(row.source);
+    const int first =
+        static_cast<int>(blockIdx.x * blockDim.x) * kListUnits + static_cast<int>(threadIdx.x);
+#pragma unroll
+    for (int unit = 0; unit < kListUnits; ++unit) {
+        const int column = first + unit * kCopyThreads;
+        if (column < row_units) { destination[column] = source[column]; }
+    }
+}
+
 } // namespace
 
 void copy_device_rows_async(void* destination, std::size_t destination_pitch_bytes,
@@ -59,6 +84,32 @@ void copy_device_rows_async(void* destination, std::size_t destination_pitch_byt
     } else {
         launch.template operator()<std::uint32_t>();
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void copy_device_row_list_async(std::span<const DeviceRowCopy> rows, std::size_t row_bytes,
+                                cudaStream_t stream) {
+    if (rows.empty() || row_bytes == 0) { return; }
+    if (rows.size() > kMaxDeviceRowCopies || row_bytes % sizeof(uint4) != 0 ||
+        row_bytes > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("device row list copy has too many rows or an invalid length");
+    }
+    RowList list{};
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const DeviceRowCopy& row = rows[i];
+        if (row.destination == nullptr || row.source == nullptr ||
+            ((reinterpret_cast<std::uintptr_t>(row.destination) |
+              reinterpret_cast<std::uintptr_t>(row.source)) %
+             sizeof(uint4)) != 0) {
+            throw std::invalid_argument("device row list copy has a null or unaligned address");
+        }
+        list.rows[i] = row;
+    }
+    constexpr std::size_t kTileUnits = std::size_t{kCopyThreads} * kListUnits;
+    const std::size_t units          = row_bytes / sizeof(uint4);
+    const dim3 grid(static_cast<unsigned int>((units + kTileUnits - 1) / kTileUnits),
+                    static_cast<unsigned int>(rows.size()));
+    copy_device_row_list_kernel<<<grid, kCopyThreads, 0, stream>>>(list, static_cast<int>(units));
     CUDA_CHECK(cudaGetLastError());
 }
 

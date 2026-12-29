@@ -34,6 +34,55 @@ ninfer::RequestOptions test_request_options(const GenerationRequest& request,
 
 int main() {
     int failures = 0;
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).routed_prepare,
+                      "server treated omitted routed preparation as explicit");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--routed-prepare", "published"}).routed_prepare ==
+            ninfer::RoutedPrepare::Published,
+        "server lost explicit published preparation");
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--routed-prepare", "auto"});
+        failures += check(false, "server accepted an invalid routed preparation");
+    } catch (const std::invalid_argument&) {
+        // Qualification selects an explicit arm or leaves the option unset.
+    }
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).expert_helper_return,
+                      "server treated omitted helper return as explicit");
+    const auto return_mode = [](const char* value) {
+        return parse({"ninfer-serve", "model.ninfer", "--expert-helper-return", value})
+            .expert_helper_return;
+    };
+    const auto serial     = return_mode("serial");
+    const auto concurrent = return_mode("concurrent");
+    const auto wide       = return_mode("concurrent:48");
+    const auto all        = return_mode("concurrent:1");
+    failures += check(serial && !serial->concurrent_at(48) && concurrent &&
+                          !concurrent->concurrent_at(32) && concurrent->concurrent_at(33) && wide &&
+                          !wide->concurrent_at(47) && wide->concurrent_at(48) && all &&
+                          all->concurrent_at(1),
+                      "server selected the wrong helper return cutover");
+    for (const auto* invalid : {"auto", "serial:32", "concurrent:", "concurrent:0", "concurrent:49",
+                                "concurrent:-1", "concurrent:2x"}) {
+        bool rejected = false;
+        try {
+            static_cast<void>(return_mode(invalid));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid helper return option");
+    }
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).expert_helper_dispatch,
+                      "server treated omitted helper dispatch as explicit");
+    for (const auto& [text, mode] : {std::pair{"serial", ninfer::ExpertHelperDispatch::Serial},
+                                     std::pair{"paired", ninfer::ExpertHelperDispatch::Paired}}) {
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-dispatch", text})
+                                  .expert_helper_dispatch == mode,
+                          "server lost an explicit helper dispatch");
+    }
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--expert-helper-dispatch", "auto"});
+        failures += check(false, "server accepted an invalid helper dispatch");
+    } catch (const std::invalid_argument&) {
+        // The mode is closed at startup.
+    }
     failures += check(parse({"ninfer-serve", "model.ninfer", "--speculation-log", "spec.jsonl"})
                               .speculation_log_path == "spec.jsonl",
                       "server lost the speculation log path");
@@ -46,10 +95,12 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an empty or missing speculation log path");
     }
-    failures += check(!parse({"ninfer-serve", "model.ninfer"}).expert_helper_pci,
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).expert_helper_pci.empty(),
                       "server enabled an expert helper by default");
-    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "ABCD:EF:1F.7"})
-                              .expert_helper_pci == "abcd:ef:1f.7",
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "ABCD:EF:1F.7",
+                             "--expert-helper-pci", "abcd:ef:1e.7"})
+                              .expert_helper_pci ==
+                          std::vector<std::string>{"abcd:ef:1f.7", "abcd:ef:1e.7"},
                       "server did not normalize the complete helper PCI address");
     for (const char* pci : {"", "13:00.0", "0000:13:20.0", "0000:13:00.8", "0000:gg:00.0",
                             "0000:13:00.00", " 0000:13:00.0", "0000:13:00.0x"}) {
@@ -60,6 +111,22 @@ int main() {
             rejected = std::string(error.what()).find("--expert-helper-pci") != std::string::npos;
         }
         failures += check(rejected, "server accepted a malformed or empty helper PCI address");
+    }
+    for (const char* last : {"ABCD:EF:1F.7", "abcd:ef:1d.7"}) {
+        bool rejected = false;
+        try {
+            if (std::string_view(last) == "ABCD:EF:1F.7") {
+                (void)parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "abcd:ef:1f.7",
+                             "--expert-helper-pci", last});
+            } else {
+                (void)parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "abcd:ef:1f.7",
+                             "--expert-helper-pci", "abcd:ef:1e.7", "--expert-helper-pci", last});
+            }
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string_view(error.what()).find("--expert-helper-pci") !=
+                       std::string_view::npos;
+        }
+        failures += check(rejected, "invalid repeated helper option is rejected");
     }
     bool missing_helper = false;
     try {
@@ -86,6 +153,21 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted invalid default reasoning budget");
     }
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).thinking_off_budget &&
+                          parse({"ninfer-serve", "model.ninfer", "--thinking-off-budget", "1024"})
+                                  .thinking_off_budget == 1024,
+                      "--thinking-off-budget is not an opt-in reasoning cap");
+    for (const char* wire : {"0", "-1", "4294967296", "off"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--thinking-off-budget", wire});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid --thinking-off-budget");
+    }
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).default_json_schema_strict &&
+                          parse({"ninfer-serve", "model.ninfer", "--default-json-schema-strict"})
+                              .default_json_schema_strict,
+                      "--default-json-schema-strict is not opt-in");
     const auto mtp =
         parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"});
     failures += check(mtp.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
@@ -121,6 +203,12 @@ int main() {
     } catch (const std::invalid_argument&) { negative_idle_headroom = true; }
     failures += check(negative_idle_headroom, "server accepted negative idle headroom");
 
+    const auto idle_rule = parse({"ninfer-serve", "model.ninfer", "--kv-expert-floor", "0",
+                                  "--kv-idle-floor-timeout", "12", "--kv-idle-timeout-tool", "45"});
+    failures += check(idle_rule.kv_expert_floor == 0U && idle_rule.kv_idle_floor_timeout == 12U &&
+                          idle_rule.kv_idle_tool_timeout == 45U,
+                      "the expert floor or its idle times were lost");
+
     const auto system_cache = parse({"ninfer-serve", "model.ninfer", "--kv-ram-capacity", "1024",
                                      "--kv-ram-system-prompts", "3"});
     failures += check(system_cache.kv_ram_system_prompts == 3 &&
@@ -144,6 +232,29 @@ int main() {
     failures += check(defaults.mixed_forward == 4096 && defaults.mixed_forward_rounds == 12 &&
                           defaults.mixed_forward_min_tokens == 4096,
                       "serving mixed prefill defaults mismatch");
+    failures += check(defaults.prefill_overlap && defaults.prefill_overlap_sms == 0,
+                      "prefill overlap is not on without an SM limit by default");
+    const auto overlap = [](const char* value) {
+        return parse({"ninfer-serve", "model.ninfer", "--prefill-overlap", value});
+    };
+    failures +=
+        check(!overlap("off").prefill_overlap && overlap("on").prefill_overlap &&
+                  overlap("136").prefill_overlap && overlap("136").prefill_overlap_sms == 136,
+              "--prefill-overlap does not accept off, on or a number of SMs");
+    failures += check(defaults.prefill_helper_yields &&
+                          !parse({"ninfer-serve", "model.ninfer", "--prefill-helper-yield", "off"})
+                               .prefill_helper_yields,
+                      "--prefill-helper-yield is not on by default or off does not turn it off");
+    failures +=
+        check(!defaults.prefill_overlap_min_tokens &&
+                  parse({"ninfer-serve", "model.ninfer", "--prefill-overlap-min-tokens", "256"})
+                          .prefill_overlap_min_tokens == 256U,
+              "--prefill-overlap-min-tokens is set by default or not taken");
+    bool no_sms_rejected = false;
+    try {
+        (void)overlap("0");
+    } catch (const std::invalid_argument&) { no_sms_rejected = true; }
+    failures += check(no_sms_rejected, "--prefill-overlap accepted a limit of no SMs");
     const ServeOptions decode_priority =
         parse({"ninfer-serve", "model.ninfer", "--prefill-chunk", "2048", "--mixed-forward", "1024",
                "--mixed-forward-rounds", "2", "--mixed-forward-min-tokens", "0"});
@@ -307,6 +418,24 @@ int main() {
     failures += check(nano.expert_ram_capacity_bytes == (std::uint64_t{8192} << 20U) &&
                           !resident.expert_ram_capacity_bytes,
                       "--expert-ram-capacity N was not parsed");
+    failures += check(resident.expert_counts_path.empty() &&
+                          parse({"ninfer-serve", "model.ninfer", "--expert-counts", "e.counts"})
+                                  .expert_counts_path == "e.counts",
+                      "--expert-counts was not parsed");
+    failures += check(
+        !resident.expert_mirror_any &&
+            parse({"ninfer-serve", "model.ninfer", "--expert-mirrors", "any"}).expert_mirror_any,
+        "--expert-mirrors was not parsed");
+    failures += check(
+        resident.output_head == ninfer::OutputHead::Bf16 &&
+            parse({"ninfer-serve", "model.ninfer", "--output-head", "mxfp8-rescore"}).output_head ==
+                ninfer::OutputHead::Mxfp8Rescore,
+        "--output-head was not parsed");
+    failures +=
+        check(resident.expert_counts_history_path.empty() &&
+                  parse({"ninfer-serve", "model.ninfer", "--expert-counts-history", "e.jsonl"})
+                          .expert_counts_history_path == "e.jsonl",
+              "--expert-counts-history was not parsed");
     failures += check(flash_next.ngram_table_path == "table.bin" &&
                           flash_next.qsa_select_budget == ninfer::QsaSelectBudget::Blocks1024,
                       "--ngram-table / --qsa-select-budget were not parsed");
@@ -370,10 +499,10 @@ int main() {
         check(configured.max_concurrency == 4, "--max-concurrency did not reach serving options");
     bool excessive_concurrency_rejected = false;
     try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "13"});
+        (void)parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "25"});
     } catch (const std::invalid_argument&) { excessive_concurrency_rejected = true; }
-    failures += check(excessive_concurrency_rejected, "--max-concurrency 13 was accepted");
-    for (const std::uint32_t concurrency : {6U, 8U, 9U, 12U}) {
+    failures += check(excessive_concurrency_rejected, "--max-concurrency 25 was accepted");
+    for (const std::uint32_t concurrency : {6U, 8U, 9U, 12U, 16U, 24U}) {
         failures += check(parse({"ninfer-serve", "model.ninfer", "--max-concurrency",
                                  std::to_string(concurrency)})
                                   .max_concurrency == concurrency,

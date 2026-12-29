@@ -259,8 +259,11 @@ struct GenerationRequest {
     std::optional<int> top_logprobs;
     std::optional<ninfer::OutputConstraint> output_constraint;
     std::string output_constraint_param = "response_format";
-    bool cache_write                    = true;
-    bool capture_context_checkpoint     = false;
+    // The json_schema format leaves `strict` out or null
+    // (ServeOptions::default_json_schema_strict).
+    bool schema_strict_omitted      = false;
+    bool cache_write                = true;
+    bool capture_context_checkpoint = false;
 
     [[nodiscard]] bool uses_tools() const noexcept {
         return !tools.empty() && tool_choice.mode != ToolChoiceMode::None;

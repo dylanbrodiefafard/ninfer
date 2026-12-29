@@ -59,10 +59,13 @@ struct LaneSampling {
 /** Result of one prefill_step: the prompt tokens it appended, and the first sampled token once
  *  the whole prompt is in. */
 struct PrefillStep {
-    std::int32_t consumed   = 0;
-    bool complete           = false;
-    std::int32_t next_token = -1;   // valid when complete
-    float next_logprob      = 0.0F; // log p(next_token) under the unmodified distribution
+    double route_id_wait_seconds     = 0.0;
+    double helper_join_seconds       = 0.0;
+    double first_token_setup_seconds = 0.0;
+    std::int32_t consumed            = 0;
+    bool complete                    = false;
+    std::int32_t next_token          = -1;   // valid when complete
+    float next_logprob               = 0.0F; // log p(next_token) under the unmodified distribution
     // When complete and the lane's sampling sets top_logprobs: the kTopLogprobs most probable ids
     // of the unmodified distribution, descending (lower id on ties), and their log probabilities.
     std::array<std::int32_t, kTopLogprobs> top_ids{};

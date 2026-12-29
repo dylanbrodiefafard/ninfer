@@ -11,12 +11,15 @@
 // changed between graph replays. The
 // join is one FP32 addition followed by one BF16 round-to-nearest-even; the oracle performs that
 // host FP32 addition and rounds it with the test's own RNE, so the comparison is exact. Its inputs
-// include round-half ties in both directions and signed zeros.
+// include round-half ties in both directions and signed zeros. The partition runs at both hidden
+// widths with a helper split, and moe_expert_join (Nano) has the same exact oracle: FP32 additions
+// in helper order, then one BF16 rounding.
 #include "core/device.h"
 #include "ninfer/ops/moe_expert_cache.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_expert_partition.h"
 #include "ninfer/ops/moe_expert_record.h"
+#include "ninfer/ops/rmsnorm.h"
 #include "ops/op_tester.h"
 #include "ops/sanitizer_scope.h"
 
@@ -31,6 +34,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -39,6 +43,7 @@ using namespace ninfer::test;
 namespace {
 
 constexpr int kHidden          = ops::kMoeHidden;
+constexpr int kNanoHidden      = ops::kNanoMoe.hidden;
 constexpr int kRoutes          = ops::kMoeHelperRoutesPerToken;
 constexpr int kExperts         = ops::kMoeHelperExperts;
 constexpr int kCapacity        = ops::kMoeHelperMaxTokens;
@@ -146,14 +151,15 @@ std::vector<std::int32_t> locality_words(const std::vector<bool>& local) {
 }
 
 struct RoundInputs {
-    std::vector<std::uint16_t> x;  // BF16 bits [T][2560]
+    int hidden;
+    std::vector<std::uint16_t> x;  // BF16 bits [T][hidden]
     std::vector<std::int32_t> ids; // [T][10], ten distinct ids per token
     std::vector<float> weights;    // [T][10]
 };
 
-RoundInputs make_round(int tokens, std::mt19937& rng) {
+RoundInputs make_round(int tokens, int hidden, std::mt19937& rng) {
     const auto extent = static_cast<std::size_t>(tokens);
-    RoundInputs in{std::vector<std::uint16_t>(extent * kHidden),
+    RoundInputs in{hidden, std::vector<std::uint16_t>(extent * static_cast<std::size_t>(hidden)),
                    std::vector<std::int32_t>(extent * kRoutes),
                    std::vector<float>(extent * kRoutes)};
     std::uniform_int_distribution<int> bits(0, 0xffff);
@@ -180,12 +186,14 @@ RoundInputs make_round(int tokens, std::mt19937& rng) {
 struct Partition {
     std::vector<std::int32_t> map;
     std::int32_t count = 0;
-    std::vector<std::uint8_t> x, ids, weights; // raw bytes of [C][2560] BF16, [C][10] I32 and FP32
+    std::vector<std::uint8_t> x, ids,
+        weights; // raw bytes of [C][hidden] BF16, [C][10] I32 and FP32
 };
 
 Partition oracle_partition(const RoundInputs& in, int tokens, const std::vector<bool>& local) {
+    const auto row_bytes = static_cast<std::size_t>(in.hidden) * sizeof(std::uint16_t);
     Partition out{std::vector<std::int32_t>(static_cast<std::size_t>(tokens), -1), 0,
-                  std::vector<std::uint8_t>(std::size_t{kCapacity} * kHidden * 2, kPoison),
+                  std::vector<std::uint8_t>(std::size_t{kCapacity} * row_bytes, kPoison),
                   std::vector<std::uint8_t>(std::size_t{kCapacity} * kRoutes * 4, kPoison),
                   std::vector<std::uint8_t>(std::size_t{kCapacity} * kRoutes * 4, kPoison)};
     for (int t = 0; t < tokens; ++t) {
@@ -197,8 +205,9 @@ Partition oracle_partition(const RoundInputs& in, int tokens, const std::vector<
         if (!helper) { continue; }
         const auto r                         = static_cast<std::size_t>(out.count++);
         out.map[static_cast<std::size_t>(t)] = static_cast<std::int32_t>(r);
-        std::memcpy(out.x.data() + r * kHidden * 2,
-                    in.x.data() + static_cast<std::size_t>(t) * kHidden, kHidden * 2);
+        std::memcpy(out.x.data() + r * row_bytes,
+                    in.x.data() + static_cast<std::size_t>(t) * static_cast<std::size_t>(in.hidden),
+                    row_bytes);
         for (int j = 0; j < kRoutes; ++j) {
             const std::int32_t id  = in.ids[row + j];
             const bool remote      = !local[static_cast<std::size_t>(id)];
@@ -217,13 +226,14 @@ class PartitionRun {
 public:
     PartitionRun(const RoundInputs& in, int tokens, const std::vector<bool>& local,
                  const std::vector<bool>& resident, MirrorArgument argument)
-        : tokens_(tokens), argument_(argument), x_(to_device(in.x)), ids_(to_device(in.ids)),
-          weights_(to_device(in.weights)), mask_(to_device(locality_words(local))),
+        : hidden_(in.hidden), tokens_(tokens), argument_(argument), x_(to_device(in.x)),
+          ids_(to_device(in.ids)), weights_(to_device(in.weights)),
+          mask_(to_device(locality_words(local))),
           expert_ptr_(to_device(resident_column(resident))), host_ptr_(to_device(host_column())),
           activity_(to_device(activity_words(local, resident))),
           side_(to_device(side_word(argument))), routed_local_(ops::kMoeExpertMaskWords * 4),
           map_(static_cast<std::size_t>(tokens) * 4), count_(4),
-          compact_x_(std::size_t{kCapacity} * kHidden * 2),
+          compact_x_(std::size_t{kCapacity} * static_cast<std::size_t>(in.hidden) * 2),
           compact_ids_(std::size_t{kCapacity} * kRoutes * 4),
           compact_weights_(std::size_t{kCapacity} * kRoutes * 4) {}
 
@@ -258,7 +268,7 @@ public:
     }
 
     void invoke(cudaStream_t stream) {
-        const Tensor x(x_.p, DType::BF16, {kHidden, tokens_});
+        const Tensor x(x_.p, DType::BF16, {hidden_, tokens_});
         const Tensor ids(ids_.p, DType::I32, {kRoutes, tokens_});
         const Tensor weights(weights_.p, DType::FP32, {kRoutes, tokens_});
         const Tensor mask(mask_.p, DType::I32, {ops::kMoeExpertMaskWords});
@@ -270,7 +280,7 @@ public:
         Tensor routed(routed_local_.data(), DType::I32, {ops::kMoeExpertMaskWords});
         Tensor map(map_.data(), DType::I32, {tokens_});
         Tensor count(count_.data(), DType::I32, {1});
-        Tensor cx(compact_x_.data(), DType::BF16, {kHidden, kCapacity});
+        Tensor cx(compact_x_.data(), DType::BF16, {hidden_, kCapacity});
         Tensor cids(compact_ids_.data(), DType::I32, {kRoutes, kCapacity});
         Tensor cweights(compact_weights_.data(), DType::FP32, {kRoutes, kCapacity});
         ops::moe_expert_partition(x, ids, weights, mask,
@@ -307,6 +317,7 @@ public:
     }
 
 private:
+    int hidden_;
     int tokens_;
     MirrorArgument argument_;
     DeviceBuffer x_, ids_, weights_, mask_, expert_ptr_, host_ptr_, activity_, side_;
@@ -318,11 +329,12 @@ private:
 // mirror argument nothing is resident to the Op, and with the helper's side the mirrored routes
 // stay remote, so in both cases its local set is the static one.
 int partition_case(int tokens, Locality locality, Locality mirrors, MirrorArgument argument,
-                   std::uint32_t seed, cudaStream_t stream) {
+                   std::uint32_t seed, cudaStream_t stream, int hidden = kHidden) {
     std::mt19937 rng(seed);
-    const std::string label = "moe_expert_partition T=" + std::to_string(tokens) + " " +
-                              name(locality) + " resident " + name(mirrors) + " " + name(argument);
-    const RoundInputs in    = make_round(tokens, rng);
+    const std::string label = "moe_expert_partition H=" + std::to_string(hidden) +
+                              " T=" + std::to_string(tokens) + " " + name(locality) + " resident " +
+                              name(mirrors) + " " + name(argument);
+    const RoundInputs in    = make_round(tokens, hidden, rng);
     const std::vector<bool> local    = make_locality(locality, rng);
     const std::vector<bool> resident = make_locality(mirrors, rng);
     const std::vector<bool> routed   = routed_local(local, resident, argument);
@@ -337,10 +349,12 @@ int partition_case(int tokens, Locality locality, Locality mirrors, MirrorArgume
 // mirror slot count (the mirrors a refill or KV reclaim changes between rounds: none for three
 // replays, then some) and, alternately, the primary's and the helper's side word, uploaded before
 // each replay.
-int partition_graph_case(int tokens, std::uint32_t seed, cudaStream_t stream) {
+int partition_graph_case(int tokens, std::uint32_t seed, cudaStream_t stream,
+                         int hidden = kHidden) {
     std::mt19937 rng(seed);
-    const std::string label    = "moe_expert_partition graph T=" + std::to_string(tokens);
-    RoundInputs in             = make_round(tokens, rng);
+    const std::string label =
+        "moe_expert_partition graph H=" + std::to_string(hidden) + " T=" + std::to_string(tokens);
+    RoundInputs in             = make_round(tokens, hidden, rng);
     std::vector<bool> local    = make_locality(Locality::Half, rng);
     std::vector<bool> resident = make_locality(Locality::Half, rng);
     PartitionRun run(in, tokens, local, resident, MirrorArgument::PrimarySide);
@@ -356,7 +370,7 @@ int partition_graph_case(int tokens, std::uint32_t seed, cudaStream_t stream) {
     for (const Locality next : {Locality::Half, Locality::Most, Locality::All, Locality::None}) {
         for (const MirrorArgument side :
              {MirrorArgument::HelperSide, MirrorArgument::PrimarySide}) {
-            in       = make_round(tokens, rng);
+            in       = make_round(tokens, hidden, rng);
             local    = make_locality(next, rng);
             resident = make_locality(next == Locality::None ? Locality::Half : Locality::None, rng);
             const std::vector<bool> routed = routed_local(local, resident, side);
@@ -511,7 +525,7 @@ int prefill_routes_case(int tokens, Locality locality, std::uint32_t seed, cudaS
     const std::string label =
         std::string("moe_expert_prefill_routes T=") + std::to_string(tokens) + " " + name(locality);
     const auto extent                    = static_cast<std::size_t>(tokens);
-    const RoundInputs in                 = make_round(tokens, rng);
+    const RoundInputs in                 = make_round(tokens, kHidden, rng);
     const std::vector<bool> local        = make_locality(locality, rng);
     const std::vector<std::int32_t> mask = locality_words(local);
     std::vector<std::int32_t> expected_ids(extent * kRoutes);
@@ -591,6 +605,240 @@ int prefill_join_case(int tokens, std::uint32_t seed, cudaStream_t stream) {
     return failures;
 }
 
+// The column maps of moe_expert_join's helpers: a compact map, or none (prefill).
+enum class JoinMap : std::uint8_t { Compact, Identity };
+
+constexpr float kJoinEps = 1.0e-5F;
+
+std::vector<std::uint16_t> join_norm_weight() {
+    std::vector<float> weight(kNanoHidden);
+    fill_uniform(weight, 77U, 0.2F, 2.0F);
+    std::vector<std::uint16_t> bits(weight.size());
+    std::transform(weight.begin(), weight.end(), bits.begin(), f32_to_bf16);
+    return bits;
+}
+
+// ops::rmsnorm of the exact joined sums, which test_rmsnorm qualifies against its own oracle. The
+// join promises these bits.
+std::vector<std::uint16_t> normed_sums(const std::vector<std::uint16_t>& sums,
+                                       const DeviceBuffer& norm, cudaStream_t stream) {
+    const DeviceBuffer input = to_device(sums);
+    DeviceBuffer output(input.bytes);
+    const auto tokens = static_cast<std::int32_t>(sums.size() / kNanoHidden);
+    Tensor view(output.p, DType::BF16, {kNanoHidden, tokens});
+    ops::rmsnorm(Tensor(input.p, DType::BF16, {kNanoHidden, tokens}),
+                 Tensor(norm.p, DType::BF16, {kNanoHidden}), kJoinEps, false, view, stream);
+    cuda_synchronize(stream);
+    return from_device<std::uint16_t>(output.p, sums.size());
+}
+
+// moe_expert_join with `helpers` helpers against the norm of its exact sums, then again through a
+// captured graph after every operand changed. Partials carry random low bits; a quarter of the
+// elements put the first helper's value at half a BF16 ulp of a BF16-grid partial (ties in both
+// directions), and some are signed zeros. Compact maps leave tokens out (-1), give the others
+// shuffled columns, and every column no token names holds NaN.
+int join_partials_case(int tokens, int helpers, JoinMap maps, std::uint32_t seed,
+                       cudaStream_t stream) {
+    const std::string label = "moe_expert_join T=" + std::to_string(tokens) +
+                              " helpers=" + std::to_string(helpers) +
+                              (maps == JoinMap::Compact ? " compact" : " identity");
+    const auto extent       = static_cast<std::size_t>(tokens);
+    const auto count        = static_cast<std::size_t>(helpers);
+    const int capacity      = tokens + (maps == JoinMap::Compact ? 3 : 0);
+    const auto elements     = extent * kNanoHidden;
+
+    struct Operands {
+        std::vector<float> partial;
+        std::vector<std::vector<float>> sums;
+        std::vector<std::vector<std::int32_t>> columns;
+        std::vector<std::uint16_t> expected;
+    };
+
+    const auto make = [&](std::uint32_t operand_seed) {
+        std::mt19937 rng(operand_seed);
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        std::uniform_real_distribution<double> unit(0.0, 1.0);
+        std::uniform_int_distribution<std::uint32_t> low(0, 0xffff);
+        Operands out;
+        out.partial.resize(elements);
+        std::vector<float> tie(elements, 0.0F); // the first helper's tie value, 0 where random
+        for (std::size_t i = 0; i < elements; ++i) {
+            const float base  = bf16_to_f32(f32_to_bf16(normal(rng)));
+            const double roll = unit(rng);
+            out.partial[i]    = from_bits(to_bits(base) | low(rng));
+            if (roll < 0.25) {
+                const float half = std::ldexp(1.0F, std::ilogb(base) - 8);
+                out.partial[i]   = base;
+                tie[i]           = (low(rng) & 1U) != 0 ? half : -half;
+            } else if (roll < 0.27) {
+                out.partial[i] = (low(rng) & 1U) != 0 ? -0.0F : 0.0F;
+            }
+        }
+        std::vector<float> total = out.partial;
+        for (std::size_t h = 0; h < count; ++h) {
+            std::vector<std::int32_t> order(static_cast<std::size_t>(capacity));
+            for (std::size_t c = 0; c < order.size(); ++c) {
+                order[c] = static_cast<std::int32_t>(c);
+            }
+            if (maps == JoinMap::Compact) { std::shuffle(order.begin(), order.end(), rng); }
+            std::vector<std::int32_t> columns(extent);
+            std::vector<float> sums(order.size() * kNanoHidden,
+                                    std::numeric_limits<float>::quiet_NaN());
+            for (std::size_t t = 0; t < extent; ++t) {
+                columns[t] = maps == JoinMap::Compact && unit(rng) < 0.3 ? -1 : order[t];
+                if (columns[t] < 0) { continue; }
+                for (std::size_t c = 0; c < kNanoHidden; ++c) {
+                    const std::size_t i = t * kNanoHidden + c;
+                    const double roll   = unit(rng);
+                    float value         = normal(rng);
+                    if (h == 0 && tie[i] != 0.0F) {
+                        value = tie[i];
+                    } else if (roll < 0.02 || (h > 0 && tie[i] != 0.0F && roll < 0.5)) {
+                        value = (low(rng) & 1U) != 0 ? -0.0F : 0.0F;
+                    }
+                    sums[static_cast<std::size_t>(columns[t]) * kNanoHidden + c] = value;
+                    total[i] += value;
+                }
+            }
+            out.columns.push_back(std::move(columns));
+            out.sums.push_back(std::move(sums));
+        }
+        out.expected.resize(elements);
+        std::transform(total.begin(), total.end(), out.expected.begin(), f32_to_bf16);
+        return out;
+    };
+
+    const Operands first    = make(seed);
+    DeviceBuffer partial    = to_device(first.partial);
+    const DeviceBuffer norm = to_device(join_norm_weight());
+    std::vector<DeviceBuffer> sums;
+    std::vector<DeviceBuffer> columns;
+    std::vector<ops::MoeHelperPartial> views;
+    for (std::size_t h = 0; h < count; ++h) {
+        sums.push_back(to_device(first.sums[h]));
+        columns.push_back(to_device(first.columns[h]));
+        views.push_back({.sums = Tensor(sums.back().p, DType::FP32, {kNanoHidden, capacity}),
+                         .column_of_token = maps == JoinMap::Compact
+                                                ? Tensor(columns.back().p, DType::I32, {tokens})
+                                                : Tensor{}});
+    }
+    GuardedDeviceBuffer y(elements * sizeof(std::uint16_t));
+    const std::vector<std::int32_t> clear(ops::kMoeJoinMaxHelpers, 0);
+    DeviceBuffer flags = to_device(clear);
+    const auto invoke  = [&](cudaStream_t s) {
+        Tensor y_view(y.data(), DType::BF16, {kNanoHidden, tokens});
+        Tensor flags_view(flags.p, DType::I32, {ops::kMoeJoinMaxHelpers});
+        ops::moe_expert_join(Tensor(partial.p, DType::FP32, {kNanoHidden, tokens}), views,
+                             Tensor(norm.p, DType::BF16, {kNanoHidden}), kJoinEps, y_view,
+                             flags_view, s);
+    };
+    y.fill(0xff);
+    invoke(stream);
+    cuda_synchronize(stream);
+    int failures = verify_exact(label.c_str(), from_device<std::uint16_t>(y.data(), elements),
+                                normed_sums(first.expected, norm, stream));
+
+    cudaGraph_t graph = nullptr;
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    invoke(stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph), "end capture");
+    cudaGraphExec_t exec           = nullptr;
+    const cudaError_t instantiated = cudaGraphInstantiate(&exec, graph, 0);
+    cudaGraphDestroy(graph);
+    cuda_check(instantiated, "graph instantiate");
+    const Operands next = make(seed + 1000U);
+    partial.copy_from_host(next.partial.data(), partial.bytes);
+    for (std::size_t h = 0; h < count; ++h) {
+        sums[h].copy_from_host(next.sums[h].data(), sums[h].bytes);
+        columns[h].copy_from_host(next.columns[h].data(), columns[h].bytes);
+    }
+    y.fill(0xff);
+    cuda_check(cudaGraphLaunch(exec, stream), "graph launch");
+    cuda_synchronize(stream);
+    cudaGraphExecDestroy(exec);
+    failures +=
+        verify_exact((label + " graph").c_str(), from_device<std::uint16_t>(y.data(), elements),
+                     normed_sums(next.expected, norm, stream));
+    failures += y.verify_guards(label + " y");
+    // Columns no token names hold NaN and are not judged.
+    failures += verify_exact((label + " finite flags").c_str(),
+                             from_device<std::int32_t>(flags.p, clear.size()), clear);
+
+    // One infinite or NaN sum that some token reads marks its helper, and only that one.
+    for (std::size_t h = 0; h < count; ++h) {
+        std::int32_t column = tokens - 1;
+        if (maps == JoinMap::Compact) {
+            const auto served = std::ranges::max_element(next.columns[h]);
+            if (*served < 0) { continue; }
+            column = *served;
+        }
+        for (const float bad :
+             {std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+              std::numeric_limits<float>::quiet_NaN()}) {
+            std::vector<float> damaged = next.sums[h];
+            damaged[static_cast<std::size_t>(column) * kNanoHidden + kNanoHidden - 1] = bad;
+            sums[h].copy_from_host(damaged.data(), sums[h].bytes);
+            flags.copy_from_host(clear.data(), flags.bytes);
+            invoke(stream);
+            cuda_synchronize(stream);
+            std::vector<std::int32_t> marked = clear;
+            marked[h]                        = 1;
+            failures += verify_exact((label + " damaged helper " + std::to_string(h)).c_str(),
+                                     from_device<std::int32_t>(flags.p, clear.size()), marked);
+        }
+        sums[h].copy_from_host(next.sums[h].data(), sums[h].bytes);
+    }
+    return failures;
+}
+
+int join_partials_invalid_cases() {
+    constexpr int kTokens = 4;
+    DeviceBuffer partial(std::size_t{kTokens} * kNanoHidden * sizeof(float));
+    DeviceBuffer sums(std::size_t{kTokens} * kNanoHidden * sizeof(float));
+    DeviceBuffer map(std::size_t{kTokens} * sizeof(std::int32_t));
+    DeviceBuffer output(std::size_t{kTokens} * kNanoHidden * sizeof(std::uint16_t));
+    DeviceBuffer flags(std::size_t{ops::kMoeJoinMaxHelpers} * sizeof(std::int32_t));
+    const DeviceBuffer norm = to_device(join_norm_weight());
+    const auto call = [&](std::size_t helpers, DType sums_dtype, int columns, int map_tokens,
+                          void* y_data, int flag_words = ops::kMoeJoinMaxHelpers,
+                          float eps = kJoinEps) {
+        const std::vector<ops::MoeHelperPartial> views(
+            helpers, {.sums            = Tensor(sums.p, sums_dtype, {kNanoHidden, columns}),
+                      .column_of_token = Tensor(map.p, DType::I32, {map_tokens})});
+        Tensor y(y_data, DType::BF16, {kNanoHidden, kTokens});
+        Tensor flags_view(flags.p, DType::I32, {flag_words});
+        ops::moe_expert_join(Tensor(partial.p, DType::FP32, {kNanoHidden, kTokens}), views,
+                             Tensor(norm.p, DType::BF16, {kNanoHidden}), eps, y, flags_view,
+                             nullptr);
+    };
+    int failures = expect_invalid_argument(
+        [&] { call(0, DType::FP32, kTokens, kTokens, output.p); }, "join accepted no helper");
+    failures += expect_invalid_argument(
+        [&] {
+            call(std::size_t{ops::kMoeJoinMaxHelpers} + 1, DType::FP32, kTokens, kTokens, output.p);
+        },
+        "join accepted too many helpers");
+    failures += expect_invalid_argument([&] { call(1, DType::BF16, kTokens, kTokens, output.p); },
+                                        "join accepted BF16 helper sums");
+    failures +=
+        expect_invalid_argument([&] { call(1, DType::FP32, kTokens - 1, kTokens, output.p); },
+                                "join accepted sums narrower than T");
+    failures +=
+        expect_invalid_argument([&] { call(1, DType::FP32, kTokens, kTokens - 1, output.p); },
+                                "join accepted a map shorter than T");
+    failures += expect_invalid_argument([&] { call(1, DType::FP32, kTokens, kTokens, sums.p); },
+                                        "join accepted y aliasing the sums");
+    failures += expect_invalid_argument(
+        [&] { call(1, DType::FP32, kTokens, kTokens, output.p, ops::kMoeJoinMaxHelpers - 1); },
+        "join accepted a flag per given helper only");
+    failures += expect_invalid_argument([&] { call(1, DType::FP32, kTokens, kTokens, norm.p); },
+                                        "join accepted y aliasing the norm");
+    failures += expect_invalid_argument(
+        [&] { call(1, DType::FP32, kTokens, kTokens, output.p, ops::kMoeJoinMaxHelpers, 0.0F); },
+        "join accepted a zero epsilon");
+    return failures;
+}
+
 // Validation rejects these calls before any device access, so the views only need valid
 // addresses.
 int invalid_argument_cases() {
@@ -642,8 +890,13 @@ int main(int argc, char** argv) {
             failures += join_case(96, 0.6, 105U, stream);
             failures += prefill_routes_case(517, Locality::Half, 107U, stream);
             failures += prefill_join_case(33, 109U, stream);
+            failures += partition_case(96, Locality::Half, Locality::None, MirrorArgument::Absent,
+                                       111U, stream, kNanoHidden);
+            failures += join_partials_case(48, 2, JoinMap::Compact, 113U, stream);
+            failures += join_partials_case(65, 1, JoinMap::Identity, 115U, stream);
         } else {
             failures += invalid_argument_cases();
+            failures += join_partials_invalid_cases();
             std::uint32_t seed = 11;
             // Warp-ballot boundaries at 32 and 64, the narrow-route 48 and the widest round 96.
             for (const int tokens : {1, 2, 4, 12, 20, 31, 32, 33, 47, 48, 63, 64, 65, 80, 95, 96}) {
@@ -673,6 +926,24 @@ int main(int argc, char** argv) {
             for (const int tokens : {1, 4, 6, 12, 16, 18, 20, 24, 36, 48, 49, 96}) {
                 for (const double participating : {0.0, 0.5, 1.0}) {
                     failures += join_case(tokens, participating, seed++, stream);
+                }
+            }
+            for (const int tokens : {1, 3, 12, 31, 32, 33, 48, 64, 65, 96}) {
+                for (const Locality locality :
+                     {Locality::All, Locality::None, Locality::Half, Locality::Most}) {
+                    failures += partition_case(tokens, locality, Locality::None,
+                                               MirrorArgument::Absent, seed++, stream, kNanoHidden);
+                }
+            }
+            failures += partition_graph_case(48, seed++, stream, kNanoHidden);
+            for (const int helpers : {1, ops::kMoeJoinMaxHelpers}) {
+                for (const int tokens : {1, 2, 3, 12, 48, 64}) {
+                    failures +=
+                        join_partials_case(tokens, helpers, JoinMap::Compact, seed++, stream);
+                }
+                for (const int tokens : {1, 49, 517, 4096}) {
+                    failures +=
+                        join_partials_case(tokens, helpers, JoinMap::Identity, seed++, stream);
                 }
             }
         }

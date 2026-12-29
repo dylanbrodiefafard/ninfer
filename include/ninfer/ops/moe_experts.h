@@ -276,22 +276,23 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
  *
  * The RTX 5090 side of the expert-helper split
  * (docs/maintainer/qwen3.8-flash-next-expert-helper.md): moe_experts restricted to the local
- * experts, without output rounding. The split exists only at the Flash-Next geometry
- * (kFlashNextMoe); any other geometry throws std::invalid_argument. With L the experts whose bit
- * is set in local_experts (I32 [16] holding U32 bit patterns, bit e % 32 of word e / 32; see
- * ninfer/ops/moe_helper_contract.h):
+ * experts, without output rounding. The split exists at the Flash-Next and Nano geometries
+ * (kFlashNextMoe, kNanoMoe); any other geometry throws std::invalid_argument. With L the experts
+ * whose bit is set in local_experts (I32 [16] holding U32 bit patterns, bit e % 32 of word e / 32;
+ * see ninfer/ops/moe_helper_contract.h):
  *
  *   partial[:,t] = sum_{j<10, expert_ids[j,t] in L} route_weights[j,t] E_{expert_ids[j,t]}(x_t)
  *                  + shared_scale[t] E_shared(x_t)
  *
  * Every other routed assignment is excluded: it is not computed and its record is not read, so
  * the table entries of non-local experts may name any value. The shared expert is always
- * included, also when no routed expert of a token is local. Adding moe_helper_experts' output for
+ * included, also when no routed expert of a token is local; Nano has none (shared_scale is empty),
+ * so there a token without a local expert gives +0. Adding moe_helper_experts' output for
  * the remaining assignments gives moe_experts' sum; only the reduction
  * association differs.
  *
  * Shapes, operands, profile, deferral, workspace (moe_experts_workspace_capacity_bytes) and
- * execution are as for moe_experts, with partial FP32 [2560,T] in place of y: contiguous, 16-byte
+ * execution are as for moe_experts, with partial FP32 [H,T] in place of y: contiguous, 16-byte
  * aligned and disjoint from every input. local_experts is contiguous I32 [16], 16-byte aligned,
  * read on the device when the call executes (a captured graph stays valid while it changes between
  * calls); it must not change while the call runs, since the grouping and the final sum each read
@@ -302,7 +303,7 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
  * shared expert) is stored as FP32, not rounded to BF16. Both cards store a call's contributions
  * alike, so each partial matches the helper's: rounds of at most 48 columns sum FP32
  * contributions on both (the helper's persistent route); wider verification rounds (FP32 join by
- * hyper_connection_inject_joined) and prefill extents (both-card join,
+ * hyper_connection_inject_joined, at Nano moe_expert_join) and prefill extents (both-card join,
  * docs/maintainer/qwen3.8-flash-next-expert-helper.md section 11.2) sum BF16 contributions on both,
  * as the helper's grouped route does.
  * An all-local partial rounds to moe_experts' y of the same call bit for bit at every T.

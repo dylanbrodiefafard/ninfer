@@ -46,21 +46,53 @@ void dsa_state_append_launch(const std::uint16_t* kv, const std::uint16_t* index
 // --- dsa_index_select --------------------------------------------------------------------------
 
 // Upper bound of the FP32 token-score rows held at once; the queries are scored in chunks of at
-// most max(1, kDsaScoreBytes / (4 * max_visible_tokens)) so the workspace stays independent of W
+// most max(1, kDsaScoreBytes / (4 * dsa_score_stride)) so the workspace stays independent of W
 // at long context.
 inline constexpr std::size_t kDsaScoreBytes = std::size_t{32} << 20;
 
+// How far a score from tensor cores may lie from the scalar FP32 score of the same query and key,
+// as a fraction of
+//
+//   sum_h |head[h]| * |query codes of h| * kDsaKeyNormBound * key scale,
+//
+// which bounds sum_h |head[h]| * sum_i |query code * key code| * key scale (Cauchy-Schwarz, with
+// codes of at most 448). Any order of at most 128 additions of exact products at single precision,
+// rounded or truncated, errs by at most 128 * 2^-23 = 2^-16 of that sum. The scalar dot and the two
+// equal epilogues add less than 2^-19, so 2^-15 leaves almost a factor of two. That the tensor
+// cores compute that precisely, subnormal codes included, is a property of the hardware that the
+// PTX ISA does not fully specify; tests/ops/test_dsa_dot_error.cu measures it.
+inline constexpr float kDsaDotErrorBound = 0x1p-15F;
+inline constexpr float kDsaKeyNormBound  = 5069.0F; // above 448 * sqrt(128)
+
+// Whether a call scores its rows on tensor cores and rescores near the cut-off, or in scalar FP32.
+// Both select the same slots, so this only chooses the faster one. Measured on the RTX 5090 from
+// 8,192 to 409,600 tokens: the tensor cores win at 128 and more columns for every prefix, and at 16
+// and 48 columns from 32,768 tokens on, but not at 16,384.
+[[nodiscard]] constexpr bool dsa_scores_on_tensor_cores(std::int32_t width,
+                                                        std::int32_t max_visible_tokens) {
+    return width >= 128 || (width >= 16 && max_visible_tokens >= 32768);
+}
+
+// Scores from one query's row to the next: whole 32-byte sectors, so eight consecutive tokens that
+// start at a multiple of eight are one aligned store.
+[[nodiscard]] __host__ __device__ constexpr std::int32_t
+dsa_score_stride(std::int32_t max_visible_tokens) {
+    return (max_visible_tokens + 7) / 8 * 8;
+}
+
 [[nodiscard]] constexpr std::int32_t dsa_score_chunk_queries(std::int32_t width,
                                                              std::int32_t max_visible_tokens) {
-    const auto rows =
-        static_cast<std::int64_t>(kDsaScoreBytes / (sizeof(float) * max_visible_tokens));
+    const auto rows = static_cast<std::int64_t>(
+        kDsaScoreBytes / (sizeof(float) * dsa_score_stride(max_visible_tokens)));
     return static_cast<std::int32_t>(std::clamp<std::int64_t>(rows, 1, width));
 }
 
 // Workspace of one selection, outermost dimension first: query FP32 [W*B][4][128] (the index query
-// codes as exact floats), head FP32 [W*B][4] (the head factors w[h] * 2^eq[h] / sqrt(512)) and
-// scores FP32 [chunk][max_visible_tokens] (the scores of one query chunk). Every pointer is null
-// when max_visible_tokens <= kDsaTopK.
+// codes as exact floats; a call that scores on tensor cores stores the E4M3 codes themselves,
+// [W*B][4][128] bytes, at its start and what bounds the scores' error behind them), head FP32
+// [W*B][4] (the head factors w[h] * 2^eq[h] / sqrt(512)) and scores FP32 [chunk][dsa_score_stride]
+// (the scores of one query chunk). The size does not depend on the route, which only the columns
+// per row decide. Every pointer is null when max_visible_tokens <= kDsaTopK.
 struct DsaSelectWorkspace {
     float* query  = nullptr;
     float* head   = nullptr;

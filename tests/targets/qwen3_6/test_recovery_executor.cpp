@@ -491,13 +491,13 @@ public:
         return AdmissionResources{peer_decoding ? 2U : 1U, 2, 0};
     }
 
-    [[nodiscard]] bool retain_reusable_lane(std::uint32_t) {
+    [[nodiscard]] virtual bool retain_reusable_lane(std::uint32_t) {
         note("retain");
         return script == CacheCase::RecoveryResidentHit;
     }
 
-    [[nodiscard]] bool copy_reusable_prompt(std::uint32_t, std::uint32_t prompt_tokens,
-                                            std::vector<TokenId>& tokens, std::uint32_t&) {
+    [[nodiscard]] virtual bool copy_reusable_prompt(std::uint32_t, std::uint32_t prompt_tokens,
+                                                    std::vector<TokenId>& tokens, std::uint32_t&) {
         copied_tokens = prompt_tokens;
         if (lifecycle_retries) {
             if (prefilled_prompts.empty() || prefilled_prompts.back().size() != prompt_tokens) {
@@ -767,7 +767,8 @@ public:
 
     [[nodiscard]] virtual bool has_retained_lane(std::uint32_t) const noexcept { return false; }
 
-    [[nodiscard]] virtual std::uint64_t retained_use_tick(std::uint32_t) const noexcept {
+    // The order in which the retained lanes became idle; equal ticks release by lane index.
+    [[nodiscard]] virtual std::uint64_t retained_idle_tick(std::uint32_t) const noexcept {
         return 0;
     }
 
@@ -777,8 +778,8 @@ public:
 
     [[nodiscard]] bool retained_lane_precedes(std::uint32_t left,
                                               std::uint32_t right) const noexcept {
-        return retained_use_tick(left) < retained_use_tick(right) ||
-               (retained_use_tick(left) == retained_use_tick(right) && left < right);
+        return retained_idle_tick(left) < retained_idle_tick(right) ||
+               (retained_idle_tick(left) == retained_idle_tick(right) && left < right);
     }
 
     [[nodiscard]] bool preserve_retained_lane(std::uint32_t lane, std::uint64_t& id, bool may_block,
@@ -812,7 +813,7 @@ public:
         return script != CacheCase::RecoveryDiskClaimMiss;
     }
 
-    [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t) { return true; }
+    [[nodiscard]] virtual bool revert_cancelled_prefill_lane(std::uint32_t) { return true; }
 
     [[nodiscard]] virtual PrefillStepResult advance_prefill_lane(std::uint32_t, PrefillPace) {
         throw std::logic_error("cold prefill did not complete in one step");
@@ -962,6 +963,9 @@ struct ProbeMemory {
 };
 
 struct RecoveryProbe {
+    // The stand-in Program has no device work, so the test needs no CUDA device.
+    static constexpr bool kHostOnly = true;
+
     using Package         = ProbePackage;
     ProbeProgram* program = nullptr;
     ProbeLoaded* loaded   = nullptr;
@@ -1789,7 +1793,7 @@ public:
         return lane < retained_.size() && retained_[lane].load();
     }
 
-    [[nodiscard]] std::uint64_t retained_use_tick(std::uint32_t lane) const noexcept override {
+    [[nodiscard]] std::uint64_t retained_idle_tick(std::uint32_t lane) const noexcept override {
         return has_retained_lane(lane) ? 5 + 4 * static_cast<std::uint64_t>(lane) : 0;
     }
 
@@ -1885,6 +1889,9 @@ struct DeferPackage {
 };
 
 struct DeferProbe {
+    // The stand-in Program has no device work, so the test needs no CUDA device.
+    static constexpr bool kHostOnly = true;
+
     using Package         = DeferPackage;
     DeferProgram* program = nullptr;
     ProbeLoaded* loaded   = nullptr;
@@ -2947,6 +2954,847 @@ int run_withheld_reasoning_replay(Frontend& frontend) {
     return failures;
 }
 
+// Serves one Mistral request from scripted attempts: the k-th prefill continues script k from the
+// tokens its prompt already holds. The lane keeps a checkpoint at the end of the admitted prompt,
+// where a continuation resumes.
+class LoopProgram final : public ProbeProgram {
+public:
+    struct Prefill {
+        std::vector<TokenId> prompt;
+        std::vector<TokenId> suppressed;
+        std::uint64_t seed   = 0;
+        std::uint32_t reused = 0;
+    };
+
+    std::vector<std::vector<TokenId>> scripts;
+    std::vector<Prefill> prefills;
+    std::vector<TokenId> emitted;
+    // The suppression list in force after the last settlement that changed it.
+    std::vector<TokenId> suppressed;
+    std::size_t round_width = 1;
+    bool ram_on             = false;
+    bool checkpoint         = true;
+    bool copyable           = true;
+
+    LoopProgram() {
+        lifecycle_retries = true;
+        script            = CacheCase::RecoveryResidentHit;
+        top_ids_.fill(0);
+        top_logprobs_.fill(-1.0F);
+        logprobs_.fill(-0.5F);
+    }
+
+    [[nodiscard]] std::size_t admitted_prompt() const { return prefills.front().prompt.size(); }
+
+    // The attempt tokens that the k-th prefill's prompt holds.
+    [[nodiscard]] std::vector<TokenId> kept(std::size_t k) const {
+        const auto& prompt = prefills.at(k).prompt;
+        return {prompt.begin() + static_cast<std::ptrdiff_t>(admitted_prompt()), prompt.end()};
+    }
+
+    [[nodiscard]] bool chunked_execution_enabled() const noexcept override { return ram_on; }
+
+    [[nodiscard]] bool kv_copies_ready() const override { return true; }
+
+    [[nodiscard]] bool reserve_suspension_credit(std::uint64_t, std::size_t) override {
+        return true;
+    }
+
+    // With RAM on: how often a continuation's memory is refused before it is granted.
+    std::uint32_t refusals = 0;
+    mutable std::atomic<std::uint32_t> refused{0};
+
+    [[nodiscard]] bool
+    kv_fits_after_releasing(std::uint32_t, const AdmissionResources&,
+                            std::span<const std::uint32_t>) const noexcept override {
+        if (prefills.empty() || refused.load() >= refusals) { return true; }
+        ++refused;
+        return false;
+    }
+
+    [[nodiscard]] bool retained() const noexcept { return retained_; }
+
+    [[nodiscard]] std::size_t remaining() const noexcept { return current_.size() - cursor_; }
+
+    [[nodiscard]] ProbePlan
+    plan_request_base(const PreparedPrompt& prompt,
+                      const ninfer::runtime::ResolvedExecutionOptions& options) override {
+        auto plan                        = ProbeProgram::plan_request_base(prompt, options);
+        plan.fields.window_output_tokens = options.requested_output_tokens;
+        plan.fields.lifetime_admission   = plan.fields.admission;
+        return plan;
+    }
+
+    [[nodiscard]] ProbePlan plan_request_for_lane(std::uint32_t, const PreparedPrompt&,
+                                                  const ProbePlan& base) override {
+        auto plan = base;
+        if (retained_ && checkpoint) {
+            plan.fields.reusable_prompt_tokens = static_cast<std::uint32_t>(admitted_prompt());
+            plan.fields.reuse_source           = PrefixReuseSource::VramResident;
+        }
+        return plan;
+    }
+
+    [[nodiscard]] bool retain_reusable_lane(std::uint32_t) override {
+        retained_ = true;
+        return true;
+    }
+
+    [[nodiscard]] bool copy_reusable_prompt(std::uint32_t, std::uint32_t prompt_tokens,
+                                            std::vector<TokenId>& tokens,
+                                            std::uint32_t& frontier) override {
+        if (!copyable) { return false; }
+        const auto& resident = prefills.back().prompt;
+        tokens.assign(resident.begin(),
+                      resident.begin() + static_cast<std::ptrdiff_t>(prompt_tokens));
+        frontier = checkpoint ? prompt_tokens : 0;
+        return true;
+    }
+
+    [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t, PreparedPrompt prompt,
+                                                       ProbePlan plan, TransientRegion, PrefillPace,
+                                                       const OutputSession*) override {
+        const auto& execution = plan.execution;
+        prefills.push_back(Prefill{
+            .prompt     = FrontendTestAccess::inspect(prompt).token_ids,
+            .suppressed = {execution.suppressed_token_ids.begin(),
+                           execution.suppressed_token_ids.begin() +
+                               static_cast<std::ptrdiff_t>(execution.suppressed_token_count)},
+            .seed       = execution.sampling.seed,
+            .reused     = plan.fields.reusable_prompt_tokens,
+        });
+        retained_ = false;
+        current_  = scripts.at(prefills.size() - 1);
+        cursor_   = 0;
+        // A script that repeats the kept tokens is a whole attempt drawn again.
+        const auto held = kept(prefills.size() - 1);
+        if (current_.size() > held.size() &&
+            std::equal(held.begin(), held.end(), current_.begin())) {
+            cursor_ = held.size();
+        }
+        suppressed = prefills.back().suppressed;
+        tokens_[0] = current_.at(cursor_);
+        emitted.push_back(tokens_[0]);
+        ++cursor_;
+        PrefillStepResult result;
+        result.complete                     = true;
+        result.processed_prompt_tokens      = 1;
+        result.round.tokens                 = std::span<const TokenId>(tokens_.data(), 1);
+        result.round.logprobs               = logprobs();
+        result.summary.prompt_tokens        = prompt.summary().prompt_tokens;
+        result.summary.reused_prompt_tokens = plan.fields.reusable_prompt_tokens;
+        return result;
+    }
+
+    [[nodiscard]] BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t>, std::span<const RoundBudget> budgets) override {
+        const auto size = std::min({round_width, current_.size() - cursor_,
+                                    std::size_t{budgets.front().generated_tokens_remaining}});
+        if (size == 0) { throw std::logic_error("loop script ended before its request"); }
+        std::copy_n(current_.begin() + static_cast<std::ptrdiff_t>(cursor_), size, tokens_.begin());
+        count_ = static_cast<std::int32_t>(size);
+        return {.tokens     = std::span<const TokenId>(tokens_.data(), size),
+                .logprobs   = logprobs(),
+                .row_counts = std::span<const std::int32_t>(&count_, 1),
+                .row_stride = static_cast<std::uint32_t>(size)};
+    }
+
+    void resolve_pending_batch(std::span<const std::uint32_t>,
+                               std::span<const std::uint32_t> accepted,
+                               std::span<const std::uint8_t>, std::span<const std::uint8_t>,
+                               std::span<const std::uint8_t>) override {
+        const auto begin = current_.begin() + static_cast<std::ptrdiff_t>(cursor_);
+        emitted.insert(emitted.end(), begin, begin + accepted.front());
+        cursor_ += accepted.front();
+    }
+
+    void set_suppressed_tokens_lane(std::uint32_t, std::span<const TokenId> tokens) override {
+        suppressed.assign(tokens.begin(), tokens.end());
+    }
+
+    void clear_suppressed_tokens_lane(std::uint32_t) override { suppressed.clear(); }
+
+private:
+    static constexpr std::size_t kMaximumRound = 8;
+
+    [[nodiscard]] ninfer::runtime::RoundLogprobs logprobs() const {
+        return {.token_logprobs = logprobs_, .top_ids = top_ids_, .top_logprobs = top_logprobs_};
+    }
+
+    std::vector<TokenId> current_;
+    std::size_t cursor_ = 0;
+    bool retained_      = false;
+    std::array<TokenId, kMaximumRound> tokens_{};
+    std::array<float, kMaximumRound> logprobs_{};
+    std::array<TokenId, kMaximumRound * ninfer::kMaximumTopLogprobs> top_ids_{};
+    std::array<float, kMaximumRound * ninfer::kMaximumTopLogprobs> top_logprobs_{};
+    std::int32_t count_ = 0;
+};
+
+// Mistral framing IDs of the test vocabulary, which keeps the checkpoint's special tokens.
+constexpr TokenId kMistralEos       = 2;
+constexpr TokenId kMistralToolCalls = 9;
+constexpr TokenId kMistralArguments = 32;
+constexpr TokenId kMistralThink     = 34;
+constexpr TokenId kMistralThinkEnd  = 35;
+
+struct LoopOptions {
+    bool tool             = false;
+    bool recovery         = true;
+    bool cache_write      = true;
+    float temperature     = 1.0F;
+    std::uint32_t outputs = 15000;
+    // Cancels the request once the program has refused memory for a continuation.
+    bool cancel_waiting = false;
+};
+
+struct LoopOutcome {
+    ninfer::GenerationResult result;
+    std::string streamed_reasoning;
+    std::string streamed_content;
+    std::vector<ninfer::RecoveryEvent> events;
+    bool exhausted = false;
+
+    [[nodiscard]] std::size_t count(ninfer::RecoveryEventKind kind, std::string_view cause) const {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            events, [&](const auto& event) { return event.kind == kind && event.cause == cause; }));
+    }
+};
+
+LoopOutcome run_loop_script(const Frontend& frontend, LoopProgram& program,
+                            const LoopOptions& request) {
+    class Sink final : public ninfer::OutputSink {
+    public:
+        explicit Sink(LoopOutcome& outcome) : outcome_(outcome) {}
+
+        void publish(ninfer::OutputDelta delta) override {
+            (delta.channel == ninfer::OutputChannel::Reasoning ? outcome_.streamed_reasoning
+                                                               : outcome_.streamed_content) +=
+                delta.text;
+        }
+
+        void recovery_event(const ninfer::RecoveryEvent& event) override {
+            outcome_.events.push_back(event);
+        }
+    private:
+        LoopOutcome& outcome_;
+    };
+
+    LoopOutcome outcome;
+    Sink sink(outcome);
+    ProbeLoaded loaded{frontend};
+    RecoveryProbe instance{.program = &program, .loaded = &loaded};
+    auto engine                = engine_options();
+    engine.max_context         = 32768;
+    engine.generation_recovery = request.recovery;
+    ninfer::runtime::ConcurrentExecutor<RecoveryProbe> executor(instance, engine);
+    auto input = thinking_input();
+    if (request.tool) {
+        input.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"data":{"type":"string"}}}}})");
+    }
+    auto prompt        = frontend.prepare(std::move(input));
+    const auto summary = prompt.summary();
+    ninfer::runtime::ResolvedRequestOptions options;
+    options.execution.requested_output_tokens = request.outputs;
+    options.execution.cache_write             = request.cache_write;
+    options.execution.sampling.temperature    = request.temperature;
+    options.execution.sampling.p_less         = true;
+    options.execution.sampling.seed           = 40;
+    options.output.top_logprobs               = 1;
+    auto submission     = executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                          ninfer::OutputDelivery::Streaming);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    try {
+        outcome.result = submission.wait(&sink, ninfer::CancellationView([&] {
+            return (request.cancel_waiting && program.refused.load() != 0) ||
+                   std::chrono::steady_clock::now() >= deadline;
+        }));
+    } catch (const ninfer::RequestError& error) {
+        if (error.kind() != ninfer::RequestErrorKind::RecoveryExhausted) { throw; }
+        outcome.exhausted = true;
+    }
+    return outcome;
+}
+
+int run_loop_continuation() {
+    using Kind = ninfer::RecoveryEventKind;
+    std::ifstream stream(NINFER_SOURCE_DIR "/tests/fixtures/frontend/mistral5_small_tekken.json",
+                         std::ios::binary);
+    const std::string tekken{std::istreambuf_iterator<char>(stream),
+                             std::istreambuf_iterator<char>()};
+    if (tekken.empty()) { throw std::runtime_error("missing the small Mistral vocabulary"); }
+    const Frontend frontend = ninfer::targets::qwen3_6::make_frontend(
+        ninfer::targets::qwen3_6::MistralFrontendResources{.tekken_json = tekken});
+    const ninfer::targets::qwen3_6::frontend_internal::Tokenizer tokenizer(
+        ninfer::targets::qwen3_6::frontend_internal::TekkenResources{.tekken_json = tekken});
+    using Tokens      = std::vector<TokenId>;
+    const auto encode = [&](std::string_view text) {
+        const auto ids = tokenizer.encode(text);
+        return Tokens(ids.begin(), ids.end());
+    };
+    const auto join = [](std::initializer_list<Tokens> parts) {
+        Tokens tokens;
+        for (const auto& part : parts) { tokens.insert(tokens.end(), part.begin(), part.end()); }
+        return tokens;
+    };
+    const auto repeat = [](const Tokens& unit, std::size_t copies) {
+        Tokens tokens;
+        for (std::size_t i = 0; i < copies; ++i) {
+            tokens.insert(tokens.end(), unit.begin(), unit.end());
+        }
+        return tokens;
+    };
+    // The visible text of reasoning or argument tokens; framing tokens publish none.
+    const auto text = [&](std::span<const TokenId> tokens) {
+        std::string result;
+        for (const TokenId token : tokens) {
+            if (token != kMistralThink && token != kMistralThinkEnd) {
+                result += frontend.token_bytes(token);
+            }
+        }
+        return result;
+    };
+    const Tokens open{kMistralThink}, close{kMistralThinkEnd}, eos{kMistralEos};
+    const auto prose  = encode("The plan is short.");
+    const auto more   = encode(" Then it is done.");
+    const auto answer = encode("Answer.");
+    const Tokens unit = join({encode("x"), encode("y")});
+    const auto loop   = repeat(unit, 100);
+    if (unit.size() != 2) { throw std::runtime_error("test letters are not single tokens"); }
+
+    int failures = 0;
+    for (const bool ram_on : {false, true}) {
+        for (const std::size_t width : {std::size_t{1}, std::size_t{4}}) {
+            const auto configure = [&](LoopProgram& program, std::vector<Tokens> scripts) {
+                program.ram_on      = ram_on;
+                program.round_width = width;
+                program.scripts     = std::move(scripts);
+            };
+            const auto expect_published = [&](const LoopOutcome& outcome) {
+                return outcome.streamed_reasoning == outcome.result.reasoning &&
+                       outcome.streamed_content == outcome.result.content;
+            };
+
+            // A short loop resumes before its second copy with one exclusion and another seed.
+            for (const bool checkpoint : {true, false}) {
+                LoopProgram program;
+                program.checkpoint = checkpoint;
+                configure(program,
+                          {join({open, prose, loop, loop}), join({more, close, answer, eos})});
+                const auto outcome =
+                    run_loop_script(frontend, program, {.cache_write = checkpoint});
+                failures += check(program.prefills.size() == 2, "a short loop was not cut once");
+                if (program.prefills.size() != 2) { continue; }
+                const auto begin = open.size() + prose.size() + unit.size();
+                const auto kept  = program.kept(1);
+                const auto& cut  = program.prefills[1];
+                failures += check(kept.size() >= begin && kept.size() < begin + 8 &&
+                                      std::equal(kept.begin(), kept.end(), program.emitted.begin()),
+                                  "a cut kept the wrong tokens of its attempt");
+                failures +=
+                    check(cut.reused == (checkpoint ? program.admitted_prompt() : 0U) &&
+                              cut.seed == 41 && program.prefills[0].seed == 40 &&
+                              std::ranges::count(cut.suppressed, kept.at(kept.size() - 2)) == 1,
+                          "a continuation lost its checkpoint, seed or exclusion");
+                failures += check(std::ranges::count(program.suppressed, unit[0]) == 0 &&
+                                      std::ranges::count(program.suppressed, unit[1]) == 0,
+                                  "the exclusion outlived the continuation's first sample");
+                const auto& result = outcome.result;
+                failures += check(result.reasoning == text(kept) + text(more) &&
+                                      result.content == "Answer." && expect_published(outcome) &&
+                                      result.finish_reason == FinishReason::StopToken,
+                                  "a cut loop reached the client or damaged the reply");
+                failures += check(result.reasoning_logprobs.size() ==
+                                          kept.size() - open.size() + more.size() &&
+                                      result.content_logprobs.size() == answer.size(),
+                                  "withheld reasoning lost or kept the wrong scores");
+                failures +=
+                    check(result.generated_token_ids == program.emitted &&
+                              result.reasoning_tokens ==
+                                  program.emitted.size() - open.size() - answer.size() - eos.size(),
+                          "a cut changed the usage of generated tokens");
+                failures += check(
+                    result.recovery.reasoning_loop_cuts == 1 && result.recovery.loop_cuts() == 1 &&
+                        result.recovery.attempts == 0 && result.recovery.prefill_samples == 1 &&
+                        outcome.count(Kind::LoopCut, "reasoning_loop") == 1,
+                    "a cut was not reported");
+                for (const auto& event : outcome.events) {
+                    if (event.kind != Kind::LoopCut) { continue; }
+                    failures += check(event.loop && event.loop->period == 2 &&
+                                          event.loop->position == begin + 1 &&
+                                          event.loop->repeated >= 128 &&
+                                          event.loop->kept_tokens == kept.size(),
+                                      "a cut's evidence is wrong");
+                }
+            }
+
+            // After three cuts the next loop closes the reasoning, and the reply continues.
+            {
+                LoopProgram program;
+                configure(program, {join({open, prose, loop}), join({encode("a"), loop}),
+                                    join({encode("b"), loop}), join({encode("c"), loop}),
+                                    join({answer, eos})});
+                const auto outcome = run_loop_script(frontend, program, {});
+                failures += check(
+                    program.prefills.size() == 5 &&
+                        program.prefills.back().prompt.back() == kMistralThinkEnd &&
+                        std::ranges::count(program.prefills.back().suppressed, kMistralEos) == 1 &&
+                        program.prefills.back().seed == 44 &&
+                        outcome.result.recovery.reasoning_loop_cuts == 3 &&
+                        outcome.result.recovery.reasoning_loop_closes == 1 &&
+                        outcome.count(Kind::LoopCut, "reasoning_loop_closed") == 1 &&
+                        outcome.result.content == "Answer." && expect_published(outcome),
+                    "repeated short loops did not close the reasoning");
+                if (program.prefills.size() == 5) {
+                    failures += check(outcome.result.reasoning == text(program.kept(4)),
+                                      "closed reasoning differs from the continuation's prompt");
+                }
+            }
+
+            // A long loop closes the reasoning once. If the model opens it again and loops, the
+            // request fails as it does without a continuation.
+            Tokens passage;
+            std::uint32_t state = 7;
+            for (std::size_t i = 0; i < 300; ++i) {
+                state             = state * 1664525U + 1013904223U;
+                const char letter = static_cast<char>('a' + (state >> 24U) % 26U);
+                passage.push_back(encode(std::string_view(&letter, 1)).front());
+            }
+            const auto long_loop = repeat(passage, 20);
+            for (const bool again : {false, true}) {
+                LoopProgram program;
+                configure(program, {join({open, prose, long_loop}),
+                                    again ? join({answer, open, long_loop}) : join({answer, eos})});
+                const auto outcome = run_loop_script(frontend, program, {});
+                failures += check(program.prefills.size() == 2 && outcome.exhausted == again,
+                                  "a long loop was not closed exactly once");
+                if (program.prefills.size() != 2) { continue; }
+                auto kept        = program.kept(1);
+                const auto begin = open.size() + prose.size();
+                failures +=
+                    check(std::ranges::count(program.prefills[1].suppressed, kMistralEos) == 1,
+                          "a reply can end empty after its reasoning was closed");
+                failures +=
+                    check(kept.back() == kMistralThinkEnd && kept.size() > begin + passage.size() &&
+                              kept.size() <= begin + 2 * passage.size() + 1,
+                          "a closed long loop kept the wrong tokens");
+                failures += check(outcome.count(Kind::LoopCut, "repeated_reasoning_closed") == 1,
+                                  "a closed long loop was not reported");
+                if (again) { continue; }
+                failures +=
+                    check(outcome.result.content == "Answer." && expect_published(outcome) &&
+                              outcome.result.reasoning.starts_with(text(kept)) &&
+                              outcome.result.recovery.reasoning_loop_closes == 1 &&
+                              outcome.result.generated_token_ids == program.emitted,
+                          "the answer after a closed long loop is damaged");
+            }
+
+            // A looping argument is drawn again once. Data that repeats in the second draw stands.
+            const auto call    = join({open,
+                                       prose,
+                                       close,
+                                       {kMistralToolCalls},
+                                       encode("f"),
+                                       {kMistralArguments},
+                                       encode("{\"data\":\"")});
+            const auto zeros   = repeat(encode("0"), 700);
+            const auto tail    = join({encode("\"}"), eos});
+            const auto looping = join({call, zeros, tail});
+            for (const bool stands : {false, true}) {
+                LoopProgram program;
+                configure(program, {looping, stands ? looping : join({call, encode("5"), tail})});
+                const auto outcome = run_loop_script(frontend, program, {.tool = true});
+                failures += check(program.prefills.size() == 2, "an argument loop was not redrawn");
+                if (program.prefills.size() != 2) { continue; }
+                const auto kept   = program.kept(1);
+                const auto opener = open.size() + prose.size() + close.size() + 1;
+                failures += check(kept.size() >= opener && kept.size() < opener + width &&
+                                      program.prefills[1].seed == 41,
+                                  "a redraw does not resume at its call's opener");
+                const auto& result = outcome.result;
+                failures +=
+                    check(result.tool_calls.size() == 1 && result.tool_calls.front().name == "f" &&
+                              nlohmann::json::parse(result.tool_calls.front().arguments_json)
+                                      .at("data") == (stands ? std::string(700, '0') : "5") &&
+                              result.reasoning == text(prose) && result.content.empty() &&
+                              expect_published(outcome),
+                          "a redrawn call lost its arguments or the text before it");
+                failures += check(
+                    result.recovery.tool_loop_redraws == 1 && result.recovery.loop_cuts() == 1 &&
+                        outcome.count(Kind::LoopKept, "tool_argument_loop") == (stands ? 1U : 0U),
+                    "repetitive data was cut twice or not reported");
+            }
+
+            // A call is not drawn again when the budget cannot hold it once more, nor at
+            // temperature 0, where the second draw would be the same.
+            for (const bool greedy : {false, true}) {
+                LoopProgram program;
+                configure(program, {looping});
+                const auto outcome = run_loop_script(
+                    frontend, program,
+                    {.tool        = true,
+                     .temperature = greedy ? 0.0F : 1.0F,
+                     .outputs = greedy ? 15000U : static_cast<std::uint32_t>(looping.size()) + 8U});
+                failures +=
+                    check(program.prefills.size() == 1 && outcome.result.tool_calls.size() == 1 &&
+                              outcome.result.recovery.loop_cuts() == 0 &&
+                              outcome.count(Kind::LoopKept, "tool_argument_loop") == 1,
+                          "a call was drawn again without budget or at temperature 0");
+            }
+
+            // Data in reasoning is a loop only after 512 repeated tokens. It is cut three times,
+            // then runs on, and never closes the reasoning; words are still counted apart.
+            const auto entry = encode("0x00, ");
+            if (entry.size() > 8) { throw std::runtime_error("the test entry is too long"); }
+            {
+                LoopProgram program;
+                const auto data = repeat(entry, 700 / entry.size() + 1);
+                configure(program,
+                          {join({open, prose, data}), join({encode("a"), data}),
+                           join({encode("b"), data}), join({encode("c"), data, more, loop}),
+                           join({more, close, answer, eos})});
+                const auto outcome = run_loop_script(frontend, program, {});
+                const auto& stats  = outcome.result.recovery;
+                failures +=
+                    check(program.prefills.size() == 5 && stats.reasoning_loop_cuts == 4 &&
+                              stats.reasoning_loop_closes == 0 &&
+                              outcome.count(Kind::LoopCut, "reasoning_data_loop") == 3 &&
+                              outcome.count(Kind::LoopKept, "reasoning_data_loop") == 1 &&
+                              outcome.count(Kind::LoopCut, "reasoning_loop") == 1 &&
+                              outcome.result.content == "Answer." && expect_published(outcome),
+                          "data loops closed the reasoning or hid a loop of words");
+                for (const auto& event : outcome.events) {
+                    if (event.kind != Kind::LoopCut || event.cause != "reasoning_data_loop") {
+                        continue;
+                    }
+                    failures += check(event.loop && event.loop->repeated >= 512,
+                                      "data was cut before 512 repeated tokens");
+                }
+            }
+
+            // Words of hex letters keep the limit of words.
+            for (const std::string_view word : {"dead ", "add "}) {
+                LoopProgram program;
+                configure(program, {join({open, prose, repeat(encode(word), 200)}),
+                                    join({more, close, answer, eos})});
+                const auto outcome = run_loop_script(frontend, program, {});
+                failures += check(program.prefills.size() == 2 &&
+                                      outcome.count(Kind::LoopCut, "reasoning_loop") == 1 &&
+                                      program.emitted.size() < 200 + answer.size() + more.size(),
+                                  "a loop of a word of hex letters was taken for data");
+            }
+
+            // A cut that waits for memory continues once it is granted; a cancellation while it
+            // waits publishes the withheld text and keeps the settled lane.
+            for (const bool cancel : {false, true}) {
+                if (!ram_on) { continue; }
+                LoopProgram program;
+                program.refusals = cancel ? std::numeric_limits<std::uint32_t>::max() : 5U;
+                configure(program,
+                          {join({open, prose, loop, loop}), join({more, close, answer, eos})});
+                const auto outcome = run_loop_script(frontend, program, {.cancel_waiting = cancel});
+                const auto& result = outcome.result;
+                if (cancel) {
+                    failures += check(result.finish_reason == FinishReason::Cancelled &&
+                                          program.prefills.size() == 1 && program.retained() &&
+                                          result.reasoning == text(program.emitted) &&
+                                          result.generated_token_ids == program.emitted &&
+                                          expect_published(outcome),
+                                      "cancelling a waiting cut lost its lane or text");
+                } else {
+                    failures += check(program.refused.load() == 5 && program.prefills.size() == 2 &&
+                                          program.prefills[1].seed == 41 &&
+                                          result.recovery.reasoning_loop_cuts == 1 &&
+                                          result.content == "Answer." && expect_published(outcome),
+                                      "a cut did not survive waiting for memory");
+                }
+            }
+
+            // Without a resumable lane a short loop runs on and its withheld text is published;
+            // without recovery nothing watches it.
+            for (const bool recovery : {true, false}) {
+                LoopProgram program;
+                program.copyable = false;
+                configure(program, {join({open, prose, loop, more, close, answer, eos})});
+                const auto outcome = run_loop_script(frontend, program, {.recovery = recovery});
+                failures += check(
+                    program.prefills.size() == 1 && outcome.result.recovery.loop_cuts() == 0 &&
+                        outcome.count(Kind::LoopKept, "reasoning_loop") == (recovery ? 1U : 0U) &&
+                        outcome.result.reasoning == text(prose) + text(loop) + text(more) &&
+                        outcome.result.content == "Answer." && expect_published(outcome),
+                    "a loop that cannot be cut damaged its reply");
+            }
+
+            // Legitimate repetition is published unchanged: tables, hex dumps, rulers, code and
+            // short runs in reasoning, the same in arguments, and any repetition in the answer.
+            std::string table = "| n | v |\n|---|---|\n", dump, code;
+            for (int row = 0; row < 40; ++row) {
+                table += "| " + std::to_string(row) + " | 0 |\n";
+                dump += std::to_string(1000 + 16 * row) + ":";
+                for (int byte = 0; byte < 16; ++byte) { dump += " 00"; }
+                dump += "\n";
+                code += "    out[" + std::to_string(row) + "] = in[" + std::to_string(row) + "];\n";
+            }
+            // Rows without a changing column repeat exactly.
+            const auto rows = [&](std::string_view row) {
+                const auto tokens = encode(row);
+                return join({repeat(tokens, 450 / tokens.size()), more});
+            };
+            const std::array samples{encode(table),
+                                     encode(dump),
+                                     encode(code),
+                                     rows("0x00, "),
+                                     rows("| 0 | 0 |\n"),
+                                     rows("00 00 00 00\n"),
+                                     rows(" 00"),
+                                     rows("FF "),
+                                     rows("ff, "),
+                                     rows("\\xFF"),
+                                     rows("CDCD CDCD\n"),
+                                     rows("-"),
+                                     rows("=="),
+                                     rows("\n"),
+                                     join({repeat(encode("-"), 100), more}),
+                                     join({repeat(unit, 60), more})};
+            for (const auto& sample : samples) {
+                LoopProgram program;
+                configure(program, {join({open, prose, sample, close, sample, eos})});
+                const auto outcome = run_loop_script(frontend, program, {});
+                failures += check(program.prefills.size() == 1 && !outcome.exhausted &&
+                                      outcome.events.empty() &&
+                                      outcome.result.reasoning == text(prose) + text(sample) &&
+                                      expect_published(outcome) &&
+                                      outcome.result.generated_token_ids == program.emitted,
+                                  "legitimate repetition was cut or changed");
+            }
+            for (const auto& data : {repeat(encode("0"), 500), encode(std::string(300, 'A')),
+                                     repeat(join({encode("0"), encode(","), encode("1"),
+                                                  encode(","), encode("2"), encode(";")}),
+                                            150)}) {
+                LoopProgram program;
+                configure(program, {join({call, data, tail})});
+                const auto outcome = run_loop_script(frontend, program, {.tool = true});
+                failures += check(
+                    program.prefills.size() == 1 && outcome.events.empty() &&
+                        outcome.result.tool_calls.size() == 1 &&
+                        nlohmann::json::parse(outcome.result.tool_calls.front().arguments_json)
+                                .at("data") == text(data),
+                    "repetitive argument data was cut or changed");
+            }
+            {
+                LoopProgram program;
+                configure(program, {join({open, prose, close, answer, repeat(unit, 1000), eos})});
+                const auto outcome = run_loop_script(frontend, program, {});
+                failures +=
+                    check(program.prefills.size() == 1 && outcome.events.empty() &&
+                              outcome.result.content == "Answer." + text(repeat(unit, 1000)),
+                          "a short loop in answer text was cut");
+            }
+        }
+    }
+    return failures;
+}
+
+// Two LoopPrograms as the two lanes of one Engine. A request's seed chooses its half. The half that
+// is behind takes wider rounds until both have as much of their script left, so that equally long
+// attempts prove their loops in the same round.
+class LoopPairProgram final : public ProbeProgram {
+public:
+    std::array<LoopProgram, 2> halves;
+    std::atomic<bool> submitted{false};
+    // Decode rounds before each prefill of a half.
+    std::array<std::vector<std::uint32_t>, 2> rounds_at_prefill;
+
+    explicit LoopPairProgram(bool ram_on) : ram_on_(ram_on) {
+        lifecycle_retries = true;
+        script            = CacheCase::RecoveryResidentHit;
+        top_logprobs_.fill(-1.0F);
+    }
+
+    [[nodiscard]] AdmissionResources admission_capacity() const noexcept override {
+        return {2, 2, 0};
+    }
+
+    [[nodiscard]] bool chunked_execution_enabled() const noexcept override { return ram_on_; }
+
+    [[nodiscard]] bool kv_copies_ready() const override { return true; }
+
+    [[nodiscard]] bool reserve_suspension_credit(std::uint64_t, std::size_t) override {
+        return true;
+    }
+
+    [[nodiscard]] ProbePlan
+    plan_request_base(const PreparedPrompt& prompt,
+                      const ninfer::runtime::ResolvedExecutionOptions& options) override {
+        return halves[0].plan_request_base(prompt, options);
+    }
+
+    [[nodiscard]] ProbePlan plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
+                                                  const ProbePlan& base) override {
+        auto* const half = by_lane_.at(lane);
+        return half != nullptr ? half->plan_request_for_lane(lane, prompt, base) : base;
+    }
+
+    [[nodiscard]] bool retain_reusable_lane(std::uint32_t lane) override {
+        return by_lane_.at(lane)->retain_reusable_lane(lane);
+    }
+
+    [[nodiscard]] bool copy_reusable_prompt(std::uint32_t lane, std::uint32_t prompt_tokens,
+                                            std::vector<TokenId>& tokens,
+                                            std::uint32_t& frontier) override {
+        return by_lane_.at(lane)->copy_reusable_prompt(lane, prompt_tokens, tokens, frontier);
+    }
+
+    [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt prompt,
+                                                       ProbePlan plan, TransientRegion region,
+                                                       PrefillPace pace,
+                                                       const OutputSession* output) override {
+        const std::size_t half = plan.execution.sampling.seed >= 100 ? 1 : 0;
+        by_lane_.at(lane)      = &halves[half];
+        rounds_at_prefill[half].push_back(rounds_);
+        return halves[half].start_prefill_lane(lane, std::move(prompt), std::move(plan), region,
+                                               pace, output);
+    }
+
+    [[nodiscard]] BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> lanes,
+                 std::span<const RoundBudget> budgets) override {
+        // The first request decodes only once the second waits for admission, so that it cannot
+        // prove its loop before the second has caught up.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!submitted.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ++rounds_;
+        std::size_t least = std::numeric_limits<std::size_t>::max();
+        for (const auto lane : lanes) { least = std::min(least, by_lane_.at(lane)->remaining()); }
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            auto& half = *by_lane_.at(lanes[row]);
+            // The half ahead advances by one token meanwhile.
+            half.round_width = std::min<std::size_t>(half.remaining() - least + 1, kWidth);
+            const auto round = half.decode_batch(lanes.subspan(row, 1), budgets.subspan(row, 1));
+            counts_.at(row)  = round.row_counts.front();
+            std::ranges::copy(round.tokens,
+                              tokens_.begin() + static_cast<std::ptrdiff_t>(row * kWidth));
+        }
+        return {.tokens     = std::span<const TokenId>(tokens_).first(lanes.size() * kWidth),
+                .logprobs   = {.token_logprobs = logprobs_,
+                               .top_ids        = top_ids_,
+                               .top_logprobs   = top_logprobs_},
+                .row_counts = std::span<const std::int32_t>(counts_).first(lanes.size()),
+                .row_stride = kWidth};
+    }
+
+    void resolve_pending_batch(std::span<const std::uint32_t> lanes,
+                               std::span<const std::uint32_t> accepted,
+                               std::span<const std::uint8_t> terminal,
+                               std::span<const std::uint8_t> cancelled,
+                               std::span<const std::uint8_t> rejected) override {
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            by_lane_.at(lanes[row])
+                ->resolve_pending_batch(lanes.subspan(row, 1), accepted.subspan(row, 1),
+                                        terminal.subspan(row, 1), cancelled.subspan(row, 1),
+                                        rejected.subspan(row, 1));
+        }
+    }
+
+    void set_suppressed_tokens_lane(std::uint32_t lane, std::span<const TokenId> tokens) override {
+        by_lane_.at(lane)->set_suppressed_tokens_lane(lane, tokens);
+    }
+
+    void clear_suppressed_tokens_lane(std::uint32_t lane) override {
+        by_lane_.at(lane)->clear_suppressed_tokens_lane(lane);
+    }
+
+private:
+    static constexpr std::uint32_t kWidth = 4;
+
+    bool ram_on_;
+    std::uint32_t rounds_ = 0;
+    std::array<LoopProgram*, 2> by_lane_{};
+    std::array<TokenId, 2 * kWidth> tokens_{};
+    std::array<std::int32_t, 2> counts_{};
+    std::array<float, 2 * kWidth> logprobs_{};
+    std::array<TokenId, 2 * kWidth * ninfer::kMaximumTopLogprobs> top_ids_{};
+    std::array<float, 2 * kWidth * ninfer::kMaximumTopLogprobs> top_logprobs_{};
+};
+
+int run_loop_pair() {
+    std::ifstream stream(NINFER_SOURCE_DIR "/tests/fixtures/frontend/mistral5_small_tekken.json",
+                         std::ios::binary);
+    const std::string tekken{std::istreambuf_iterator<char>(stream),
+                             std::istreambuf_iterator<char>()};
+    const Frontend frontend = ninfer::targets::qwen3_6::make_frontend(
+        ninfer::targets::qwen3_6::MistralFrontendResources{.tekken_json = tekken});
+    const ninfer::targets::qwen3_6::frontend_internal::Tokenizer tokenizer(
+        ninfer::targets::qwen3_6::frontend_internal::TekkenResources{.tekken_json = tekken});
+    int failures = 0;
+    for (const bool ram_on : {false, true}) {
+        LoopPairProgram program(ram_on);
+        for (std::size_t half = 0; half < 2; ++half) {
+            const auto letter = tokenizer.encode(half == 0 ? "x" : "y").front();
+            const auto last   = tokenizer.encode(half == 0 ? "a" : "b").front();
+            std::vector<TokenId> attempt{kMistralThink};
+            attempt.insert(attempt.end(), 600, letter);
+            program.halves[half].ram_on  = ram_on;
+            program.halves[half].scripts = {std::move(attempt),
+                                            {last, kMistralThinkEnd, last, kMistralEos}};
+        }
+        ProbeLoaded loaded{frontend};
+        RecoveryProbe instance{.program = &program, .loaded = &loaded};
+        auto engine            = engine_options();
+        engine.max_concurrency = 2;
+        ninfer::runtime::ConcurrentExecutor<RecoveryProbe> executor(instance, engine);
+        const auto submit = [&](std::uint64_t seed) {
+            auto prompt        = frontend.prepare(thinking_input());
+            const auto summary = prompt.summary();
+            ninfer::runtime::ResolvedRequestOptions options;
+            options.execution.requested_output_tokens = 1000;
+            options.execution.sampling.temperature    = 1.0F;
+            options.execution.sampling.p_less         = true;
+            options.execution.sampling.seed           = seed;
+            return executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                   ninfer::OutputDelivery::TerminalOnly);
+        };
+        auto first  = submit(40);
+        auto second = submit(140);
+        program.submitted.store(true);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        const ninfer::CancellationView cancellation(
+            [deadline] { return std::chrono::steady_clock::now() >= deadline; });
+        const std::array results{first.wait(nullptr, cancellation),
+                                 second.wait(nullptr, cancellation)};
+        for (std::size_t half = 0; half < 2; ++half) {
+            const auto& result = results[half];
+            const char letter  = half == 0 ? 'x' : 'y';
+            const char last    = half == 0 ? 'a' : 'b';
+            failures += check(program.halves[half].prefills.size() == 2 &&
+                                  program.halves[half].prefills[1].seed == (half == 0 ? 41 : 141) &&
+                                  result.recovery.reasoning_loop_cuts == 1 &&
+                                  result.finish_reason == FinishReason::StopToken &&
+                                  result.content == std::string(1, last),
+                              "one of two chats cut together did not finish");
+            failures +=
+                check(result.reasoning.size() >= 2 && result.reasoning.size() < 16 &&
+                          result.reasoning.back() == last &&
+                          result.reasoning.find_first_not_of(letter) == result.reasoning.size() - 1,
+                      "two chats cut together mixed their text");
+        }
+        const auto& rounds = program.rounds_at_prefill;
+        if (check(rounds[0].size() == 2 && rounds[1].size() == 2 && rounds[0][1] == rounds[1][1],
+                  "the two loops were not cut in the same round") != 0) {
+            ++failures;
+            for (const auto& half : rounds) {
+                std::cerr << "  RAM " << (ram_on ? "on" : "off") << ", rounds before each prefill:";
+                for (const auto round : half) { std::cerr << ' ' << round; }
+                std::cerr << '\n';
+            }
+        }
+    }
+    return failures;
+}
+
 int run_admission_defers_for_reclaim(Frontend& frontend) {
     DeferProgram program;
     // Plans sized from each request (service quanta cover the long decode); no resident reuse.
@@ -3143,6 +3991,9 @@ public:
     bool fail_short_once = false;
     bool gate_small      = false;
     bool gate_decode     = false;
+
+    [[nodiscard]] virtual bool overlaps_prefill() const noexcept { return false; }
+
     std::atomic<bool> decode_entered{false};
     std::atomic<bool> release_decode{false};
     std::atomic<bool> small_entered{false};
@@ -3283,13 +4134,18 @@ struct PrefillSchedulePackage : ProbePackage {
 };
 
 struct PrefillScheduleProbe {
+    // The stand-in Program has no device work, so the test needs no CUDA device.
+    static constexpr bool kHostOnly = true;
+
     using Package = PrefillSchedulePackage;
     PrefillScheduleProgram* program;
     ProbeLoaded* loaded;
     ProbeMemory request_memory;
 };
 
-// Gates hold complete round boundaries so all eight admissions and a middle-lane cancellation
+constexpr std::uint32_t kFullBatch = ninfer::kMaximumConcurrency;
+
+// Gates hold complete round boundaries so all kFullBatch admissions and a middle-lane cancellation
 // have deterministic membership, independent of worker/client thread timing.
 class FullBatchProgram final : public PrefillScheduleProgram {
 public:
@@ -3301,7 +4157,7 @@ public:
     [[nodiscard]] BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> members,
                  std::span<const RoundBudget> budgets) override {
-        if (members.size() == 8 && !full_entered.load()) {
+        if (members.size() == kFullBatch && !full_entered.load()) {
             full_members.assign(members.begin(), members.end());
             full_entered.store(true);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -3312,13 +4168,15 @@ public:
                 std::this_thread::yield();
             }
         }
-        if (full_entered.load() && members.size() == 7) {
-            compact_seen = std::find(members.begin(), members.end(), 3U) == members.end() &&
-                           std::find(members.begin(), members.end(), 7U) != members.end();
+        if (full_entered.load() && members.size() == kFullBatch - 1) {
+            compact_seen =
+                std::find(members.begin(), members.end(), 3U) == members.end() &&
+                std::find(members.begin(), members.end(), kFullBatch - 1) != members.end();
         }
         (void)PrefillScheduleProgram::decode_batch(members, budgets);
+        // Capital letters, since the vocabulary has no token 1000 + 'x'.
         for (std::size_t row = 0; row < members.size(); ++row) {
-            tokens_[row] = static_cast<TokenId>(1000 + 'a' + members[row]);
+            tokens_[row] = static_cast<TokenId>(1000 + 'A' + members[row]);
             counts_[row] = 1;
         }
         return {.tokens     = std::span(tokens_).first(members.size()),
@@ -3333,14 +4191,15 @@ private:
 
 int run_full_batch_compaction(Frontend& frontend) {
     FullBatchProgram program;
-    program.lanes       = 8;
+    program.lanes       = kFullBatch;
     program.gate_decode = true;
     ProbeLoaded loaded{frontend};
     PrefillScheduleProbe instance{&program, &loaded, {}};
-    auto options                = engine_options();
-    options.max_concurrency     = 8;
-    options.max_context         = 32768;
-    options.generation_recovery = false;
+    auto options                 = engine_options();
+    options.max_concurrency      = kFullBatch;
+    options.max_pending_requests = kFullBatch;
+    options.max_context          = 32768;
+    options.generation_recovery  = false;
     ninfer::runtime::ConcurrentExecutor<PrefillScheduleProbe> executor(instance, options);
     auto submit = [&] {
         auto prompt        = frontend.prepare_tokens(std::vector<TokenId>(16, 1000 + 'a'));
@@ -3361,7 +4220,7 @@ int run_full_batch_compaction(Frontend& frontend) {
         }
     };
     using Submission = decltype(submit());
-    std::array<Submission, 8> requests;
+    std::array<Submission, kFullBatch> requests;
     requests[0] = submit();
     wait_gate(program.decode_entered);
     for (std::size_t lane = 1; lane < requests.size(); ++lane) { requests[lane] = submit(); }
@@ -3382,14 +4241,14 @@ int run_full_batch_compaction(Frontend& frontend) {
                       std::all_of(result.generated_token_ids.begin() + 1,
                                   result.generated_token_ids.end(),
                                   [&](TokenId token) {
-                                      return token == static_cast<TokenId>(1000 + 'a' + lane);
+                                      return token == static_cast<TokenId>(1000 + 'A' + lane);
                                   }),
                   "compact row output was attributed to the wrong lane");
     }
-    failures +=
-        check(program.full_members == std::vector<std::uint32_t>({0, 1, 2, 3, 4, 5, 6, 7}) &&
-                  program.compact_seen,
-              "full C8 round or lane7 after middle-lane cancellation was lost");
+    std::vector<std::uint32_t> expected(kFullBatch);
+    std::iota(expected.begin(), expected.end(), 0U);
+    failures += check(program.full_members == expected && program.compact_seen,
+                      "full C16 round or last lane after middle-lane cancellation was lost");
     return failures;
 }
 
@@ -3596,6 +4455,304 @@ int run_prefill_interruptions(Frontend& frontend) {
     return failures;
 }
 
+// A target that runs decode rounds beside a prefill step: a Shared step stays open for step_rounds
+// rounds, or until an Exclusive call waits for it.
+class OverlapProgram final : public PrefillScheduleProgram {
+public:
+    std::uint32_t step_rounds                    = 0;
+    bool aborted_open_step                       = false;
+    bool decoded_owner_of_step                   = false;
+    std::atomic<bool> step_open                  = false;
+    std::atomic<bool> second_step_open           = false;
+    std::atomic<bool> cancelled_beside_open_step = false;
+
+    [[nodiscard]] bool overlaps_prefill() const noexcept override { return true; }
+
+    [[nodiscard]] PrefillStepResult advance_prefill_lane(std::uint32_t lane,
+                                                         PrefillPace pace) override {
+        if (!step_open.load()) {
+            if (pace == PrefillPace::Exclusive) {
+                return PrefillScheduleProgram::advance_prefill_lane(lane, pace);
+            }
+            owner_  = lane;
+            rounds_ = 0;
+            units.emplace_back("open");
+            step_open.store(true);
+            if (++steps_ == 2) { second_step_open.store(true); }
+        }
+        if (pace == PrefillPace::Shared && rounds_ < step_rounds) {
+            PrefillStepResult step;
+            step.in_progress = true;
+            return step;
+        }
+        units.emplace_back(pace == PrefillPace::Shared ? "ended" : "awaited");
+        step_open.store(false);
+        return PrefillScheduleProgram::advance_prefill_lane(lane, pace);
+    }
+
+    [[nodiscard]] BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> members,
+                 std::span<const RoundBudget> budgets) override {
+        if (step_open.load()) {
+            ++rounds_;
+            decoded_owner_of_step =
+                decoded_owner_of_step ||
+                std::find(members.begin(), members.end(), owner_) != members.end();
+        }
+        return PrefillScheduleProgram::decode_batch(members, budgets);
+    }
+
+    [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t lane) override {
+        if (step_open.load()) {
+            aborted_open_step = aborted_open_step || lane == owner_;
+            if (lane != owner_) { cancelled_beside_open_step.store(true); }
+        }
+        return PrefillScheduleProgram::revert_cancelled_prefill_lane(lane);
+    }
+
+    void abort_lane(std::uint32_t lane) noexcept override {
+        aborted_open_step = aborted_open_step || (step_open.load() && lane == owner_);
+        PrefillScheduleProgram::abort_lane(lane);
+    }
+
+private:
+    std::uint32_t owner_  = 0;
+    std::uint32_t rounds_ = 0;
+    std::uint32_t steps_  = 0;
+};
+
+// Decode rounds run beside a Shared step and count towards the rounds between two steps; a
+// cancelled owner leaves at the end of its open step; without decoding peers the step is awaited.
+int run_prefill_overlap(Frontend& frontend) {
+    enum class Case : std::uint8_t { ShortSteps, LongSteps, CancelledOwner, PeerEnds };
+    int failures = 0;
+    for (const Case scenario :
+         {Case::ShortSteps, Case::LongSteps, Case::CancelledOwner, Case::PeerEnds}) {
+        constexpr std::uint32_t kOwnerTokens = 16384; // four steps
+        OverlapProgram program;
+        program.release_first_chunk.store(true);
+        program.gate_decode = true;
+        program.step_rounds = scenario == Case::ShortSteps  ? 5
+                              : scenario == Case::LongSteps ? 20
+                                                            : 1000;
+        ProbeLoaded loaded{frontend};
+        PrefillScheduleProbe instance{&program, &loaded, {}};
+        auto options                = engine_options();
+        options.max_concurrency     = 2;
+        options.max_context         = 32768;
+        options.generation_recovery = false;
+        ninfer::runtime::ConcurrentExecutor<PrefillScheduleProbe> executor(instance, options);
+        auto submit = [&](std::uint32_t count, std::uint32_t outputs) {
+            auto prompt        = frontend.prepare_tokens(std::vector<TokenId>(count, 1000 + 'a'));
+            const auto summary = prompt.summary();
+            ninfer::runtime::ResolvedRequestOptions request;
+            request.execution.allow_prefix_reuse      = false;
+            request.execution.requested_output_tokens = outputs;
+            request.stop.token_ids                    = {kCallerStop};
+            return executor.submit(std::move(prompt), summary, 0.0, std::move(request),
+                                   ninfer::OutputDelivery::TerminalOnly);
+        };
+        const auto wait_for = [](const std::atomic<bool>& flag) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!flag.load()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("the overlap schedule did not reach its state");
+                }
+                std::this_thread::yield();
+            }
+        };
+        auto peer = submit(16, scenario == Case::PeerEnds ? 64 : 4096);
+        wait_for(program.decode_entered);
+        auto owner = submit(kOwnerTokens, 1);
+        program.release_decode.store(true);
+        const ninfer::CancellationView cancel;
+        if (scenario == Case::CancelledOwner) {
+            wait_for(program.step_open);
+            owner = {};
+        } else {
+            (void)owner.wait(nullptr, cancel);
+        }
+        (void)peer.wait(nullptr, cancel);
+        failures += check(!program.aborted_open_step && !program.decoded_owner_of_step,
+                          "an open prefill step lost its lane or its lane decoded");
+
+        const auto count = [&](std::string_view unit) {
+            return std::count(program.units.begin(), program.units.end(), unit);
+        };
+        if (scenario == Case::CancelledOwner) {
+            failures += check(count("open") == 1 && count("ended") == 1 && executor.available(),
+                              "a cancelled owner did not leave at the end of its step");
+            continue;
+        }
+        if (scenario == Case::PeerEnds) {
+            failures += check(count("open") == 1 && count("awaited") == 1 &&
+                                  count("chunk:16384:exclusive") == 4,
+                              "a step was not awaited after its last peer had finished");
+            continue;
+        }
+        std::vector<std::size_t> starts;
+        for (std::size_t unit = 0; unit < program.units.size(); ++unit) {
+            if (program.units[unit] == "open") { starts.push_back(unit); }
+        }
+        failures += check(starts.size() == 4 && count("ended") == 4,
+                          "a prompt of four shared steps did not overlap all of them");
+        // The configured 12 rounds are a minimum per step that rounds beside the step fill.
+        const std::ptrdiff_t expected = std::max(12U, program.step_rounds);
+        for (std::size_t step = 0; step + 1 < starts.size(); ++step) {
+            const auto first = program.units.begin() + static_cast<std::ptrdiff_t>(starts[step]);
+            const auto next = program.units.begin() + static_cast<std::ptrdiff_t>(starts[step + 1]);
+            failures += check(std::count(first, next, "decode") == expected,
+                              "rounds beside a step did not count towards its minimum");
+        }
+    }
+    return failures;
+}
+
+// A suffix of prefill_overlap_min_tokens or more runs beside decode rounds, a shorter one alone. A
+// short request still interrupts a long prompt between two of its steps, and overlaps as well; it
+// completes when the suspended prompt is cancelled meanwhile.
+int run_short_overlap(Frontend& frontend) {
+    enum class Case : std::uint8_t { AtThreshold, BelowThreshold, Interrupting, CancelledOwner };
+    constexpr std::uint32_t kThreshold = 256;
+    int failures                       = 0;
+    for (const Case scenario :
+         {Case::AtThreshold, Case::BelowThreshold, Case::Interrupting, Case::CancelledOwner}) {
+        const bool interrupts = scenario == Case::Interrupting || scenario == Case::CancelledOwner;
+        const std::uint32_t tokens = scenario == Case::BelowThreshold ? kThreshold - 1 : kThreshold;
+        OverlapProgram program;
+        program.lanes = 3;
+        program.release_first_chunk.store(true);
+        program.gate_decode = true;
+        // Long enough to submit during the first step, or to cancel during the second one.
+        program.step_rounds = scenario == Case::CancelledOwner ? 1000 : 200;
+        ProbeLoaded loaded{frontend};
+        PrefillScheduleProbe instance{&program, &loaded, {}};
+        auto options                       = engine_options();
+        options.max_concurrency            = program.lanes;
+        options.max_context                = 32768;
+        options.generation_recovery        = false;
+        options.prefill_overlap_min_tokens = kThreshold;
+        ninfer::runtime::ConcurrentExecutor<PrefillScheduleProbe> executor(instance, options);
+        auto submit = [&](std::uint32_t count, std::uint32_t outputs) {
+            auto prompt        = frontend.prepare_tokens(std::vector<TokenId>(count, 1000 + 'a'));
+            const auto summary = prompt.summary();
+            ninfer::runtime::ResolvedRequestOptions request;
+            request.execution.allow_prefix_reuse      = false;
+            request.execution.requested_output_tokens = outputs;
+            request.stop.token_ids                    = {kCallerStop};
+            return executor.submit(std::move(prompt), summary, 0.0, std::move(request),
+                                   ninfer::OutputDelivery::TerminalOnly);
+        };
+        const auto wait_for = [](const std::atomic<bool>& flag) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!flag.load()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("the overlap schedule did not reach its state");
+                }
+                std::this_thread::yield();
+            }
+        };
+        auto peer = submit(16, 4096);
+        wait_for(program.decode_entered);
+        const ninfer::CancellationView cancel;
+        auto longer = interrupts ? submit(16384, 1) : decltype(peer){};
+        program.release_decode.store(true);
+        if (interrupts) { wait_for(program.step_open); }
+        auto shorter = submit(tokens, 1);
+        if (scenario == Case::CancelledOwner) {
+            wait_for(program.second_step_open);
+            longer = {};
+            wait_for(program.cancelled_beside_open_step);
+        }
+        (void)shorter.wait(nullptr, cancel);
+        if (scenario == Case::Interrupting) { (void)longer.wait(nullptr, cancel); }
+        (void)peer.wait(nullptr, cancel);
+
+        const auto& units = program.units;
+        const auto opened = std::count(units.begin(), units.end(), "open");
+        const auto chunk  = "chunk:" + std::to_string(tokens);
+        if (scenario == Case::BelowThreshold) {
+            failures += check(opened == 0 &&
+                                  std::count(units.begin(), units.end(), chunk + ":exclusive") == 1,
+                              "a suffix below the overlap threshold did not run alone");
+            continue;
+        }
+        const auto shared = std::find(units.begin(), units.end(), chunk + ":shared");
+        failures += check(shared != units.end(), "a short suffix did not overlap");
+        if (scenario == Case::AtThreshold) {
+            failures += check(opened == 1, "a short suffix took more than one step");
+            continue;
+        }
+        if (scenario == Case::CancelledOwner) {
+            failures += check(opened == 2 && !program.aborted_open_step && executor.available(),
+                              "cancelling a suspended prompt disturbed the step beside it");
+            continue;
+        }
+        const auto resumed = std::find(units.begin(), units.end(), "resume:16384");
+        failures += check(opened == 5 && shared < resumed && resumed != units.end(),
+                          "a short request did not overlap between two steps of a long prompt");
+    }
+    return failures;
+}
+
+// Short prompts that arrive together: a Program that overlaps decodes after each of them, any other
+// one after all.
+int run_burst_rounds(Frontend& frontend) {
+    constexpr std::uint32_t kShort  = 100;
+    constexpr std::ptrdiff_t kBurst = 3;
+    int failures                    = 0;
+    const auto run                  = [&](PrefillScheduleProgram& program) {
+        program.lanes       = 5;
+        program.gate_decode = true;
+        ProbeLoaded loaded{frontend};
+        PrefillScheduleProbe instance{&program, &loaded, {}};
+        auto options                = engine_options();
+        options.max_concurrency     = program.lanes;
+        options.max_context         = 32768;
+        options.generation_recovery = false;
+        ninfer::runtime::ConcurrentExecutor<PrefillScheduleProbe> executor(instance, options);
+        auto submit = [&](std::uint32_t count, std::uint32_t outputs) {
+            auto prompt        = frontend.prepare_tokens(std::vector<TokenId>(count, 1000 + 'a'));
+            const auto summary = prompt.summary();
+            ninfer::runtime::ResolvedRequestOptions request;
+            request.execution.allow_prefix_reuse      = false;
+            request.execution.requested_output_tokens = outputs;
+            request.stop.token_ids                    = {kCallerStop};
+            return executor.submit(std::move(prompt), summary, 0.0, std::move(request),
+                                   ninfer::OutputDelivery::TerminalOnly);
+        };
+        auto peer           = submit(16, 64);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!program.decode_entered.load()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("the burst's peer did not decode");
+            }
+            std::this_thread::yield();
+        }
+        // All of them wait when the first round ends.
+        std::vector<decltype(peer)> burst;
+        for (std::ptrdiff_t i = 0; i < kBurst; ++i) { burst.push_back(submit(kShort, 1)); }
+        program.release_decode.store(true);
+        const ninfer::CancellationView cancel;
+        for (auto& request : burst) { (void)request.wait(nullptr, cancel); }
+        (void)peer.wait(nullptr, cancel);
+
+        const std::string chunk = "chunk:" + std::to_string(kShort) + ":exclusive";
+        const auto& units       = program.units;
+        const auto first        = std::find(units.begin(), units.end(), chunk);
+        const auto last         = std::find(units.rbegin(), units.rend(), chunk).base();
+        failures += check(std::count(units.begin(), units.end(), chunk) == kBurst,
+                          "a prompt of the burst did not run alone");
+        return first < last ? std::count(first, last, "decode") : -1;
+    };
+    PrefillScheduleProgram turns;
+    failures += check(run(turns) == 0, "a decode divided a burst without overlap");
+    OverlapProgram overlap;
+    failures += check(run(overlap) == kBurst - 1,
+                      "no decode, or more than one, followed a short prompt that ran alone");
+    return failures;
+}
+
 int run_prefill_thresholds(Frontend& frontend) {
     int failures = 0;
     for (const auto tokens : {8191U, 8192U, 8193U}) {
@@ -3669,6 +4826,11 @@ public:
     HoldPhase hold_phase = HoldPhase::None;
     enum class MetricHold { None, Extension, SuspendedPeer };
     MetricHold metric_hold = MetricHold::None;
+    // When the peer of a require_peer script is queued: at any time before the first decode round
+    // settles, before the first prefill settles, or only once the first round has begun, which
+    // wait_for_held_phase() reports.
+    enum class PeerArrival { Any, BeforeFirstRound, DuringFirstRound };
+    PeerArrival peer_arrival = PeerArrival::Any;
 
     void release_held_decode() {
         std::lock_guard lock(phase_mutex_);
@@ -3766,6 +4928,7 @@ public:
     [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt prompt,
                                                        ProbePlan plan, TransientRegion, PrefillPace,
                                                        const OutputSession* output) override {
+        if (peer_arrival == PeerArrival::BeforeFirstRound && starts == 0) { wait_for_peer(); }
         ++starts;
         if (starts == 3) {
             for (std::size_t at = 0; at < pages_.size(); ++at)
@@ -3967,8 +5130,17 @@ public:
                                std::span<const std::uint8_t> cancelled,
                                std::span<const std::uint8_t>) override {
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            if (terminal[row] || cancelled[row]) { retained_[lanes[row]] = true; }
+            if (terminal[row] || cancelled[row]) {
+                retained_[lanes[row]]   = true;
+                idle_ticks_[lanes[row]] = ++idle_tick_;
+            }
         }
+    }
+
+    // A lane seeded as retained keeps tick 0, so seeded lanes release by index and before any
+    // lane whose request finished in the test.
+    [[nodiscard]] std::uint64_t retained_idle_tick(std::uint32_t lane) const noexcept override {
+        return retained_[lane] ? idle_ticks_[lane] : 0;
     }
 
     void abort_lane(std::uint32_t lane) noexcept override {
@@ -3986,19 +5158,14 @@ public:
     [[nodiscard]] BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const RoundBudget> budgets) override {
+        if (peer_arrival == PeerArrival::DuringFirstRound && !peer_submitted.load()) {
+            signal_held_phase();
+        }
         // No round decodes before the test has queued every request. Waiting only while one
         // request is bound would let a peer admitted before the first round start decoding with
         // the rest still unsubmitted, and those early requests could finish before the
         // remaining ones bind.
-        if ((require_peer || wait_for_queue) && !peer_submitted.load()) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (!peer_submitted.load()) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    throw std::runtime_error("chunked probe peer was not submitted");
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-        }
+        if (require_peer || wait_for_queue) { wait_for_peer(); }
         if (c8_admission_probe && starts == 8 && !metric_hold_entered_) {
             std::unique_lock lock(phase_mutex_);
             metric_hold_entered_ = true;
@@ -4105,6 +5272,16 @@ private:
         return it == saved_.end() ? nullptr : &*it;
     }
 
+    void wait_for_peer() const {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!peer_submitted.load()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("chunked probe peer was not submitted");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
     void signal_held_phase() {
         std::lock_guard lock(phase_mutex_);
         phase_entered_ = true;
@@ -4125,6 +5302,8 @@ private:
     static constexpr std::array<TokenId, 6> sequence_{15, 22, 23, 15, 22, 23};
     std::array<std::uint32_t, ninfer::kMaximumConcurrency> pages_{};
     std::array<bool, ninfer::kMaximumConcurrency> retained_{};
+    std::array<std::uint64_t, ninfer::kMaximumConcurrency> idle_ticks_{};
+    std::uint64_t idle_tick_ = 0;
     std::array<std::size_t, ninfer::kMaximumConcurrency> cursor_{};
     std::array<std::uint32_t, ninfer::kMaximumConcurrency> lifetime_{};
     std::array<const OutputSession*, ninfer::kMaximumConcurrency> output_{};
@@ -4146,6 +5325,9 @@ struct ChunkedPackage {
 };
 
 struct ChunkedProbe {
+    // The stand-in Program has no device work, so the test needs no CUDA device.
+    static constexpr bool kHostOnly = true;
+
     using Package           = ChunkedPackage;
     ChunkedProgram* program = nullptr;
     ProbeLoaded* loaded     = nullptr;
@@ -4540,6 +5722,179 @@ int run_retained_reclaim(Frontend& frontend, RetainedReclaimProgram::Case test_c
                             "retained reclaim: growth took a parked admission's victim");
 }
 
+// The executor releases retained lanes in the Program's order (retained_lane_precedes), not by lane
+// index or by the order of the request starts; every other stand-in orders its lanes by index. The
+// long request starts first, on the lower lane, and the short one finishes first, so the stand-in's
+// idle order names the higher lane. A third request with no reusable prefix then needs one of the
+// two retained lanes: in TakeOver it fits in place of either (the lane-choice tie-break), in
+// Release it may open only an empty lane and needs pages that either retained lane alone would
+// free (the victim loop). The Programs' own stamping of that order is checked on real artifacts.
+class IdleOrderProgram final : public ChunkedProgram {
+public:
+    enum class Case { TakeOver, Release };
+
+    explicit IdleOrderProgram(Case test_case) : test_case_(test_case) {
+        physical_concurrency = test_case == Case::Release ? 3 : 2;
+        physical_pages       = 12;
+        initial_window       = 8;
+        first_round          = first_round_.get_future();
+    }
+
+    // Ready once the long request decodes its first round; the test then submits the short one.
+    std::future<void> first_round;
+    std::vector<std::uint32_t> started;  // lanes in the order their requests started
+    std::vector<std::uint32_t> finished; // lanes in the order their requests finished
+    std::vector<std::uint32_t> released; // retained lanes in the order they were released
+
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane,
+                                      const ProbePlan& plan) const noexcept override {
+        return (test_case_ == Case::TakeOver || lane_pages(lane) == 0) &&
+               ChunkedProgram::can_admit_lane(lane, plan);
+    }
+
+    [[nodiscard]] bool
+    can_admit_lane_after_retained_eviction(std::uint32_t lane,
+                                           const ProbePlan& plan) const noexcept override {
+        const std::array<std::uint32_t, 3> all{0, 1, 2};
+        return can_admit_lane_after_releasing(lane, plan, all);
+    }
+
+    [[nodiscard]] bool
+    can_admit_lane_after_releasing(std::uint32_t lane, const ProbePlan& plan,
+                                   std::span<const std::uint32_t> victims) const noexcept override {
+        return lane_pages(lane) == 0 &&
+               kv_fits_after_releasing(lane, plan.fields.admission, victims);
+    }
+
+    // No request finds a host copy of its prompt: each is a new chat.
+    [[nodiscard]] ProbePlan plan_ram_reuse(const PreparedPrompt&, const ProbePlan& base) override {
+        return base;
+    }
+
+    [[nodiscard]] bool retained_lane_extended_by(std::uint32_t,
+                                                 const ProbePlan&) const noexcept override {
+        return false;
+    }
+
+    [[nodiscard]] bool capture_retained_lane(std::uint32_t lane, std::uint64_t* ram_entry_id, bool,
+                                             bool* deferred,
+                                             std::span<const std::uint64_t>) override {
+        if (ram_entry_id != nullptr) { *ram_entry_id = 0; }
+        if (deferred != nullptr) { *deferred = false; }
+        return has_retained_lane(lane);
+    }
+
+    void evict_retained_lane(std::uint32_t lane) noexcept override {
+        if (has_retained_lane(lane)) { released.push_back(lane); }
+        ChunkedProgram::evict_retained_lane(lane);
+    }
+
+    [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt prompt,
+                                                       ProbePlan plan, TransientRegion region,
+                                                       PrefillPace pace,
+                                                       const OutputSession* output) override {
+        started.push_back(lane);
+        return ChunkedProgram::start_prefill_lane(lane, std::move(prompt), plan, region, pace,
+                                                  output);
+    }
+
+    [[nodiscard]] BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> lanes,
+                 std::span<const RoundBudget> budgets) override {
+        if (!first_round_sent_) {
+            // Hold the long request's first round until the short one is queued, so the short
+            // one runs and finishes beside it.
+            first_round_sent_ = true;
+            first_round_.set_value();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!peer_submitted.load()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("idle order probe peer was not submitted");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        return ChunkedProgram::decode_batch(lanes, budgets);
+    }
+
+    void resolve_pending_batch(std::span<const std::uint32_t> lanes,
+                               std::span<const std::uint32_t> counts,
+                               std::span<const std::uint8_t> terminal,
+                               std::span<const std::uint8_t> cancelled,
+                               std::span<const std::uint8_t> flags) override {
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            if (terminal[row] != 0) { finished.push_back(lanes[row]); }
+        }
+        ChunkedProgram::resolve_pending_batch(lanes, counts, terminal, cancelled, flags);
+    }
+
+private:
+    const Case test_case_;
+    std::promise<void> first_round_;
+    bool first_round_sent_ = false;
+};
+
+int run_idle_order(Frontend& frontend, IdleOrderProgram::Case test_case) {
+    using Case = IdleOrderProgram::Case;
+    IdleOrderProgram program(test_case);
+    ProbeLoaded loaded{frontend};
+    ChunkedProbe instance{.program = &program, .loaded = &loaded};
+    auto engine                = engine_options();
+    engine.max_concurrency     = test_case == Case::Release ? 3 : 2;
+    engine.generation_recovery = false;
+    bool completed             = true;
+    {
+        ninfer::runtime::ConcurrentExecutor<ChunkedProbe> executor(instance, engine);
+        const auto submit = [&](std::uint32_t outputs) {
+            auto input                    = thinking_input();
+            input.options.enable_thinking = false;
+            auto prompt                   = frontend.prepare(std::move(input));
+            const auto summary            = prompt.summary();
+            ninfer::runtime::ResolvedRequestOptions options;
+            options.execution.requested_output_tokens = outputs;
+            options.output.raw                        = true;
+            return executor.submit(std::move(prompt), summary, 0.0, std::move(options),
+                                   ninfer::OutputDelivery::Streaming);
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        ninfer::CancellationView cancellation(
+            [deadline] { return std::chrono::steady_clock::now() >= deadline; });
+        try {
+            auto long_turn = submit(6);
+            if (program.first_round.wait_for(std::chrono::seconds(5)) !=
+                std::future_status::ready) {
+                (void)long_turn.wait(nullptr, cancellation);
+                throw std::runtime_error("the first request never decoded");
+            }
+            auto short_turn = submit(2);
+            program.peer_submitted.store(true);
+            (void)short_turn.wait(nullptr, cancellation);
+            (void)long_turn.wait(nullptr, cancellation);
+            (void)submit(test_case == Case::Release ? 4 : 2).wait(nullptr, cancellation);
+        } catch (const std::exception& error) {
+            std::cerr << "idle order case=" << static_cast<int>(test_case)
+                      << " failed: " << error.what() << '\n';
+            completed = false;
+        }
+    }
+    if (!completed || program.started.size() != 3 || program.finished.size() != 3) {
+        return check(false, "idle order: a request did not run to its end");
+    }
+    const auto long_lane  = program.started[0];
+    const auto short_lane = program.started[1];
+    int failures = check(long_lane < short_lane && program.finished[0] == short_lane &&
+                             program.finished[1] == long_lane,
+                         "idle order: the short request did not finish beside the long one");
+    if (test_case == Case::TakeOver) {
+        return failures +
+               check(program.started[2] == short_lane && program.has_retained_lane(long_lane),
+                     "idle order: a new request took the lane idle for less time");
+    }
+    return failures + check(program.released == std::vector<std::uint32_t>{short_lane} &&
+                                program.has_retained_lane(long_lane),
+                            "idle order: a new request released the lane idle for less time");
+}
+
 // Models the shared RAM arena's FIFO eviction during live-credit allocation. The first
 // request owns the completion cohort; its queued peer must fund credit after choosing reuse.
 class AdmissionEvictionProgram final : public ChunkedProgram {
@@ -4641,6 +5996,9 @@ struct AdmissionEvictionPackage : ProbePackage {
 };
 
 struct AdmissionEvictionProbe {
+    // The stand-in Program has no device work, so the test needs no CUDA device.
+    static constexpr bool kHostOnly = true;
+
     using Package                     = AdmissionEvictionPackage;
     AdmissionEvictionProgram* program = nullptr;
     ProbeLoaded* loaded               = nullptr;
@@ -4867,9 +6225,15 @@ int run_chunked_transfer_failure(Frontend& frontend) {
 }
 
 int run_chunked_reasoning_boundary(Frontend& frontend) {
-    int failures = 0;
-    for (const std::uint32_t cap : {2U, 3U, 4U}) {
+    int failures  = 0;
+    using Arrival = ChunkedProgram::PeerArrival;
+    // A peer queued before the first round probes admission too early and shrinks its window to one
+    // token, so the older request later decodes alone beside the blocked peer before both block. A
+    // peer that arrives during the first round keeps its three-token window and is suspended as
+    // soon as the older request blocks.
+    const auto run = [&](std::uint32_t cap, Arrival arrival) {
         ChunkedProgram program;
+        program.peer_arrival          = arrival;
         program.require_peer          = true;
         program.thinking_budget_probe = true;
         ProbeLoaded loaded{frontend};
@@ -4890,7 +6254,11 @@ int run_chunked_reasoning_boundary(Frontend& frontend) {
             return executor.submit(std::move(prompt), summary, 0.0, std::move(options),
                                    ninfer::OutputDelivery::Streaming);
         };
-        auto first  = submit();
+        auto first = submit();
+        if (arrival == Arrival::DuringFirstRound) {
+            failures += check(program.wait_for_held_phase(),
+                              "joint chunk/cap: the first request did not start decoding");
+        }
         auto second = submit();
         program.peer_submitted.store(true);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -4922,11 +6290,27 @@ int run_chunked_reasoning_boundary(Frontend& frontend) {
                                   result->content_logprobs.front().token == 15,
                               "joint chunk/cap: framing leaked into channel logprob records");
         }
-        failures +=
-            check(program.starts == 2 && program.suspensions == 1 && program.resumes == 1 &&
-                      program.resumed_on_different_lane && program.blocked_single_rounds != 0,
+        const bool waited_beside_blocked_peer = program.blocked_single_rounds != 0;
+        if (check(program.starts == 2 && program.suspensions == 1 && program.resumes == 1 &&
+                      program.resumed_on_different_lane &&
+                      waited_beside_blocked_peer == (arrival == Arrival::BeforeFirstRound),
                   "joint chunk/cap: did not preserve live continuation through a different "
-                  "physical lane");
+                  "physical lane") != 0) {
+            ++failures;
+            std::cerr << "  cap=" << cap << " peer_queued="
+                      << (arrival == Arrival::BeforeFirstRound ? "before" : "during")
+                      << " the first round, starts=" << program.starts
+                      << " suspensions=" << program.suspensions << " resumes=" << program.resumes
+                      << " different_lane=" << program.resumed_on_different_lane
+                      << " blocked_single_rounds=" << program.blocked_single_rounds
+                      << " paired_rounds=" << program.paired_rounds
+                      << " smallest_window=" << program.smallest_admitted_window << '\n';
+        }
+    };
+    for (const std::uint32_t cap : {2U, 3U, 4U}) {
+        for (const auto arrival : {Arrival::BeforeFirstRound, Arrival::DuringFirstRound}) {
+            run(cap, arrival);
+        }
     }
     return failures;
 }
@@ -5015,7 +6399,10 @@ int run_chunked_finite_ram_and_queued(Frontend& frontend) {
     int failures = 0;
     for (const bool no_credit_fits : {false, true}) {
         ChunkedProgram program;
-        program.require_peer       = !no_credit_fits;
+        program.require_peer = !no_credit_fits;
+        // The first request must still run when the second asks for RAM credit; a second request
+        // submitted after the first has finished needs none.
+        program.wait_for_queue     = true;
         program.ram_credit_ceiling = no_credit_fits ? 1 : 0;
         ProbeLoaded loaded{frontend};
         ChunkedProbe instance{.program = &program, .loaded = &loaded};
@@ -5056,10 +6443,18 @@ int run_chunked_finite_ram_and_queued(Frontend& frontend) {
                     program.suspensions == 1 && program.resumes == 1,
                 "chunked queued: short request was lost or the suspended peer did not resume");
         } else {
-            failures += check(
-                program.starts == 2 && program.credit_rejections != 0 && program.suspensions == 0 &&
-                    program.resumes == 0 && program.paired_rounds == 0,
-                "chunked finite RAM: unfunded peer was admitted or escape did not drain serially");
+            if (check(program.starts == 2 && program.credit_rejections != 0 &&
+                          program.suspensions == 0 && program.resumes == 0 &&
+                          program.paired_rounds == 0,
+                      "chunked finite RAM: unfunded peer was admitted or escape did not drain "
+                      "serially") != 0) {
+                ++failures;
+                std::cerr << "  starts=" << program.starts
+                          << " credit_rejections=" << program.credit_rejections
+                          << " suspensions=" << program.suspensions
+                          << " resumes=" << program.resumes
+                          << " paired_rounds=" << program.paired_rounds << '\n';
+            }
         }
         failures += check(program.no_live_image() &&
                               std::all_of(program.live_credits.begin(), program.live_credits.end(),
@@ -5490,6 +6885,8 @@ int main(int argc, char** argv) {
         failures += run_retained_reclaim(frontend, RetainedReclaimProgram::Case::Refit);
         failures += run_retained_reclaim(frontend, RetainedReclaimProgram::Case::HoldVictim);
         failures += run_retained_reclaim(frontend, RetainedReclaimProgram::Case::PartialReuse);
+        failures += run_idle_order(frontend, IdleOrderProgram::Case::TakeOver);
+        failures += run_idle_order(frontend, IdleOrderProgram::Case::Release);
         failures += run_admission_credit_eviction(frontend);
         failures += run_reasoning_budget_close(frontend);
         failures += run_limited_recovery_policy(frontend);
@@ -5498,6 +6895,8 @@ int main(int argc, char** argv) {
         failures += run_reasoning_repetition_boundaries(frontend);
         failures += run_withheld_reasoning_replay(frontend);
         failures += run_replay_replacement_publication(frontend);
+        failures += run_loop_continuation();
+        failures += run_loop_pair();
         failures += run_chunked_reasoning_boundary(frontend);
         failures += run_chunked_lifecycle(frontend);
         failures += run_chunked_transfer_failure(frontend);
@@ -5508,6 +6907,9 @@ int main(int argc, char** argv) {
         failures += run_unused_window_reclamation(frontend);
         failures += run_prefill_interruptions(frontend);
         failures += run_prefill_thresholds(frontend);
+        failures += run_prefill_overlap(frontend);
+        failures += run_short_overlap(frontend);
+        failures += run_burst_rounds(frontend);
         failures += run_full_batch_compaction(frontend);
         failures += run_constraint_exhaustion(frontend);
         for (const CacheCase script : recovery_cases) {

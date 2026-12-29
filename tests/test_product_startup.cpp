@@ -3,12 +3,73 @@
 #include "product/startup_options.h"
 #include "targets/startup_options.h"
 
+#include <ninfer/targets/mistral5_nano/package.h>
+#include <ninfer/targets/qwen3_8_flash_next/package.h>
+#include <ninfer/targets/qwen4_35b_a3b/package.h>
+
+#include <array>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
+
+namespace {
+
+// The package serves `most` concurrent requests and names --max-concurrency when it rejects none
+// or one more.
+template <class Package>
+void check_concurrency_limit(ninfer::EngineOptions options, std::uint32_t most) {
+    for (const std::uint32_t lanes : {1U, most}) {
+        options.max_concurrency = lanes;
+        Package::validate_options(options);
+    }
+    for (const std::uint32_t lanes : {0U, most + 1U}) {
+        options.max_concurrency = lanes;
+        bool rejected           = false;
+        try {
+            Package::validate_options(options);
+        } catch (const std::invalid_argument& error) {
+            rejected =
+                std::string_view(error.what()).find("--max-concurrency") != std::string_view::npos;
+        }
+        if (!rejected) {
+            throw std::runtime_error(std::string(Package::model_id) + " accepted " +
+                                     std::to_string(lanes) + " lanes");
+        }
+    }
+}
+
+void check_concurrency_limits() {
+    using namespace ninfer::targets;
+    ninfer::EngineOptions qwen;
+    qwen.ngram_table_path = "table.ngram";
+    check_concurrency_limit<qwen3_8_flash_next::Package>(qwen, 12);
+    check_concurrency_limit<qwen4_35b_a3b::Package>(qwen, 12);
+    ninfer::EngineOptions nano;
+    nano.kv_cache = ninfer::KvCacheStorage::Fp8;
+    check_concurrency_limit<mistral5_nano::Package>(nano, 24);
+
+    // A round holds 48 packed columns. Fixed and adaptive drafting of three tokens start at any
+    // concurrency; a qualification width only where every request fits one round.
+    nano.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
+    nano.speculative.draft_tokens = 3;
+    check_concurrency_limit<mistral5_nano::Package>(nano, 24);
+    nano.speculative.adaptive_draft = true;
+    check_concurrency_limit<mistral5_nano::Package>(nano, 24);
+    nano.speculative.forced_draft_tokens = 1;
+    check_concurrency_limit<mistral5_nano::Package>(nano, 24);
+    nano.speculative.forced_draft_tokens = 2;
+    check_concurrency_limit<mistral5_nano::Package>(nano, 16);
+    nano.speculative.forced_draft_tokens = 3;
+    check_concurrency_limit<mistral5_nano::Package>(nano, 12);
+}
+
+} // namespace
 
 int main() {
     using namespace ninfer;
@@ -17,6 +78,7 @@ int main() {
     using test::artifact_fixture::Json;
     using test::artifact_fixture::write_fixture;
     try {
+        check_concurrency_limits();
         using targets::resolve_kv_idle_timeout;
         if (resolve_kv_idle_timeout({}, 1024, "qwen3.8-flash-next") != 30 ||
             resolve_kv_idle_timeout({}, 0, "qwen3.8-flash-next") != 0 ||
@@ -42,6 +104,69 @@ int main() {
         } catch (const std::invalid_argument&) { wrong_identity = true; }
         if (!wrong_identity) { throw std::runtime_error("27B accepted RAM-on idle timeout"); }
 
+        // The idle times and the expert floor: defaults per identity, defaults that follow an
+        // explicit neighbour, and contradictions named by their option.
+        {
+            EngineOptions options;
+            options.kv_ram_capacity_bytes = 1024;
+            const auto rule               = [&](const char* model) {
+                const auto r = targets::resolve_kv_idle_rule(options, model);
+                return std::tuple(r.text_seconds, r.tool_seconds, r.below_floor_seconds,
+                                  r.floor_tokens);
+            };
+            const auto refuses = [&](const char* model, const std::string& option) {
+                try {
+                    (void)rule(model);
+                } catch (const std::invalid_argument& error) {
+                    return std::string(error.what()).find(option) != std::string::npos;
+                }
+                return false;
+            };
+            if (rule("mistral5-nano") != std::tuple(30U, 30U, 15U, std::int64_t{0}) ||
+                rule("qwen3.8-flash-next") != std::tuple(30U, 30U, 15U, std::int64_t{0}) ||
+                rule("qwen3.8-27b") != std::tuple(0U, 0U, 0U, std::int64_t{0})) {
+                throw std::runtime_error("idle times without a helper changed");
+            }
+            options.expert_helper_pci = {"abcd:ef:1f.7"};
+            if (rule("mistral5-nano") != std::tuple(30U, 60U, 15U, std::int64_t{522240}) ||
+                rule("qwen3.8-flash-next") != std::tuple(30U, 30U, 15U, std::int64_t{0})) {
+                throw std::runtime_error("idle times with a helper are wrong");
+            }
+            options.kv_idle_timeout = 10;
+            if (rule("mistral5-nano") != std::tuple(10U, 60U, 10U, std::int64_t{522240})) {
+                throw std::runtime_error("the time below the floor did not follow a shorter one");
+            }
+            options.kv_idle_timeout = 90;
+            if (rule("mistral5-nano") != std::tuple(90U, 90U, 15U, std::int64_t{522240})) {
+                throw std::runtime_error("the time after a tool call fell below the text time");
+            }
+            options.kv_idle_timeout       = 20;
+            options.kv_idle_floor_timeout = 25;
+            if (!refuses("mistral5-nano", "--kv-idle-floor-timeout")) {
+                throw std::runtime_error("a longer time below the floor was accepted");
+            }
+            options.kv_idle_floor_timeout = 0;
+            if (!refuses("mistral5-nano", "--kv-idle-floor-timeout")) {
+                throw std::runtime_error("a zero time below the floor was accepted");
+            }
+            options.kv_idle_floor_timeout.reset();
+            options.kv_expert_floor = 0;
+            if (rule("mistral5-nano") != std::tuple(20U, 60U, 15U, std::int64_t{0}) ||
+                !refuses("qwen3.8-27b", "--kv-idle-timeout")) {
+                throw std::runtime_error("an explicit floor of zero was not honored");
+            }
+            options.kv_idle_timeout = 0;
+            if (!refuses("mistral5-nano", "--kv-expert-floor")) {
+                throw std::runtime_error("a floor without idle expiry was accepted");
+            }
+            options.kv_idle_timeout.reset();
+            options.kv_ram_capacity_bytes = 0;
+            if (!refuses("mistral5-nano", "--kv-expert-floor") ||
+                !refuses("qwen3.8-27b", "--kv-expert-floor")) {
+                throw std::runtime_error("a floor without a RAM tier was accepted");
+            }
+        }
+
         // Each identity-owned option is admitted for its owners and rejected, by name, elsewhere.
         const auto admits = [](const EngineOptions& options, const char* model) {
             try {
@@ -49,10 +174,113 @@ int main() {
                 return true;
             } catch (const std::invalid_argument&) { return false; }
         };
+        for (const auto mode : {ExpertHelperDispatch::Serial, ExpertHelperDispatch::Paired}) {
+            EngineOptions dispatch;
+            dispatch.expert_helper_dispatch = mode;
+            const auto rejects_dispatch     = [&](const char* model) {
+                try {
+                    targets::validate_identity_options(dispatch, model);
+                } catch (const std::invalid_argument& error) {
+                    return std::string_view(error.what()).find("--expert-helper-dispatch") !=
+                           std::string_view::npos;
+                }
+                return false;
+            };
+            if (!rejects_dispatch("mistral5-nano") || !rejects_dispatch("qwen3.8-27b")) {
+                throw std::runtime_error("explicit dispatch was accepted without helpers");
+            }
+            dispatch.expert_helper_pci = {"abcd:ef:1f.7"};
+            if (!rejects_dispatch("mistral5-nano") || !rejects_dispatch("qwen3.8-flash-next")) {
+                throw std::runtime_error("explicit dispatch was accepted with one helper");
+            }
+            dispatch.expert_helper_pci.push_back("abcd:ef:1e.7");
+            if (!rejects_dispatch("qwen4-35b-a3b")) {
+                throw std::runtime_error("explicit dispatch was accepted on a non-Nano identity");
+            }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            if (!admits(dispatch, "mistral5-nano")) {
+                throw std::runtime_error("explicit dispatch was rejected with two Nano helpers");
+            }
+#endif
+        }
+        for (const auto mode : {"serial", "concurrent:17"}) {
+            EngineOptions returns;
+            returns.expert_helper_return = parse_expert_helper_return(mode);
+            const auto rejects_return    = [&](const char* model) {
+                try {
+                    targets::validate_identity_options(returns, model);
+                } catch (const std::invalid_argument& error) {
+                    return std::string_view(error.what()).find("--expert-helper-return") !=
+                           std::string_view::npos;
+                }
+                return false;
+            };
+            if (!rejects_return("mistral5-nano")) {
+                throw std::runtime_error("explicit helper return was accepted without helpers");
+            }
+            returns.expert_helper_pci = {"abcd:ef:1f.7"};
+            if (!rejects_return("mistral5-nano") || !rejects_return("qwen3.8-flash-next")) {
+                throw std::runtime_error("explicit helper return was accepted with one helper");
+            }
+            returns.expert_helper_pci.push_back("abcd:ef:1e.7");
+            if (!rejects_return("qwen4-35b-a3b")) {
+                throw std::runtime_error("explicit helper return was accepted outside Nano");
+            }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            if (!admits(returns, "mistral5-nano")) {
+                throw std::runtime_error(
+                    "explicit helper return was rejected with two Nano helpers");
+            }
+#endif
+            returns.expert_helper_return = ExpertHelperReturn{49};
+            if (!rejects_return("mistral5-nano")) {
+                throw std::runtime_error("invalid EngineOptions helper return width was accepted");
+            }
+        }
+        EngineOptions prepare;
+        prepare.routed_prepare = RoutedPrepare::Host;
+        if (!admits(prepare, "mistral5-nano") || admits(prepare, "qwen3.8-27b")) {
+            throw std::runtime_error("explicit host preparation is Nano-only");
+        }
+        prepare.routed_prepare = RoutedPrepare::Published;
+        if (admits(prepare, "mistral5-nano")) {
+            throw std::runtime_error("published preparation was accepted without a helper");
+        }
+        prepare.expert_helper_pci = {"abcd:ef:1f.7"};
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        if (!admits(prepare, "mistral5-nano") || admits(prepare, "qwen3.8-flash-next")) {
+            throw std::runtime_error("only Nano can check published preparation after placement");
+        }
+#endif
         EngineOptions ngram;
         ngram.ngram_table_path = "table.ngram";
         EngineOptions expert_ram;
         expert_ram.expert_ram_capacity_bytes = 1024;
+        // The helper option itself is admitted only by a HIP-enabled build.
+        EngineOptions counts;
+        counts.expert_counts_path = "experts.counts";
+        if (admits(counts, "mistral5-nano") || admits(counts, "qwen3.8-flash-next")) {
+            throw std::runtime_error("expert counts were accepted without a Nano helper");
+        }
+        EngineOptions mirrors;
+        mirrors.expert_mirror_any = true;
+        if (admits(mirrors, "mistral5-nano") || admits(mirrors, "qwen3.8-flash-next")) {
+            throw std::runtime_error("mirrors of any expert were accepted without a Nano helper");
+        }
+        EngineOptions rescored;
+        rescored.output_head = OutputHead::Mxfp8Rescore;
+        if (admits(rescored, "mistral5-nano")) {
+            throw std::runtime_error("the MXFP8 output head was accepted without a drafter");
+        }
+        rescored.speculative.backend = SpeculativeBackend::Mtp;
+        if (!admits(rescored, "mistral5-nano") || admits(rescored, "qwen3.8-flash-next")) {
+            throw std::runtime_error("the MXFP8 output head is not Nano's own option");
+        }
+        EngineOptions history;
+        history.expert_counts_history_path = "experts.jsonl";
+        if (admits(history, "mistral5-nano")) {
+            throw std::runtime_error("an expert counts history was accepted without a Nano helper");
+        }
         EngineOptions residency;
         residency.expert_residency.mode = ExpertResidency::Adaptive;
         if (!admits(ngram, "qwen3.8-flash-next") || !admits(ngram, "qwen4-35b-a3b") ||
@@ -109,6 +337,8 @@ int main() {
         if (resolve_kv_idle_headroom({}, {}, 1024, "qwen3.8-flash-next") != 200000 ||
             resolve_kv_idle_headroom({}, {}, 0, "qwen3.8-27b") != 200000 ||
             resolve_kv_idle_headroom(0, {}, 1024, "qwen3.8-flash-next") != 0 ||
+            resolve_kv_idle_headroom({}, {}, 1024, "mistral5-nano") != 200000 ||
+            resolve_kv_idle_headroom({}, {}, 1024, "mistral5-nano", true) != 0 ||
             resolve_kv_idle_headroom(5, 7, 1024, "qwen3.8-flash-next") != 5) {
             throw std::runtime_error("idle headroom default or explicit value is incorrect");
         }
@@ -244,7 +474,7 @@ int main() {
                 SpeculativeBackend::None) {
             throw std::runtime_error("mistral5-nano did not default to its adaptive MTP drafter");
         }
-        const std::optional<std::string> helper = "0000:13:00.0";
+        const std::array<std::string, 1> helper{"abcd:ef:1f.7"};
         for (const auto selection :
              {StartupSelection::ArtifactDefault, StartupSelection::Explicit}) {
             bool wrong_target = false;
@@ -253,8 +483,8 @@ int main() {
             } catch (const std::invalid_argument& error) {
                 wrong_target =
                     std::string(error.what())
-                        .find("--expert-helper-pci applies only to qwen3.8-flash-next") !=
-                    std::string::npos;
+                        .find("--expert-helper-pci applies only to qwen3.8-flash-next and "
+                              "mistral5-nano") != std::string::npos;
             }
             if (!wrong_target) { throw std::runtime_error("27B accepted an expert helper"); }
             bool build_rejected = false;
@@ -290,13 +520,37 @@ int main() {
             bool malformed = false;
             try {
                 (void)resolve_speculative_startup(flash_next.path, StartupSelection::Explicit, {},
-                                                  std::string(pci));
+                                                  std::array{std::string(pci)});
             } catch (const std::invalid_argument& error) {
                 malformed =
                     std::string(error.what()).find("--expert-helper-pci") != std::string::npos;
             }
             if (!malformed) { throw std::runtime_error("helper preflight accepted malformed PCI"); }
         }
+        const auto reject_helpers = [](const auto& artifact, std::span<const std::string> addresses,
+                                       std::string_view diagnostic) {
+            try {
+                (void)resolve_speculative_startup(artifact, StartupSelection::Explicit, {},
+                                                  addresses);
+            } catch (const std::invalid_argument& error) {
+                if (std::string_view(error.what()).find(diagnostic) != std::string_view::npos) {
+                    return;
+                }
+                throw;
+            }
+            throw std::runtime_error("helper preflight accepted an invalid helper list");
+        };
+        const std::array<std::string, 2> two{"abcd:ef:1f.7", "abcd:ef:1e.7"};
+        const std::array<std::string, 2> duplicate{"abcd:ef:1f.7", "ABCD:EF:1F.7"};
+        const std::array<std::string, 3> three{two[0], two[1], "abcd:ef:1d.7"};
+        reject_helpers(flash_next.path, two, "only one address");
+        reject_helpers(nano.path, duplicate, "repeats address");
+        reject_helpers(nano.path, three, "at most two");
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        (void)resolve_speculative_startup(nano.path, StartupSelection::Explicit, {}, two);
+#else
+        reject_helpers(nano.path, two, "requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#endif
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

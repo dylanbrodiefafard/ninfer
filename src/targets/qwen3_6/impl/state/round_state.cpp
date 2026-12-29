@@ -73,7 +73,7 @@ void validate_spec(const RoundStateSpec& spec) {
                 "RoundState DFlash verify width exceeds the decode frame domain");
         }
     }
-    if (spec.batch_capacity == 0 || spec.batch_capacity > kMaximumConcurrency) {
+    if (spec.batch_capacity == 0 || spec.batch_capacity > kQwenMaximumConcurrency) {
         throw std::invalid_argument("RoundState batch capacity must be in [1,12]");
     }
     (void)checked_i32(static_cast<std::uint64_t>(spec.draft_window) + 1ULL,
@@ -126,7 +126,7 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
 OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
                                          const OrdinaryDecodeStateLayout& layout,
                                          std::uint32_t batch_capacity) {
-    if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency) {
+    if (batch_capacity == 0 || batch_capacity > kQwenMaximumConcurrency) {
         throw std::invalid_argument("ordinary decode batch capacity must be in [1,12]");
     }
     static_assert(std::is_standard_layout_v<OrdinaryDecodeIngress>);
@@ -150,7 +150,7 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     sampled_tokens = Tensor(static_cast<unsigned char*>(egress.data) +
                                 offsetof(OrdinaryDecodeEgress, sampled_tokens),
                             DType::I32, {count});
-    logprobs       = bind_round_logprobs<kMaximumConcurrency>(
+    logprobs       = bind_round_logprobs<kQwenMaximumConcurrency>(
         static_cast<unsigned char*>(ingress.data) + offsetof(OrdinaryDecodeIngress, logprob_rows),
         static_cast<unsigned char*>(egress.data) + offsetof(OrdinaryDecodeEgress, logprobs), 1,
         count);
@@ -288,7 +288,7 @@ DFlashPrefillState::DFlashPrefillState(DeviceSpan backing, const DFlashPrefillSt
 
 MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& layout,
                                std::uint32_t batch_capacity, std::uint32_t draft_window) {
-    if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency || draft_window == 0 ||
+    if (batch_capacity == 0 || batch_capacity > kQwenMaximumConcurrency || draft_window == 0 ||
         draft_window > kMtpDecodeMaximumDrafts) {
         throw std::invalid_argument("MTP decode state dimensions are outside the supported domain");
     }
@@ -339,7 +339,7 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     next_drafts =
         egress_tensor(offsetof(MtpDecodeEgress, next_drafts), DType::I32, {batch, drafts});
     next_extents = egress_tensor(offsetof(MtpDecodeEgress, next_extents), DType::I32, {batch});
-    logprobs     = bind_round_logprobs<std::size_t{kMaximumConcurrency} * kMtpDecodeMaximumWidth>(
+    logprobs = bind_round_logprobs<std::size_t{kQwenMaximumConcurrency} * kMtpDecodeMaximumWidth>(
         static_cast<unsigned char*>(ingress.data) + offsetof(MtpDecodeIngress, logprob_rows),
         static_cast<unsigned char*>(egress.data) + offsetof(MtpDecodeEgress, logprobs), width,
         batch);
@@ -364,7 +364,7 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
 
 DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,
                                      std::uint32_t batch_capacity, std::uint32_t draft_window) {
-    if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency || draft_window == 0 ||
+    if (batch_capacity == 0 || batch_capacity > kQwenMaximumConcurrency || draft_window == 0 ||
         draft_window > kDFlashDecodeMaximumDrafts) {
         throw std::invalid_argument(
             "DFlash decode state dimensions are outside the supported domain");
@@ -418,10 +418,11 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
         egress_tensor(offsetof(DFlashDecodeEgress, proposal_calibration), DType::FP32,
                       {ops::kPLessProposalCalibrationTemperatureCount *
                        static_cast<std::int32_t>(kDFlashDecodeMaximumDrafts) * batch});
-    logprobs = bind_round_logprobs<std::size_t{kMaximumConcurrency} * kDFlashDecodeMaximumWidth>(
-        static_cast<unsigned char*>(ingress.data) + offsetof(DFlashDecodeIngress, logprob_rows),
-        static_cast<unsigned char*>(egress.data) + offsetof(DFlashDecodeEgress, logprobs), width,
-        batch);
+    logprobs =
+        bind_round_logprobs<std::size_t{kQwenMaximumConcurrency} * kDFlashDecodeMaximumWidth>(
+            static_cast<unsigned char*>(ingress.data) + offsetof(DFlashDecodeIngress, logprob_rows),
+            static_cast<unsigned char*>(egress.data) + offsetof(DFlashDecodeEgress, logprobs),
+            width, batch);
     proposal_ids               = layout.proposal_ids.bind(backing);
     proposal_positions         = layout.proposal_positions.bind(backing);
     target_rope_positions      = layout.target_rope_positions.bind(backing);

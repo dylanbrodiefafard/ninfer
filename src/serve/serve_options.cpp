@@ -109,6 +109,21 @@ std::optional<std::uint64_t> parse_expert_ram_capacity_bytes(const char* text) {
     return mib * kMiB;
 }
 
+// --expert-mirrors ram|any: whether records without a host copy can be mirrored from their bank.
+bool parse_expert_mirrors(std::string_view text) {
+    if (text != "ram" && text != "any") {
+        throw std::invalid_argument("--expert-mirrors must be ram or any");
+    }
+    return text == "any";
+}
+
+// --output-head bf16|mxfp8-rescore: how a speculative round computes its logits.
+OutputHead parse_output_head(std::string_view text) {
+    if (text == "bf16") { return OutputHead::Bf16; }
+    if (text == "mxfp8-rescore") { return OutputHead::Mxfp8Rescore; }
+    throw std::invalid_argument("--output-head must be bf16 or mxfp8-rescore");
+}
+
 std::size_t parse_kv_disk_capacity_bytes(const char* text) {
     if (text == nullptr || std::string_view(text) == "off") { return 0; }
     const std::uint64_t mib = parse_u64(text, "kv-disk-capacity");
@@ -141,12 +156,18 @@ std::string serve_usage_text(const char* argv0) {
            "[--kv-idle-timeout SECONDS] "
            "(paged-Program RAM tier: default 30; 0 disables) "
            "[--kv-idle-headroom TOKENS] (paged-Program idle expiry: default 200000) "
+           "[--kv-idle-log PATH|off] (mistral5-nano: default beside the request log) "
+           "[--kv-idle-timeout-tool SECONDS] [--kv-expert-floor TOKENS] "
+           "[--kv-idle-floor-timeout SECONDS] (mistral5-nano with an expert helper: defaults 60, "
+           "522240 and 15) "
            "[--kv-ram-capacity off|N] [--kv-ram-system-prompts N] "
            "[--kv-disk-capacity off|N] [--kv-disk-location PATH] [--kv-disk-compress off|zstd] "
            "[--max-concurrency N] [--no-generation-recovery] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
            "[--prefill-chunk N] [--mixed-forward N] [--mixed-forward-rounds N] "
-           "[--mixed-forward-min-tokens N] "
+           "[--mixed-forward-min-tokens N] [--prefill-overlap on|off|SMS] "
+           "[--prefill-overlap-min-tokens N] [--prefill-helper-yield "
+           "on|off] "
            "[--log-stats-interval-ms N] [--device N] "
            "[--max-request-mib N] [--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
@@ -161,12 +182,18 @@ std::string serve_usage_text(const char* argv0) {
            "[--qsa-select-budget 512|1024|2048] "
            "[--expert-prefill-activation a8|a16] "
            "[--expert-route-profile PATH] [--speculation-log PATH] "
-           "[--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION] "
+           "[--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION] [--expert-counts PATH] "
+           "[--expert-helper-dispatch serial|paired] [--expert-helper-return "
+           "serial|concurrent[:W]] [--routed-prepare host|published]\n"
+           "       [--expert-mirrors ram|any] [--output-head "
+           "bf16|mxfp8-rescore] "
+           "[--expert-counts-history PATH] "
            "[--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS] "
            "[--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N] "
            "[--expert-residency-x4-rate N] [--expert-residency-gate on|off] "
            "[--lm-head-draft] [--no-thinking] [--preserve-thinking] [--system-prepend TEXT] "
-           "[--default-thinking-token-budget N|off] "
+           "[--default-thinking-token-budget N|off] [--thinking-off-budget N] "
+           "[--default-json-schema-strict] "
            "[--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy] [--no-p-less-sampling]\n"
@@ -209,9 +236,16 @@ std::string serve_usage_text(const char* argv0) {
            "(both require DFlash). Marks at or above --max-context stay unused. "
            "Advertised freeze F is the committed chunk end at or past the mark. Turn-rollback "
            "checkpoints do not depend on the ladder.\n"
-           "       --expert-helper-pci selects one gfx1201 helper for Flash-Next decode and "
-           "prefill;\n"
+           "       --expert-helper-pci selects a gfx1201 helper for Flash-Next or "
+           "mistral5-nano decode and prefill;\n"
+           "       repeat once for a second helper on mistral5-nano.\n"
            "       requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON. Experimental.\n"
+           "       --expert-helper-dispatch selects Nano decode/verify sends with exactly two\n"
+           "       helpers (default: serial; prefill is unchanged).\n"
+           "       --routed-prepare host|published selects Nano routed preparation (default host)\n"
+           "       --expert-helper-return selects Nano decode/verify returns with exactly two\n"
+           "       helpers (default: serial). Concurrent starts at packed width W (1-48, default "
+           "33).\n"
            "       --expert-residency adaptive (with --expert-helper-pci) moves expert records\n"
            "       between the 5090, the helper and host RAM while serving; static (default)\n"
            "       keeps the startup placement. --expert-residency-* tune adaptive movement.\n"
@@ -246,16 +280,49 @@ std::string serve_usage_text(const char* argv0) {
            "--max-concurrency x --max-context); the routed experts take the remaining GPU memory "
            "(Flash-Next: its expert cache; Qwen4-35B-A3B: every record resident, the coldest read "
            "from host memory only when they do not fit).\n"
+           "       --max-concurrency is at most 24 for mistral5-nano and 12 for the Qwen models.\n"
            "       mistral5-nano stores its attention KV as --kv-dtype fp8 only (its default) and "
            "accepts --expert-ram-capacity all|N (N MiB of pinned host RAM for the routed-expert "
            "records its VRAM slots do not hold; default all; the rest are read from the "
-           "artifact). Reasoning effort is low, high (default) or max and cannot be disabled. It "
+           "artifact). With --expert-helper-pci it sizes the copies of helper-owned records "
+           "instead (default 8192, which all selects too), and --expert-counts PATH keeps the "
+           "server's own decode counts "
+           "per expert in a local file that places the experts at the next start; "
+           "--expert-counts-history PATH appends the counts of every ten minutes, from which "
+           "tools/debug/mistral5_nano/expert_counts_history.py makes such a file. "
+           "--expert-mirrors any lets the primary cache mirror records from any helper bank, "
+           "not only records copied to host RAM (default ram). "
+           "--output-head mxfp8-rescore (mistral5-nano with --spec mtp) computes the logits of a "
+           "round with an 8-bit copy of the output head and the best ones again with the BF16 "
+           "head; "
+           "the copy takes 792 MiB of device memory. "
+           "In helper mode a prompt of at least --prefill-overlap-min-tokens (default: "
+           "--mixed-forward-min-tokens) is prefilled while "
+           "other requests decode, and its next step starts after --mixed-forward-rounds rounds "
+           "since the last one started; "
+           "--prefill-overlap off makes them take turns, and a number limits the prefill to that "
+           "many SMs of the RTX 5090. --prefill-helper-yield off keeps it from making room for the "
+           "other requests on the helper devices. "
+           "Reasoning effort is low, high (default) or max and cannot be disabled. It "
            "drafts with --spec mtp --draft-tokens K (K in 0..3, 0 selects 3), fixed or with "
            "--adaptive-draft, and rejects DFlash, context checkpoints, --vision, --sage, "
            "--keep-frac, --xattn-tau and EBNF grammars.\n"
            "       --default-thinking-token-budget defaults omitted request caps to N (default "
            "off); "
            "explicit null remains unlimited\n"
+           "       --thinking-off-budget N, only for a model that cannot disable thinking "
+           "(mistral5-nano):\n"
+           "       runs a request with thinking disabled at effort low with a reasoning cap of N "
+           "tokens,\n"
+           "       adds them to its output limit and leaves the reasoning out of the reply "
+           "(default:\n"
+           "       reject such a request)\n"
+           "       --default-json-schema-strict, only for a model that enforces a JSON schema only "
+           "when it is\n"
+           "       strict (mistral5-nano): treats a json_schema response format without \"strict\" "
+           "as strict:\n"
+           "       true; an explicit false stays false (default: enforce only some JSON object or "
+           "array)\n"
            "       --preserve-thinking retains closed-turn assistant reasoning in later prompts\n"
            "       --system-prepend prepends TEXT to the leading system/developer instruction on "
            "every request (inserts a system turn if missing)\n"
@@ -326,6 +393,30 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--kv-idle-headroom exceeds uint32 tokens");
             }
             options.kv_idle_headroom = static_cast<std::uint32_t>(tokens);
+        } else if (arg == "--kv-idle-log") {
+            const std::string path = require_value("--kv-idle-log");
+            if (path.empty()) { throw std::invalid_argument("--kv-idle-log must not be empty"); }
+            options.kv_idle_log_path = path == "off" ? std::string{} : path;
+        } else if (arg == "--kv-expert-floor") {
+            const auto tokens = parse_u64(require_value("--kv-expert-floor"), "kv-expert-floor");
+            if (tokens > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--kv-expert-floor exceeds uint32 tokens");
+            }
+            options.kv_expert_floor = static_cast<std::uint32_t>(tokens);
+        } else if (arg == "--kv-idle-floor-timeout") {
+            const auto seconds =
+                parse_u64(require_value("--kv-idle-floor-timeout"), "kv-idle-floor-timeout");
+            if (seconds > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--kv-idle-floor-timeout exceeds uint32 seconds");
+            }
+            options.kv_idle_floor_timeout = static_cast<std::uint32_t>(seconds);
+        } else if (arg == "--kv-idle-timeout-tool") {
+            const auto seconds =
+                parse_u64(require_value("--kv-idle-timeout-tool"), "kv-idle-timeout-tool");
+            if (seconds > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--kv-idle-timeout-tool exceeds uint32 seconds");
+            }
+            options.kv_idle_tool_timeout = static_cast<std::uint32_t>(seconds);
         } else if (arg == "--kv-ram-capacity") {
             options.kv_ram_capacity_bytes =
                 parse_kv_ram_capacity_bytes(require_value("--kv-ram-capacity"));
@@ -367,6 +458,28 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--mixed-forward-rounds") {
             options.mixed_forward_rounds = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--mixed-forward-rounds"), "mixed-forward-rounds"));
+        } else if (arg == "--prefill-overlap") {
+            const char* const value = require_value("--prefill-overlap");
+            const std::string_view overlap(value);
+            options.prefill_overlap     = overlap != "off";
+            options.prefill_overlap_sms = 0;
+            if (overlap != "off" && overlap != "on") {
+                const int sms = parse_nonnegative_int(value, "prefill-overlap");
+                if (sms == 0) {
+                    throw std::invalid_argument("--prefill-overlap must be on, off or a positive "
+                                                "number of SMs");
+                }
+                options.prefill_overlap_sms = static_cast<std::uint32_t>(sms);
+            }
+        } else if (arg == "--prefill-overlap-min-tokens") {
+            options.prefill_overlap_min_tokens = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--prefill-overlap-min-tokens"), "prefill-overlap-min-tokens"));
+        } else if (arg == "--prefill-helper-yield") {
+            const std::string_view yields = require_value("--prefill-helper-yield");
+            if (yields != "on" && yields != "off") {
+                throw std::invalid_argument("--prefill-helper-yield must be on or off");
+            }
+            options.prefill_helper_yields = yields == "on";
         } else if (arg == "--log-stats-interval-ms") {
             options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--log-stats-interval-ms"), "log-stats-interval-ms"));
@@ -441,7 +554,16 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--no-prefix-reuse") {
             options.allow_prefix_reuse = false;
         } else if (arg == "--expert-helper-pci") {
-            options.expert_helper_pci = normalize_helper_pci(require_value("--expert-helper-pci"));
+            append_expert_helper_pci(options.expert_helper_pci,
+                                     require_value("--expert-helper-pci"));
+        } else if (arg == "--routed-prepare") {
+            options.routed_prepare = parse_routed_prepare(require_value("--routed-prepare"));
+        } else if (arg == "--expert-helper-return") {
+            options.expert_helper_return =
+                parse_expert_helper_return(require_value("--expert-helper-return"));
+        } else if (arg == "--expert-helper-dispatch") {
+            options.expert_helper_dispatch =
+                parse_expert_helper_dispatch(require_value("--expert-helper-dispatch"));
         } else if (is_expert_residency_flag(arg)) {
             parse_expert_residency_flag(options.expert_residency, arg, require_value(arg.c_str()));
         } else if (arg == "--speculation-log") {
@@ -457,6 +579,20 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--ngram-ram-capacity") {
             options.ngram_ram_capacity_bytes =
                 parse_ngram_ram_capacity_bytes(require_value("--ngram-ram-capacity"));
+        } else if (arg == "--expert-counts") {
+            options.expert_counts_path = require_value("--expert-counts");
+            if (options.expert_counts_path.empty()) {
+                throw std::invalid_argument("--expert-counts must not be empty");
+            }
+        } else if (arg == "--expert-mirrors") {
+            options.expert_mirror_any = parse_expert_mirrors(require_value("--expert-mirrors"));
+        } else if (arg == "--output-head") {
+            options.output_head = parse_output_head(require_value("--output-head"));
+        } else if (arg == "--expert-counts-history") {
+            options.expert_counts_history_path = require_value("--expert-counts-history");
+            if (options.expert_counts_history_path.empty()) {
+                throw std::invalid_argument("--expert-counts-history must not be empty");
+            }
         } else if (arg == "--expert-ram-capacity") {
             options.expert_ram_capacity_bytes =
                 parse_expert_ram_capacity_bytes(require_value("--expert-ram-capacity"));
@@ -489,6 +625,16 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                         "--default-thinking-token-budget must be off or a positive uint32 integer");
                 options.default_thinking_token_budget = static_cast<std::uint32_t>(budget);
             }
+        } else if (arg == "--thinking-off-budget") {
+            const auto budget =
+                parse_u64(require_value("--thinking-off-budget"), "thinking-off-budget");
+            if (budget == 0 || budget > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument(
+                    "--thinking-off-budget must be a positive uint32 integer");
+            }
+            options.thinking_off_budget = static_cast<std::uint32_t>(budget);
+        } else if (arg == "--default-json-schema-strict") {
+            options.default_json_schema_strict = true;
         } else if (arg == "--preserve-thinking") {
             options.preserve_thinking = true;
         } else if (arg == "--system-prepend") {
@@ -554,7 +700,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     validate_kv_disk_options(options.kv_ram_capacity_bytes, options.kv_disk_capacity_bytes,
                              options.kv_disk_location);
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("--max-concurrency must be in [1,12]");
+        throw std::invalid_argument("--max-concurrency must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
     }
     if (options.max_pending_requests == 0) {
         throw std::invalid_argument("--max-pending-requests must be positive");

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <string>
-#include <cstring>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -208,21 +207,5 @@ ExpertHelperPlacement plan_expert_helper(std::span<const ops::MoeExpertCodec> co
     }
     result.full_coverage = result.tail_counts == std::array<std::int32_t, 2>{};
     return result;
-}
-
-std::uint64_t expert_record_checksum(std::span<const std::byte> bytes) {
-    if (bytes.empty() || bytes.size() % 8 != 0) {
-        throw std::invalid_argument("record checksum needs a nonempty U64 span");
-    }
-    std::uint64_t sum = 0;
-    for (std::size_t i = 0; i < bytes.size() / 8; ++i) {
-        std::uint64_t value = 0;
-        std::memcpy(&value, bytes.data() + i * 8, 8);
-        value ^= static_cast<std::uint64_t>(i);
-        value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-        sum += value ^ (value >> 31);
-    }
-    return sum;
 }
 } // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS

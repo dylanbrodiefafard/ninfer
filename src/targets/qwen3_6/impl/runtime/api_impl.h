@@ -372,11 +372,6 @@ bool Program<Variant>::has_retained_lane(std::uint32_t lane) const noexcept {
 }
 
 template <>
-std::uint64_t Program<Variant>::retained_use_tick(std::uint32_t lane) const noexcept {
-    return impl_->retained_use_tick(lane);
-}
-
-template <>
 bool Program<Variant>::retained_lane_cache_writable(std::uint32_t lane) const noexcept {
     return impl_->retained_lane_cache_writable(lane);
 }

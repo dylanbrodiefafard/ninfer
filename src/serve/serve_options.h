@@ -41,8 +41,18 @@ struct ServeOptions {
     std::uint32_t mixed_forward                       = 4096;
     std::uint32_t mixed_forward_rounds                = 12;
     std::uint32_t mixed_forward_min_tokens            = 4096;
+    bool prefill_overlap                              = true;
+    std::uint32_t prefill_overlap_sms                 = 0;
+    std::optional<std::uint32_t> prefill_overlap_min_tokens;
+    bool prefill_helper_yields = true;
     std::optional<std::uint32_t> kv_idle_timeout;
     std::optional<std::uint32_t> kv_idle_headroom;
+    std::optional<std::uint32_t> kv_expert_floor;
+    std::optional<std::uint32_t> kv_idle_floor_timeout;
+    std::optional<std::uint32_t> kv_idle_tool_timeout;
+    // Unset selects the artifact's default (product::resolve_kv_idle_log_startup); empty is off.
+    std::optional<std::filesystem::path> kv_idle_log_path;
+    bool kv_idle_log_required           = true;
     std::size_t kv_ram_capacity_bytes   = 0;
     std::uint32_t kv_ram_system_prompts = 0;
     std::size_t kv_disk_capacity_bytes  = 0;
@@ -71,7 +81,14 @@ struct ServeOptions {
     std::optional<std::uint64_t> expert_ram_capacity_bytes;
     std::filesystem::path expert_route_profile_path;
     std::filesystem::path speculation_log_path;
-    std::optional<std::string> expert_helper_pci;
+    std::vector<std::string> expert_helper_pci;
+    std::optional<ExpertHelperDispatch> expert_helper_dispatch;
+    std::optional<ExpertHelperReturn> expert_helper_return;
+    std::optional<RoutedPrepare> routed_prepare;
+    std::filesystem::path expert_counts_path;
+    bool expert_mirror_any = false;
+    OutputHead output_head = OutputHead::Bf16;
+    std::filesystem::path expert_counts_history_path;
     ExpertResidencyOptions expert_residency;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
@@ -79,6 +96,13 @@ struct ServeOptions {
         true; // default thinking mode for the generation prompt (--no-thinking opts out)
     bool preserve_thinking = false;
     std::optional<std::uint32_t> default_thinking_token_budget; // unset => unlimited
+    // For a chat template that cannot disable thinking: a request with thinking disabled runs at
+    // effort low with this reasoning cap, and its reply carries no reasoning. Unset => such a
+    // request is rejected.
+    std::optional<std::uint32_t> thinking_off_budget;
+    // For a prompt format that enforces a JSON schema only when it is strict: a json_schema format
+    // with `strict` absent or null counts as strict.
+    bool default_json_schema_strict = false;
     std::string system_prepend;
     int default_max_tokens = kDefaultMaxTokens;
     bool enable_cors       = false; // send permissive CORS headers for browser UIs

@@ -16,10 +16,10 @@
 
 namespace ninfer::ops {
 
-// The local-expert bitset covers every routed expert of the Flash-Next geometry, the only one with
-// the expert-helper split.
-static_assert(kMoeHelperExperts == kFlashNextMoe.experts &&
-              kMoeExpertMaskWords * 32 == kFlashNextMoe.experts);
+// The local-expert bitset covers every routed expert of the two geometries with the expert-helper
+// split.
+static_assert(kMoeHelperExperts == kFlashNextMoe.experts && kMoeHelperExperts == kNanoMoe.experts &&
+              kMoeExpertMaskWords * 32 == kMoeHelperExperts);
 
 namespace {
 
@@ -208,10 +208,10 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
         require_tensor(y, DType::BF16, geometry.hidden, tokens,
                        "y must be aligned contiguous BF16 [H,T]");
     } else {
-        require(geometry == kFlashNextMoe,
-                "moe_experts_local_partial exists only at the Flash-Next geometry");
+        require(geometry == kFlashNextMoe || geometry == kNanoMoe,
+                "moe_experts_local_partial exists only at the Flash-Next and Nano geometries");
         require_tensor(y, DType::FP32, geometry.hidden, tokens,
-                       "partial must be aligned contiguous FP32 [2560,T]");
+                       "partial must be aligned contiguous FP32 [H,T]");
         require_tensor(*local_experts, DType::I32, kMoeExpertMaskWords, 1,
                        "local_experts must be aligned contiguous I32 [16]");
         require(!overlaps(y, *local_experts), "partial must be disjoint from local_experts");

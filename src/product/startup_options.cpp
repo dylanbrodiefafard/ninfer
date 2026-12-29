@@ -5,11 +5,11 @@
 
 namespace ninfer::product {
 
-SpeculativeOptions
-resolve_speculative_startup(const std::filesystem::path& artifact_path, StartupSelection selection,
-                            const SpeculativeOptions& requested,
-                            const std::optional<std::string>& expert_helper_pci) {
-    if (selection == StartupSelection::Explicit && !expert_helper_pci) { return requested; }
+SpeculativeOptions resolve_speculative_startup(const std::filesystem::path& artifact_path,
+                                               StartupSelection selection,
+                                               const SpeculativeOptions& requested,
+                                               std::span<const std::string> expert_helper_pci) {
+    if (selection == StartupSelection::Explicit && expert_helper_pci.empty()) { return requested; }
     const artifact::Reader reader(artifact_path);
     targets::validate_expert_helper_option(expert_helper_pci, reader.identity().model_id);
     if (selection == StartupSelection::Explicit) { return requested; }
@@ -27,9 +27,9 @@ resolve_speculative_startup(const std::filesystem::path& artifact_path, StartupS
     if (reader.identity().model_id == "qwen3.8-flash-next" &&
         reader.identity().weights_id == "f3-fp8-nvfp4") {
         SpeculativeOptions resolved;
-        resolved.backend        = SpeculativeBackend::DFlash;
-        resolved.draft_tokens   = expert_helper_pci ? targets::kFlashNextHelperDraftCeiling
-                                                    : targets::kFlashNextPrimaryDraftCeiling;
+        resolved.backend      = SpeculativeBackend::DFlash;
+        resolved.draft_tokens = !expert_helper_pci.empty() ? targets::kFlashNextHelperDraftCeiling
+                                                           : targets::kFlashNextPrimaryDraftCeiling;
         resolved.adaptive_draft = true;
         return resolved;
     }
@@ -66,6 +66,18 @@ std::uint32_t resolve_prefill_chunk_startup(const std::filesystem::path& artifac
     const artifact::Reader reader(artifact_path);
     return reader.identity().model_id == "mistral5-nano" ? targets::kMistral5NanoPrefillChunk
                                                          : std::uint32_t{4096};
+}
+
+std::filesystem::path
+resolve_kv_idle_log_startup(const std::filesystem::path& artifact_path,
+                            const std::optional<std::filesystem::path>& requested,
+                            const std::filesystem::path& request_log) {
+    if (requested) { return *requested; }
+    if (request_log.empty()) { return {}; }
+    const artifact::Reader reader(artifact_path);
+    if (reader.identity().model_id != "mistral5-nano") { return {}; }
+    std::filesystem::path path = request_log;
+    return path.replace_extension(".kv-idle.jsonl");
 }
 
 } // namespace ninfer::product

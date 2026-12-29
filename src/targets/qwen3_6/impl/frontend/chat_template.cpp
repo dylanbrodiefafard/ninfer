@@ -1341,7 +1341,11 @@ RenderedChat render_mistral_v15(const std::vector<ChatMessage>& messages,
         latest_call_ids.clear();
         if (role == ChatRole::User) {
             if (!settings_written) {
+                const bool tools_follow_system = system_prompt_end == rendered.size();
                 render_mistral_tools(rendered, options.tool_jsons);
+                // Tools precede only the first user run, including in replayed histories.
+                // Request-specific model settings are outside the shared prefix.
+                if (tools_follow_system) { system_prompt_end = rendered.size(); }
                 rendered.markup("[MODEL_SETTINGS]");
                 rendered.segment(settings);
                 rendered.markup("[/MODEL_SETTINGS]");
@@ -1454,6 +1458,7 @@ PromptCapabilities CompiledChatTemplate::capabilities() const noexcept {
         result.reasoning_effort.high           = true;
         result.reasoning_effort.max            = true;
         result.reasoning_effort.default_effort = ReasoningEffort::High;
+        result.schema_enforcement_optional     = true;
         return result;
     }
     if (semantics_ == ChatTemplateSemantics::Qwen4) {

@@ -1,6 +1,6 @@
 // moe_experts Op test against an independent FP64 oracle at the three registered geometries
-// (Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano); the expert-helper split cases are
-// Flash-Next only.
+// (Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano); the expert-helper split cases run at
+// Flash-Next and Nano.
 //
 // Each test expert is generated as canonical codes and block scales, written into the documented
 // record layout by a test-side packer, and read back by an independent reader that locates every
@@ -16,6 +16,7 @@
 #include "ninfer/ops/moe_expert_cache.h"
 #include "ninfer/ops/moe_expert_partition.h"
 #include "ninfer/ops/moe_experts.h"
+#include "ninfer/ops/rmsnorm.h"
 #include "ops/moe_a8_activation_reference.h"
 #include "ops/moe_expert_record_reference.h"
 #include "ops/op_tester.h"
@@ -128,9 +129,11 @@ constexpr ReductionCriterion a8_output_criterion(const MoeGeometry& geometry) {
     return geometry.gated() ? swiglu_a8_output_criterion() : clamped_relu2_a8_output_criterion();
 }
 
-// A8 local partial (Flash-Next): the FP32 sum loses only the A16 output-rounding term, within the
-// same bound.
-constexpr ReductionCriterion a8_partial_criterion() { return swiglu_a8_output_criterion(); }
+// A8 local partial: the FP32 sum loses only the A16 output-rounding term, within the geometry's
+// output bound.
+constexpr ReductionCriterion a8_partial_criterion(const MoeGeometry& geometry) {
+    return a8_output_criterion(geometry);
+}
 
 // Supplementary A8 control against the oracle evaluated on the represented activations (the host
 // codec of x and of the gated rows rounded to BF16): the activation roundings are shared, leaving
@@ -760,7 +763,7 @@ public:
         Tensor x(x_.p, DType::BF16, {hidden, tokens_});
         Tensor ids(ids_.p, DType::I32, {top_k, tokens_});
         Tensor weights(weights_.p, DType::FP32, {top_k, tokens_});
-        Tensor scale(shared_scale_.p, DType::FP32, {tokens_});
+        const Tensor scale = shared_scale();
         Tensor mask(local_experts.p, DType::I32, {ops::kMoeExpertMaskWords});
         Tensor partial(partial_.data(), DType::FP32, {hidden, tokens_});
         ops::moe_experts_local_partial(x, ids, weights, scale, bank(), profile_, mask, partial,
@@ -1130,7 +1133,7 @@ int verify_partial(const std::string& label, const Fixture& fixture, const BankS
     if (profile == MoeActivationProfile::A16) {
         return compare(label, OracleInput::Bf16, partial_criterion());
     }
-    return compare(label, OracleInput::Bf16, a8_partial_criterion()) +
+    return compare(label, OracleInput::Bf16, a8_partial_criterion(fixture.geometry)) +
            compare(label + " represented-A8 control", OracleInput::RepresentedA8,
                    partial_criterion());
 }
@@ -1364,16 +1367,135 @@ int run_mirror_split(const std::string& split_label, const Fixture& fixture, con
     return failures;
 }
 
+// The Nano split over two helpers: the experts outside `local` are dealt to the helpers at random.
+// Each helper's partition (whose local set is every expert the helper does not compute) must select
+// exactly its routes, and moe_expert_join of `partial` with each helper's FP64 oracle share, stored
+// as FP32 in the compact columns, must equal ops::rmsnorm of the host's FP32 additions in helper
+// order exactly. Those sums must meet the full oracle within the output criterion.
+int nano_partition_and_join(const std::string& label, const Fixture& fixture,
+                            const BankState& state, const Inputs& inputs, const SplitCase& c,
+                            const Run& run, const std::vector<bool>& local,
+                            const std::vector<float>& partial) {
+    constexpr int kHelpers = ops::kMoeJoinMaxHelpers;
+    const int hidden       = fixture.geometry.hidden;
+    const int top_k        = fixture.geometry.top_k;
+    const auto tokens      = static_cast<std::size_t>(c.tokens);
+    const auto width       = static_cast<std::size_t>(hidden);
+    const auto routes      = static_cast<std::size_t>(top_k);
+    std::mt19937 rng(c.seed + 13);
+    std::vector<int> owner(kSplitExperts, -1);
+    for (std::size_t id = 0; id < owner.size(); ++id) {
+        if (!local[id]) { owner[id] = static_cast<int>(rng() % kHelpers); }
+    }
+    int failures = 0;
+    std::vector<float> sum(partial);
+    std::vector<DeviceBuffer> maps;
+    std::vector<DeviceBuffer> sums;
+    std::vector<ops::MoeHelperPartial> helpers;
+    for (int h = 0; h < kHelpers; ++h) {
+        const std::string name = label + " helper " + std::to_string(h);
+        std::vector<bool> elsewhere(kSplitExperts);
+        for (std::size_t id = 0; id < elsewhere.size(); ++id) { elsewhere[id] = owner[id] != h; }
+        const DeviceBuffer mask = to_device(locality_words(elsewhere));
+        DeviceBuffer routed(ops::kMoeExpertMaskWords * sizeof(std::int32_t));
+        DeviceBuffer map(tokens * sizeof(std::int32_t));
+        DeviceBuffer count(16);
+        DeviceBuffer compact_x(tokens * width * sizeof(std::uint16_t));
+        DeviceBuffer compact_ids(tokens * routes * sizeof(std::int32_t));
+        DeviceBuffer compact_weights(tokens * routes * sizeof(float));
+        {
+            Tensor routed_view(routed.p, DType::I32, {ops::kMoeExpertMaskWords});
+            Tensor map_view(map.p, DType::I32, {c.tokens});
+            Tensor count_view(count.p, DType::I32, {1});
+            Tensor x_view(compact_x.p, DType::BF16, {hidden, c.tokens});
+            Tensor ids_view(compact_ids.p, DType::I32, {top_k, c.tokens});
+            Tensor weights_view(compact_weights.p, DType::FP32, {top_k, c.tokens});
+            ops::moe_expert_partition(Tensor(run.x_data(), DType::BF16, {hidden, c.tokens}),
+                                      Tensor(run.ids_data(), DType::I32, {top_k, c.tokens}),
+                                      Tensor(run.weights_data(), DType::FP32, {top_k, c.tokens}),
+                                      Tensor(mask.p, DType::I32, {ops::kMoeExpertMaskWords}),
+                                      nullptr, routed_view, map_view, count_view, x_view, ids_view,
+                                      weights_view, nullptr);
+            cuda_synchronize();
+        }
+        std::vector<std::int32_t> expected_map(tokens, -1);
+        std::vector<int> participants;
+        for (std::size_t t = 0; t < tokens; ++t) {
+            bool participates = false;
+            for (std::size_t j = 0; j < routes; ++j) {
+                participates |= owner[static_cast<std::size_t>(inputs.ids[t * routes + j])] == h;
+            }
+            if (!participates) { continue; }
+            expected_map[t] = static_cast<std::int32_t>(participants.size());
+            participants.push_back(static_cast<int>(t));
+        }
+        failures += verify_exact((name + " map").c_str(), from_device<std::int32_t>(map.p, tokens),
+                                 expected_map);
+        failures +=
+            verify_exact((name + " count").c_str(), from_device<std::int32_t>(count.p, 1),
+                         std::vector<std::int32_t>{static_cast<std::int32_t>(participants.size())});
+        // Part::Helper sums the routes outside its local set: this helper's.
+        const std::vector<std::vector<double>> share = oracle_tokens(
+            fixture, state, inputs, participants, Part::Helper, &elsewhere,
+            c.profile == MoeActivationProfile::A8 ? OracleInput::RepresentedA8 : OracleInput::Bf16);
+        std::vector<float> columns(tokens * width, std::numeric_limits<float>::quiet_NaN());
+        for (std::size_t i = 0; i < participants.size(); ++i) {
+            const auto token = static_cast<std::size_t>(participants[i]);
+            for (std::size_t n = 0; n < width; ++n) {
+                const auto value       = static_cast<float>(share[i][n]);
+                columns[i * width + n] = value;
+                sum[token * width + n] += value;
+            }
+        }
+        maps.push_back(std::move(map));
+        sums.push_back(to_device(columns));
+        helpers.push_back({.sums = Tensor(sums.back().p, DType::FP32, {hidden, c.tokens}),
+                           .column_of_token = Tensor(maps.back().p, DType::I32, {c.tokens})});
+    }
+    const DeviceBuffer partial_device = to_device(partial);
+    GuardedDeviceBuffer y(tokens * width * sizeof(std::uint16_t));
+    y.fill(0xff);
+    Tensor y_view(y.data(), DType::BF16, {hidden, c.tokens});
+    const std::vector<std::int32_t> clear(ops::kMoeJoinMaxHelpers, 0);
+    const DeviceBuffer flags = to_device(clear);
+    Tensor flags_view(flags.p, DType::I32, {ops::kMoeJoinMaxHelpers});
+    std::vector<std::uint16_t> expected(sum.size());
+    std::transform(sum.begin(), sum.end(), expected.begin(), f32_to_bf16);
+    constexpr float kEps    = 1.0e-5F;
+    const DeviceBuffer norm = to_device(std::vector<std::uint16_t>(width, f32_to_bf16(1.25F)));
+    const Tensor norm_view(norm.p, DType::BF16, {hidden});
+    const DeviceBuffer sum_device = to_device(expected);
+    DeviceBuffer normed(sum_device.bytes);
+    Tensor normed_view(normed.p, DType::BF16, {hidden, c.tokens});
+    ops::rmsnorm(Tensor(sum_device.p, DType::BF16, {hidden, c.tokens}), norm_view, kEps, false,
+                 normed_view, nullptr);
+    ops::moe_expert_join(Tensor(partial_device.p, DType::FP32, {hidden, c.tokens}), helpers,
+                         norm_view, kEps, y_view, flags_view, nullptr);
+    cuda_synchronize();
+    failures += verify_exact((label + " finite flags").c_str(),
+                             from_device<std::int32_t>(flags.p, clear.size()), clear);
+    std::vector<int> all(tokens);
+    std::iota(all.begin(), all.end(), 0);
+    failures += verify_exact((label + " joined and normed").c_str(),
+                             from_device<std::uint16_t>(y.data(), expected.size()),
+                             from_device<std::uint16_t>(normed.p, expected.size()));
+    failures += verify_output(label + " joined", fixture, state, inputs, expected, all, c.profile);
+    failures += y.verify_guards(label + " joined y");
+    return failures;
+}
+
 // moe_experts_local_partial against the Local oracle (with every non-local record unmapped), then,
-// up to kMoeHelperMaxTokens, partition_and_join without mirrors and, for random A16 locality,
+// up to kMoeHelperMaxTokens, the geometry's join: at Nano nano_partition_and_join, at Flash-Next
+// partition_and_join without mirrors and, for random A16 locality,
 // run_mirror_split; above the helper round extents the partial is checked alone. All-local
 // partials round to moe_experts' output bit for bit (the same contributions and slot-order sum).
 // With graph, a captured local partial is replayed after the bitset and the table change.
 int run_split_case(const Fixture& fixture, const SplitCase& c) {
-    if (fixture.geometry != kSplitGeometry) {
-        throw std::logic_error("moe_experts test: the split runs at the Flash-Next geometry only");
+    const bool nano = fixture.geometry == ops::kNanoMoe;
+    if (fixture.geometry != kSplitGeometry && !nano) {
+        throw std::logic_error("moe_experts test: the geometry has no expert-helper split");
     }
-    const std::string label = describe(c);
+    const std::string label = describe(c) + geometry_name(fixture.geometry);
     const BankState state =
         make_bank_state(fixture.geometry, RecordSet::Standard, 0, true, c.seed + 5);
     const Inputs inputs           = make_inputs(fixture, state, c.tokens, c.routing, true, c.seed);
@@ -1391,8 +1513,12 @@ int run_split_case(const Fixture& fixture, const SplitCase& c) {
     run.invoke_local(nullptr, mask);
     cuda_synchronize();
     const std::vector<float> partial = run.partial_output();
+    // Without a local expert Nano, which has no shared expert, computes nothing: exact zeros.
     int failures =
-        verify_partial(label + " partial", fixture, state, inputs, local, partial, c.profile);
+        nano && c.locality == Locality::None
+            ? verify_exact((label + " zero partial").c_str(), partial,
+                           std::vector<float>(partial.size(), 0.0F))
+            : verify_partial(label + " partial", fixture, state, inputs, local, partial, c.profile);
     failures += run.verify_partial_guards(label + " partial");
     if (c.locality == Locality::All) {
         std::vector<std::uint16_t> rounded(partial.size());
@@ -1400,7 +1526,9 @@ int run_split_case(const Fixture& fixture, const SplitCase& c) {
         failures += verify_exact((label + " all-local rounding").c_str(), rounded, ordinary);
     }
 
-    if (c.tokens <= ops::kMoeHelperMaxTokens) {
+    if (nano && c.tokens <= ops::kMoeHelperMaxTokens) {
+        failures += nano_partition_and_join(label, fixture, state, inputs, c, run, local, partial);
+    } else if (c.tokens <= ops::kMoeHelperMaxTokens) {
         const std::vector<std::int64_t> host_column = run.entries(state);
         failures += partition_and_join(label, fixture, state, inputs, c, run, mask, host_column,
                                        host_column, local, partial);
@@ -1461,8 +1589,8 @@ int run_split_case(const Fixture& fixture, const SplitCase& c) {
 // the local partial's operands; the Qwen4 fixture checks that every operand must match its
 // geometry (a Flash-Next k or table length is rejected) and that the local partial, which exists
 // only at the Flash-Next geometry, is rejected.
-// Nano has no shared expert: a shared operand, the local-partial form or another geometry's expert
-// table is rejected.
+// Nano has no shared expert: a shared operand or another geometry's expert table is rejected, and a
+// local partial takes no shared scale.
 int nano_invalid_argument_cases(const Fixture& fixture) {
     const MoeGeometry& geometry = fixture.geometry;
     const int hidden            = geometry.hidden;
@@ -1513,12 +1641,14 @@ int nano_invalid_argument_cases(const Fixture& fixture) {
             Tensor ids(run.ids_data(), DType::I32, {top_k, 2});
             Tensor weights(run.weights_data(), DType::FP32, {top_k, 2});
             Tensor bits(mask.p, DType::I32, {ops::kMoeExpertMaskWords});
-            Tensor partial(run.y_data(), DType::FP32, {hidden, 2});
-            ops::moe_experts_local_partial(x, ids, weights, none, run.bank(),
+            const DeviceBuffer storage(static_cast<std::size_t>(hidden) * 2 * sizeof(float));
+            Tensor partial(storage.p, DType::FP32, {hidden, 2});
+            const Tensor scale(run.shared_scale_data(), DType::FP32, {2});
+            ops::moe_experts_local_partial(x, ids, weights, scale, run.bank(),
                                            MoeActivationProfile::A16, bits, partial, workspace,
                                            nullptr);
         },
-        "moe_experts_local_partial accepted Nano");
+        "moe_experts_local_partial accepted a shared scale at Nano");
     return failures;
 }
 
@@ -1829,7 +1959,7 @@ int run_sanitizer_qwen4(const Fixture& fixture) {
 }
 
 // Mistral 5 Nano (MXFP4G32 records, clamped ReLU², no shared expert): the C = 16 tile through
-// T = 256 (decode at one to four tokens, verification extents of up to twelve lanes of four, the
+// T = 256 (decode at one to four tokens, verification extents of up to 48 columns, the
 // FP32/BF16 contribution boundary at 48/49), the 32- and 64-token tiles past 256 and 1024, the
 // prefill sub-chunk and super-chunk extents, every scale mode, residency mix, deferral and graph
 // replay, under both activation profiles. Distinct routing gives every token ten experts no other
@@ -1849,6 +1979,7 @@ int run_full_nano(const Fixture& fixture) {
         {48, Routing::Distinct, true, RecordSet::Standard, 48, true, 40, 729U},
         {49, Routing::Skewed, true, RecordSet::Standard, 49, false, 6, 731U},
         {64, Routing::Concentrated, true, RecordSet::Narrow, 64, false, -1, 733U},
+        {64, Routing::Skewed, true, RecordSet::Standard, 64, false, 40, 745U},
         {256, Routing::Skewed, true, RecordSet::Standard, 48, false, -1, 735U},
         {257, Routing::Skewed, true, RecordSet::Standard, 48, false, 6, 737U},
         {1025, Routing::Skewed, true, RecordSet::Subnormal, 48, false, -1, 739U},
@@ -1866,6 +1997,21 @@ int run_full_nano(const Fixture& fixture) {
          MoeActivationProfile::A8, true},
     };
     for (const Case& c : cases) { failures += run_case(fixture, c); }
+    // The expert-helper split: decode and verification extents on both sides of the 48/49
+    // contribution boundary, a prefill extent, and calls with no local expert (no job at all).
+    const std::vector<SplitCase> split_cases = {
+        {1, Routing::Skewed, Locality::Random, true, 6, 751U},
+        {1, Routing::Skewed, Locality::None, false, 0, 753U},
+        {3, Routing::Distinct, Locality::All, false, -1, 755U},
+        {12, Routing::Concentrated, Locality::Random, false, 6, 757U},
+        {48, Routing::Distinct, Locality::Random, true, 40, 759U},
+        {48, Routing::Skewed, Locality::None, false, -1, 761U},
+        {49, Routing::Skewed, Locality::Random, false, -1, 763U},
+        {300, Routing::Skewed, Locality::Random, false, 6, 765U},
+        {300, Routing::Skewed, Locality::All, false, -1, 767U},
+        {64, Routing::Concentrated, Locality::None, false, -1, 769U},
+    };
+    for (const SplitCase& c : split_cases) { failures += run_split_case(fixture, c); }
     return failures;
 }
 
@@ -1883,6 +2029,10 @@ int run_sanitizer_nano(const Fixture& fixture) {
     };
     int failures = 0;
     for (const Case& c : cases) { failures += run_case(fixture, c); }
+    for (const SplitCase& c : {SplitCase{4, Routing::Skewed, Locality::Random, false, 6, 921U},
+                               SplitCase{12, Routing::Skewed, Locality::None, false, -1, 923U}}) {
+        failures += run_split_case(fixture, c);
+    }
     return failures;
 }
 

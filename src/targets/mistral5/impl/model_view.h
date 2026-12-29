@@ -114,7 +114,7 @@ struct MtpWeights {
     MoeWeights moe;       // shortcut_read null
     Tensor output_norm;   // BF16 [H]
     // NVFP4 [vocab_rows,H]: a copy of the output head that only the greedy draft steps read; the
-    // verification logits keep the BF16 head.
+    // verification logits come from `head` or its rescored MXFP8 copy (Forward::round_logits).
     Weight draft_head;
 };
 

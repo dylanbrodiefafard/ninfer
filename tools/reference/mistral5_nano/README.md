@@ -34,6 +34,9 @@ Requirements: the Mistral-format checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Pr
   teacher-forced against oracle A, scored by KL(oracle A || variant), top-1 agreement and NLL
   change, with oracle B as the scale of the served quantization; oracle A's routed-expert counts
   give static-placement hit rates at chosen VRAM slot counts.
+- `head_study.py`: makes a token panel of public texts and compares the MXFP8 output head, also with
+  its best logits rescored, with the BF16 one on the same final hidden states, against the rule of the
+  artifact contract's Section 9 (commands in [the parity driver's README](../../parity/mistral5_nano/README.md)).
 
 ## Commands
 

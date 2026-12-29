@@ -139,7 +139,8 @@ public:
     [[nodiscard]] static CompiledChatTemplate mistral_v15() noexcept;
 
     [[nodiscard]] PromptCapabilities capabilities() const noexcept;
-    // Null for MistralV15, whose generation has no assistant prologue to splice recovery after.
+    // Null for MistralV15: its generation has no assistant prologue and follows only a user
+    // message or a tool result, so a recovery notice cannot stand before it.
     [[nodiscard]] std::optional<GenerationFraming> generation_framing() const noexcept;
     // How the tokenizer must treat RenderedChat literal spans to reproduce the template's tokens.
     [[nodiscard]] LiteralSpanTokenization literal_span_tokenization() const noexcept;

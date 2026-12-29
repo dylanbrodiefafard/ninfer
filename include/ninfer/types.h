@@ -22,7 +22,9 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
-inline constexpr std::uint32_t kMaximumConcurrency      = 12;
+// Active requests the Engine's scheduler carries at most. Each target admits its own share: Mistral
+// 5 Nano all twenty-four, the Qwen targets twelve.
+inline constexpr std::uint32_t kMaximumConcurrency      = 24;
 inline constexpr std::size_t kMaxContextCheckpointMarks = 16;
 
 // Prefill ladder selected by `--context-checkpoints on`. Each mark is a 4096-token chunk end,
@@ -207,6 +209,56 @@ parse_expert_prefill_activation_flag(std::string_view raw) {
 // keeps the target's default (docs/cli.md).
 enum class ExpertResidency : std::uint8_t { Static, Adaptive };
 
+// Decode/verification request dispatch for mistral5-nano with two helpers.
+enum class ExpertHelperDispatch : std::uint8_t { Serial, Paired };
+
+[[nodiscard]] inline ExpertHelperDispatch parse_expert_helper_dispatch(std::string_view value) {
+    if (value == "serial") { return ExpertHelperDispatch::Serial; }
+    if (value == "paired") { return ExpertHelperDispatch::Paired; }
+    throw std::invalid_argument("--expert-helper-dispatch must be serial or paired");
+}
+
+// Startup-only selection for Mistral 5 Nano routed expert preparation.
+enum class RoutedPrepare : std::uint8_t { Host, Published };
+
+[[nodiscard]] inline RoutedPrepare parse_routed_prepare(std::string_view value) {
+    if (value == "host") { return RoutedPrepare::Host; }
+    if (value == "published") { return RoutedPrepare::Published; }
+    throw std::invalid_argument("--routed-prepare must be host or published");
+}
+
+// Packed decode/verification columns, including padding. Null selects serial at every width.
+struct ExpertHelperReturn {
+    static constexpr std::uint32_t kDefaultWidth = 33;
+    static constexpr std::uint32_t kMaxWidth     = 48;
+    std::optional<std::uint32_t> concurrent_min_width;
+
+    [[nodiscard]] bool concurrent_at(std::uint32_t columns) const noexcept {
+        return concurrent_min_width && columns >= *concurrent_min_width;
+    }
+};
+
+[[nodiscard]] inline ExpertHelperReturn parse_expert_helper_return(std::string_view value) {
+    if (value == "serial") { return {}; }
+    if (value == "concurrent") { return {ExpertHelperReturn::kDefaultWidth}; }
+    constexpr std::string_view prefix = "concurrent:";
+    if (value.starts_with(prefix)) {
+        value.remove_prefix(prefix.size());
+        std::uint32_t width  = 0;
+        const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), width);
+        if (ec == std::errc{} && end == value.data() + value.size() && width >= 1 &&
+            width <= ExpertHelperReturn::kMaxWidth) {
+            return {width};
+        }
+    }
+    throw std::invalid_argument(
+        "--expert-helper-return must be serial, concurrent or concurrent:W (1-48)");
+}
+
+// The output head of speculative rounds: the artifact's BF16 matrix, or an MXFP8 copy made at
+// startup whose best logits of every column are computed again with the BF16 matrix.
+enum class OutputHead : std::uint8_t { Bf16, Mxfp8Rescore };
+
 struct ExpertResidencyOptions {
     ExpertResidency mode = ExpertResidency::Static;
     std::optional<double> half_life_lookups;
@@ -285,15 +337,33 @@ struct EngineOptions {
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 300000;
     std::uint32_t prefill_chunk        = 4096;
+    // Host-side serving diagnostics; supported by Mistral 5 Nano.
+    bool observe_serving       = false;
+    bool observe_prefill_steps = false;
     // Shared prefill step width: a multiple of 256, at most min(prefill_chunk, 4096).
     // Zero runs prefill-first. Otherwise remaining suffixes below mixed_forward_min_tokens
     // run exclusively; larger suffixes advance after mixed_forward_rounds decode rounds.
     // The threshold is evaluated after each chunk from the selected lane's actual frontier.
     // Zero threshold applies the configured cadence to every suffix and disables short-job
     // interruption. Eligible short text requests may interrupt a large owner on a spare lane.
+    // Where prefill overlaps decode, prefill_overlap_min_tokens, if set, decides the pace instead.
     std::uint32_t mixed_forward            = 4096;
     std::uint32_t mixed_forward_rounds     = 12;
     std::uint32_t mixed_forward_min_tokens = 4096;
+    // mistral5-nano with expert_helper_pci: shared prefill steps run at the same time as decode
+    // rounds, and the rounds beside a step count towards mixed_forward_rounds. False takes turns.
+    // Other targets always do.
+    bool prefill_overlap = true;
+    // With prefill_overlap: the SMs of the RTX 5090 that prefill steps may occupy, also while
+    // nothing decodes; the device rounds it to what it supports. 0 for all.
+    std::uint32_t prefill_overlap_sms = 0;
+    // With prefill_overlap: remaining suffixes of at least this many tokens run beside decode
+    // rounds; shorter ones run alone. Unset uses mixed_forward_min_tokens, which still decides
+    // which requests may interrupt a long prompt.
+    std::optional<std::uint32_t> prefill_overlap_min_tokens;
+    // With prefill_overlap: prefill makes room for decode rounds on the expert helper, too. The
+    // results do not depend on it.
+    bool prefill_helper_yields = true;
     // Retained-idle eviction to RAM, in seconds, for the paged-Program identities
     // (qwen3.8-flash-next, qwen4-35b-a3b and mistral5-nano). Unset selects 30 for them with RAM
     // enabled, otherwise 0. Explicit nonzero values require such an identity and the RAM tier; 0
@@ -304,6 +374,23 @@ struct EngineOptions {
     // Unset selects 200000; 0 evicts only to cover the demand. An explicit value requires a
     // paged-Program identity and an enabled idle timeout.
     std::optional<std::uint32_t> kv_idle_headroom;
+    // Paged-Program idle expiry with an expert floor. While the KV extents the expert cache can
+    // hold are fewer than kv_expert_floor tokens, rounded up to whole extents, every idle chat but
+    // the newest leaves after kv_idle_floor_timeout seconds, whatever the demand. Otherwise a chat
+    // whose last reply ended with a tool call stays kv_idle_tool_timeout seconds instead of
+    // kv_idle_timeout. Unset selects 522240 tokens, 15 and 60 seconds for mistral5-nano with an
+    // expert helper, and no floor and kv_idle_timeout for every ending elsewhere. Explicit values
+    // require a paged-Program identity and an enabled idle timeout; the times are positive, and the
+    // one below the floor is at most the other two.
+    std::optional<std::uint32_t> kv_expert_floor;
+    std::optional<std::uint32_t> kv_idle_floor_timeout;
+    std::optional<std::uint32_t> kv_idle_tool_timeout;
+    // Paged-Program identities: a local JSON-lines file that records every idle phase and what
+    // fills the KV pool, without text or request ids, for tools/debug/kv_idle/analyze_idle_log.py.
+    // Empty writes none.
+    std::filesystem::path kv_idle_log_path;
+    // Whether an idle log that cannot be opened stops the start; else a warning is printed.
+    bool kv_idle_log_required         = true;
     std::size_t kv_ram_capacity_bytes = 0;
     // Retained system prefixes share the RAM budget; zero disables capture.
     std::uint32_t kv_ram_system_prompts = 0;
@@ -340,7 +427,9 @@ struct EngineOptions {
     std::uint64_t ngram_ram_capacity_bytes = 0;
     // mistral5-nano only: pinned host RAM for the routed-expert records its VRAM slots do not hold;
     // nullopt pins every one of them, a smaller pool leaves the rest to be read from the artifact
-    // on demand. Other targets reject a value.
+    // on demand. With expert_helper_pci it sizes the shared pool of copies of helper-owned records
+    // instead, 8 GiB when unset, and the experts whose only home is host RAM are pinned besides.
+    // Other targets reject a value.
     std::optional<std::uint64_t> expert_ram_capacity_bytes;
     // Qwen4-family identities only: stem for a private timestamped per-start directory of
     // cumulative routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A
@@ -350,9 +439,27 @@ struct EngineOptions {
     // speculative-round and request statistics, appended as JSONL (Flash-Next writes the online
     // picker's schema 1, qwen4-35b-a3b and mistral5-nano the chain controller's schema 3).
     std::filesystem::path speculation_log_path;
-    // Flash-Next only: optional startup-selected gfx1201 expert-compute helper. A full PCI
-    // domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.
-    std::optional<std::string> expert_helper_pci;
+    // mistral5-nano with expert_helper_pci only: a local file of the server's own decode counts per
+    // expert, read to place the experts and updated while serving; empty uses the compiled counts.
+    std::filesystem::path expert_counts_path;
+    // mistral5-nano with expert_helper_pci only: whether the primary's cache can take a copy of any
+    // helper-owned expert, read back from its owning bank while serving, or only of those that
+    // expert_ram_capacity_bytes holds in host RAM.
+    bool expert_mirror_any = false;
+    // mistral5-nano with MTP only: the logits of speculative rounds.
+    OutputHead output_head = OutputHead::Bf16;
+    // mistral5-nano with expert_helper_pci only: a local history of the server's expert use, one
+    // JSON line of counts per ten minutes with decode rounds; empty for none.
+    std::filesystem::path expert_counts_history_path;
+    // Startup-selected gfx1201 expert helpers, in order: at most one for Flash-Next and two for
+    // mistral5-nano. Full PCI domain:bus:device.function addresses, distinct after lowercase
+    // normalization. An empty list keeps CUDA-only execution.
+    std::vector<std::string> expert_helper_pci;
+    // Omission uses serial. An explicit selection requires mistral5-nano and two helpers.
+    std::optional<ExpertHelperDispatch> expert_helper_dispatch;
+    // An explicit return mode (including serial) requires Nano with exactly two helpers.
+    std::optional<ExpertHelperReturn> expert_helper_return;
+    std::optional<RoutedPrepare> routed_prepare;
     // Flash-Next with expert_helper_pci only: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;
     // Qwen4-family identities only; unset selects 512 blocks. Other targets reject a value.
@@ -524,6 +631,7 @@ struct RequestOptions {
     ExecutionOptions execution;
     StopPolicy stop;
     OutputOptions output;
+    std::uint64_t observation_id = 0; // Product request ID; zero omits step records.
 };
 
 // Owns a bounded host-input reservation whose lifetime may cross from request preparation into
@@ -635,6 +743,8 @@ struct ReasoningEffortCapabilities {
 struct PromptCapabilities {
     bool enable_thinking = false;
     ReasoningEffortCapabilities reasoning_effort;
+    // Decoding enforces a JSON schema only with OutputConstraint::strict; false means always.
+    bool schema_enforcement_optional = false;
 };
 
 enum class OutputConstraintKind : std::uint8_t {
@@ -771,6 +881,21 @@ enum class RecoveryEventKind : std::uint8_t {
     ReplayDiscarded,
     Finished,
     Exhausted,
+    // A loop was cut and the attempt continues before it.
+    LoopCut,
+    // A short exact loop was found but runs on.
+    LoopKept,
+};
+
+// Positions count the attempt's generated tokens.
+struct ShortLoopEvidence {
+    // One-based position of the first repeated token, and the unit's length.
+    std::size_t position = 0;
+    std::uint32_t period = 0;
+    // Repeated tokens when the loop was proved.
+    std::uint32_t repeated = 0;
+    // The attempt's tokens that remain, an appended reasoning close excluded.
+    std::size_t kept_tokens = 0;
 };
 
 // Host-only diagnostics, never model output. Delivered by wait() on its caller thread,
@@ -789,6 +914,8 @@ struct RecoveryEvent {
     // Present on RetryStarted: the actual complete profile for that attempt.
     std::optional<ResolvedSamplingParameters> sampling;
     std::optional<bool> enable_thinking;
+    // Present on LoopKept, and on LoopCut for a short loop.
+    std::optional<ShortLoopEvidence> loop;
 };
 
 class OutputSink {
@@ -811,6 +938,38 @@ private:
     std::function<bool()> requested_;
 };
 
+struct QueueWaitSeconds {
+    double prefill_owner = 0.0;
+    double no_free_lane  = 0.0;
+    double kv_admission  = 0.0;
+    double other         = 0.0;
+};
+
+struct PrefillStepObservation {
+    std::uint64_t request_id        = 0;
+    std::uint64_t timestamp_unix_ms = 0;
+    std::uint32_t lane              = 0;
+    std::uint32_t tokens            = 0;
+    std::uint32_t context_tokens    = 0;
+    std::uint32_t chunk_tokens      = 0;
+    std::uint32_t pending_requests  = 0;
+    // Prepared prompt lengths are upper bounds: no prefix lookup runs for these diagnostics.
+    std::array<std::uint32_t, 6> pending_prompt_buckets{};
+    std::array<std::uint32_t, 6> pending_known_suffix_buckets{};
+    bool decode_overlap          = false;
+    double wall_seconds          = 0.0;
+    double route_id_wait_seconds = 0.0;
+    double helper_join_seconds   = 0.0;
+};
+
+struct ServingLatency {
+    double decode_round_median_seconds     = 0.0;
+    double decode_round_p99_seconds        = 0.0;
+    double committed_token_gap_p99_seconds = 0.0;
+};
+
+enum class PrefillChunkUpdate : std::uint8_t { Applied, InvalidSize, Unsupported };
+
 struct GenerationTimings {
     double prepare_seconds     = 0.0;
     double first_token_seconds = 0.0;
@@ -828,6 +987,11 @@ struct GenerationTimings {
     // A cache-restore fallback that requeues adds the later pending interval and
     // does not include copy-hold.
     double queued_seconds = 0.0;
+    QueueWaitSeconds queue_wait;
+    std::uint32_t prefill_steps          = 0;
+    double admission_setup_seconds       = 0.0;
+    double resident_prefix_setup_seconds = 0.0;
+    double first_token_setup_seconds     = 0.0;
     // Wall spent inside copy-hold (victim spill and RAM/disk restore), including
     // resumes, until prefill or the first decode unit starts. 0 if the request
     // never entered copy-hold. This is blocked wall, not CUDA copy elapsed.
@@ -879,6 +1043,16 @@ struct GenerationRecoveryStats {
     // True exclusion count for the request. RecoveryEvent CycleExclusion lines are
     // powers-of-two samples and are not this total.
     std::uint32_t cycle_exclusions = 0;
+    // Loops cut from reasoning, those that closed it instead, and looping tool calls that were
+    // drawn again. None of them consumes an attempt.
+    std::uint32_t reasoning_loop_cuts   = 0;
+    std::uint32_t reasoning_loop_closes = 0;
+    std::uint32_t tool_loop_redraws     = 0;
+
+    [[nodiscard]] std::uint32_t loop_cuts() const noexcept {
+        return reasoning_loop_cuts + reasoning_loop_closes + tool_loop_redraws;
+    }
+
     // Corroborated reasoning replay omitted from answer publication; tokens remain in usage/KV.
     std::uint32_t framing_repairs          = 0;
     std::uint32_t discarded_content_tokens = 0;
@@ -1104,6 +1278,21 @@ struct RoutedExpertLookups {
     std::uint64_t mapped_reads = 0; // a host record read in place through its mapped address
 };
 
+// Queue stops on one helper since startup, by trigger. These are lower bounds because the
+// driver can drop events. One stop can be reported on more than one helper.
+struct HelperQueueEvictions {
+    // The kernel invalidated host pages of a range that a helper maps through a registration, as
+    // when it unmaps or moves one. This count stays constant while the host leaves that memory in
+    // place.
+    std::uint64_t userptr = 0;
+    // Every other trigger: a move of device memory, GPU suspend, checkpointing, shared virtual
+    // memory migration.
+    std::uint64_t other = 0;
+};
+
+// Indexed by startup flag order; absent entries have no reported counts.
+using HelperQueueEvictionStats = std::array<std::optional<HelperQueueEvictions>, 2>;
+
 // The routed-expert residency of a target whose expert records live in a VRAM cache over pinned
 // host memory and the artifact (mistral5-nano). Counters are cumulative since startup; slot counts
 // are current.
@@ -1124,11 +1313,16 @@ struct RoutedExpertStats {
     std::uint32_t spare_slots = 0;
     std::uint32_t host_slots  = 0;
     std::uint32_t copy_slots  = 0;
+    HelperQueueEvictionStats helper_queue_evictions{};
+    // Settled decode/verification rounds that issued a concurrent helper receive (Nano only).
+    std::uint64_t concurrent_receive_rounds = 0;
 };
 
 struct RuntimeStats {
     // Actual prompt tokens evaluated by prefill; resident prefix hits are excluded.
     std::uint64_t computed_prefill_tokens = 0;
+    // Completed prefill observations discarded because the serving handoff was full.
+    std::uint64_t prefill_step_records_dropped = 0;
     // Tokens committed by decode rounds; the first token emitted by prefill is excluded.
     std::uint64_t committed_decode_tokens = 0;
     // Decode batch executions and the sum of their batch sizes.

@@ -50,9 +50,10 @@ A later request cannot enable a capability omitted at startup.
 
 | Method and path | Behavior |
 |---|---|
-| `GET /health` | inference availability: HTTP 200 when available, HTTP 503 after worker failure or during shutdown |
+| `GET /health` | inference availability: HTTP 200 when available, HTTP 503 after worker failure or during shutdown. After a failure it can neither report nor unwind from, the server exits with status 70 instead (see [expert-helper startup](#experimental-expert-helper-startup)) |
 | `GET /metrics` | Prometheus text exposition 0.0.4 |
 | `GET /metrics.json` | the same snapshot as JSON |
+| `POST /internal/prefill-chunk` | opt-in administration of the effective Mistral 5 Nano prefill chunk |
 | `GET /v1/models` | configured OpenAI model alias |
 | `GET /v1/models/{id}` | lookup of the configured alias |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
@@ -135,6 +136,21 @@ formats enforce every admitted schema assertion regardless of this flag. The Mis
 (mistral5-nano) follows mistral-common: it always carries the schema in its `[MODEL_SETTINGS]`
 block, enforces it only with `strict: true`, and otherwise, as for `json_object`, enforces a JSON
 object or array.
+
+`--default-json-schema-strict` changes what an omitted `strict` means for the Mistral v15 format, for clients that rely on
+the exact schema but cannot send the field. It is off by default:
+
+- A `json_schema` format of Chat Completions or Responses whose `strict` is absent or null is enforced as with
+  `strict: true`. An explicit `false` stays false. `json_object` and tool schemas are unaffected.
+- The prompt stays the same, because the settings block carries the schema either way.
+- The schema must then lie in the supported subset below. A schema with another assertion, such as `format`, `pattern`, or
+  `oneOf`, returns HTTP 400 `invalid_output_constraint`, although it would be accepted without the option.
+- `request_start` records `json_schema_strict_defaulted: true` for such a request, and `server_start` records
+  `default_json_schema_strict`. A Response echoes the format as the client sent it.
+
+Startup fails for a model that always enforces the schema, where the option would change nothing. With
+[`--thinking-off-budget`](#disabled-thinking-on-a-model-that-always-thinks), the hidden reasoning comes before the
+constrained answer and does not count against the request's output limit.
 
 The shared JSON triggers match the official
 [llama.cpp grammar guide](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md),
@@ -251,8 +267,8 @@ but no registered template exposes it.
 
 The Mistral v15 format (mistral5-nano) accepts function tools (see the Mistral notes under
 function tools below) and the JSON `response_format` modes (see constrained output above); a
-`structured_outputs` grammar returns `invalid_output_constraint`. Clean retries (generation
-recovery) are off for it.
+`structured_outputs` grammar returns `invalid_output_constraint`. Its loop recovery cuts a loop and
+continues the same attempt instead of retrying it (see loop cuts under function tools below).
 
 `preserve_thinking` controls whether reasoning from closed assistant turns remains in later
 prompts. It defaults to the server setting, which is off unless `--preserve-thinking` is used. If
@@ -691,6 +707,49 @@ completion usage. Both recovery causes share the same maximum of two retries. Re
 with media, raw output, disabled thinking, or non-p-less sampling do not use reasoning retries.
 Temperature-zero generation does not trigger the reasoning detector.
 
+The Mistral v15 format (mistral5-nano) has no clean retry: a generation follows a user message or
+a tool result there, so no engine notice can stand before a retry. It keeps the token exclusion
+for reasoning cycles, and cuts loops instead, continuing the same attempt from before the loop.
+A cut adds no notice and uses no retry. Token IDs compare literally, so counting is not a loop.
+
+- **Short loop in reasoning:** a unit of one to eight tokens that repeats for 128 tokens. NInfer
+  keeps the reasoning up to the start of the second copy and continues from there, with the token
+  that would start the next copy excluded for one sample. Reasoning is withheld from the stream
+  after eight repeated tokens and released if the repetition ends by itself, so a cut loop leaves
+  at most its first few copies in the published reasoning. After three such cuts in a request, the
+  next loop closes the reasoning at the same point, and the model answers from it.
+- **Data in reasoning:** if the unit is data, it is a loop only after 512 repeated tokens, because
+  zero tables, dumps, padding and rulers repeat legitimately. A unit is data if it holds a digit, if
+  it holds no letter at all, or if every word in it is a group of hex letters of even length and
+  the unit is either all uppercase (`FF`, `CDCD`, `DEADBEEF`) or made of two-letter bytes (`ff ff`).
+  The prefix `0x` holds a digit, and the `x` of an escape such as `\xFF` is not part of the group.
+  Lowercase words of hex letters such as `add`, `dead` or `face` stay words. Such loops are cut up
+  to three times, counted apart from the others, and then run on; they do not close the reasoning.
+  The rule for long loops still applies to them.
+- **Long loop in reasoning:** the 256-token rule above. The model's context keeps the reasoning up
+  to the second copy of the passage, the reasoning is closed, and the model answers. The reasoning
+  already streamed stays visible.
+- **Loop in tool arguments:** a unit of one to four tokens that repeats for 512 tokens inside a
+  call. The unpublished calls are discarded and drawn again from the first call's opener, once per
+  request; text and reasoning before them stay. NInfer does not judge the data: legitimate
+  repetition, such as a table of zeros or padding, is written again by the second draw, which then
+  runs untouched. The call is not drawn again when less output budget remains than it has used, or
+  at temperature 0, where the second draw would be the same.
+
+After a loop closed the reasoning the turn cannot end before some answer text or a call.
+
+A loop closes the reasoning at most once per request. If the model opens it again and loops, a
+short loop runs on and a long one fails the request with `generation_recovery_exhausted`. Repeated
+answer text fails the request as for every other model. A request with a reasoning-token budget
+leaves a long loop to the budget.
+
+Each cut advances the request's sampling seed by one, so the continuation does not repeat the
+random draws of the loop; a request with a fixed seed stays reproducible. The continuation resumes at the turn checkpoint and prefills only the
+kept tokens. Dropped tokens stay charged to the output and reasoning budgets and to usage. Without
+a checkpoint (a disposable turn, or disabled prefix reuse) the prompt is prefilled again if it and
+the kept tokens are at most 16,384 tokens; otherwise a short loop runs on and a long one fails.
+Cuts apply with every sampler. A loop in the last round before a stop or limit is left alone.
+
 Explicit caller string/token stops and cancellation terminate without a recovery retry.
 A natural model end-of-turn can still expose a confirmed duplicate call and trigger recovery.
 
@@ -699,7 +758,8 @@ If a confirmed repeat cannot be recovered within those bounds, the request fails
 the protocol's stream error after headers). The engine remains available. When recovery
 occurs, vendor usage at `prompt_tokens_details.ninfer.recovery` reports attempts,
 discarded calls, `discarded_reasoning_tokens` (omitted internally, not retracted), additional
-prefill tokens/samples, and preparation/prefill milliseconds.
+prefill tokens/samples, and preparation/prefill milliseconds. `loops` appears there when a loop was
+cut and counts `reasoning_cuts`, `reasoning_closes` and `tool_redraws`.
 Completion usage includes tokens spent on discarded attempts; original prompt usage is
 unchanged. Raw output does not use internal recovery.
 
@@ -719,8 +779,12 @@ that object reports discarded-generation retries, whereas cycle exclusions are l
 The server emits live `[req N] recovery` console records for streaming and non-streaming
 requests on all three HTTP surfaces. `retry_triggered` identifies `repeated_reasoning` or
 `duplicate_tool_call`; `retry_started` marks the retry prefill, and
-`retry_prefill_complete` marks its completion. `exhausted` is a warning before the request
-error. `finished` reports the terminal outcome (including cancellation or output limits),
+`retry_prefill_complete` marks its completion. `loop_cut` marks a cut loop with cause
+`reasoning_loop`, `reasoning_data_loop`, `reasoning_loop_closed`, `repeated_reasoning_closed` (a long loop) or
+`tool_argument_loop`, and `loop_kept` a short loop that runs on. For a short loop both carry its
+first repeated token as a one-based position in the attempt (`loop_position`), its period, the
+repeated tokens when it was proved, and the attempt's kept tokens. `exhausted` is a warning before
+the request error. `finished` reports the terminal outcome (including cancellation or output limits),
 not a claim that the task succeeded. Records include started attempt count,
 cumulative discarded reasoning/tool counts, generated tokens and remaining output budget.
 `cycle_exclusion` means one root-token exclusion was armed for sampling, not that a retry
@@ -731,8 +795,10 @@ enter HTTP model-output chunks. Tool grammar is continuously enforced rather tha
 recovery trigger; its normal operation does not emit recovery events.
 
 With `--kv-ram-system-prompts N`, the RAM cache can retain N distinct rendered system prefixes even
-when the first user message differs. The feature defaults to zero/off and shares
-`--kv-ram-capacity`; it does not enable disk caching. `/metrics.json` exposes
+when the first user message differs. On Mistral 5 Nano, the prefix includes the leading system
+messages and their immediately following tool list, if present. It ends before model settings and
+the first user message; tools alone do not create a checkpoint. The feature defaults to zero/off
+and shares `--kv-ram-capacity`; it does not enable disk caching. `/metrics.json` exposes
 `kv_ram.system_prompts` with `limit`, `entries`, `used_bytes`, `restores`, and `evictions`.
 Prometheus exposes the corresponding `ninfer_kv_ram_system_prompt_limit`, `_entries`, `_used_bytes`,
 `_restores_total`, and `_evictions_total` series. The per-request completion log includes
@@ -913,6 +979,23 @@ curl http://127.0.0.1:8080/v1/messages/count_tokens \
   }'
 ```
 
+### Disabled thinking on a model that always thinks
+
+The Mistral v15 format (mistral5-nano) cannot disable thinking, so a request that disables it returns HTTP 400. With
+`--thinking-off-budget N`, every spelling of disabled thinking (`enable_thinking: false`, `reasoning_effort: "none"`,
+Responses `reasoning.effort: "none"`, Anthropic `thinking.type: "disabled"`) instead runs at effort `low`:
+
+- The reasoning is capped at `N` tokens. At the cap the server forces the native close.
+- The reply carries no reasoning: no `reasoning_content`, `thinking` block or reasoning Item, also when streaming. Usage
+  still counts it in the completion tokens and in `reasoning_tokens`.
+- The output limit becomes the request's limit plus `N + 2` tokens (the cap and the two framing tokens), so the reasoning
+  cannot shorten the answer. An answer that needs less reasoning may exceed the request's own limit by what is left.
+- `request_start` records `thinking_off_replaced: true` and `output_token_allowance`. `requested_output_tokens` remains the
+  client's limit, and `enable_thinking` and `thinking_token_budget` give the values in effect.
+
+Contradictory controls and an explicit reasoning cap with disabled thinking still return HTTP 400. Startup fails for a
+model that can disable thinking.
+
 ### Per-request reasoning limit
 
 A positive uint32 cap is accepted through Chat Completions `thinking_token_budget`, Responses `ninfer.thinking_token_budget`, or Anthropic Messages `thinking.budget_tokens`. `ninfer-serve --default-thinking-token-budget N|off` sets the cap inherited when that exact request field is omitted; the built-in default is `off` (unlimited). Explicit null disables the server cap, and an explicit positive integer overrides it. Null `ninfer` or `thinking` wrappers do not opt out. Zero, fractional, negative and overflowing values are rejected; `4294967295` is supported.
@@ -945,6 +1028,24 @@ curl http://127.0.0.1:8080/v1/models \
 
 `--cors` adds permissive browser CORS headers. It is disabled by default.
 
+### Mistral 5 Nano prefill control
+
+Set `NINFER_ADMIN_API_KEY` in the server environment to enable `POST /internal/prefill-chunk`
+(on the same listener). This internal route requires `Authorization: Bearer <admin-key>`; the
+credential must differ from the generation API key, which does not authorize this route. Keep the
+admin key private and use a trusted transport. Without the admin key configured or on another
+model, the route returns 404; a missing or incorrect credential on an enabled route returns 401.
+
+Send `{"tokens":4096}` as JSON. The value must be a positive integer multiple of 128 no greater
+than the startup `--prefill-chunk`; invalid sizes return 400. Success returns
+`{"prefill_chunk_tokens":4096}`. The next dispatched step uses the value, including for a prompt
+already in progress; an open step is unchanged. Set the original size to restore it. No workspace
+or KV reservation is resized. Admission credits remain in startup-width service units with finer
+accounting for partial dispatches. `--mixed-forward` still controls pacing; its width bound is
+checked against the startup chunk because Mistral 5 Nano does not pack prefill into decode.
+Changing the width is equivalent to changing step boundaries under the model's existing numerical
+contract; it does not promise bitwise identical output across prefill shapes or helper placement.
+
 ## Server options
 
 | Option | Meaning | Default |
@@ -957,17 +1058,24 @@ curl http://127.0.0.1:8080/v1/models \
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or automatic sizing from remaining GPU memory | `auto` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-idle-timeout SECONDS` | paged-Program identities (Flash-Next, Qwen4-35B-A3B, mistral5-nano) with a RAM tier: timeout retained idle lanes except the most recently idle lane; ordinary state migrates complete to RAM and disposable state is released; `0` disables | `30` with such an identity's RAM tier enabled; otherwise `0` |
-| `--kv-idle-headroom TOKENS` | paged-Program idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand (zero except on Flash-Next) plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
+| `--kv-idle-headroom TOKENS` | paged-Program idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand (zero except on Flash-Next) plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000`; `0` for mistral5-nano with `--expert-helper-pci`, whose cache measures its demand |
+| `--kv-idle-timeout-tool SECONDS` | paged-Program identities: the idle timeout of a lane whose last reply ended with a tool call, while the expert floor is met; requires an enabled idle timeout | `60`, or `--kv-idle-timeout` if longer, for mistral5-nano with `--expert-helper-pci`; otherwise `--kv-idle-timeout` |
+| `--kv-expert-floor TOKENS` | paged-Program identities: KV tokens (rounded up to whole extents) kept free for the expert cache; while fewer are free, every idle lane but the most recent leaves after `--kv-idle-floor-timeout`, whatever the cache's demand; `0` disables; requires an enabled idle timeout | `522240` for mistral5-nano with `--expert-helper-pci`; otherwise `0` |
+| `--kv-idle-floor-timeout SECONDS` | the idle timeout below the expert floor; at most the other two | `15`, or the shortest of the other two |
+| `--kv-idle-log PATH\|off` | paged-Program identities: appends one JSON line per event of the idle chats and of the KV pool's use, without text, client or request ids, for `tools/debug/kv_idle/analyze_idle_log.py`, which reports the pauses and replays other idle times. It is use data and stays on the host. A file of 64 MiB or more is renamed to `PATH.1` at the next start, replacing an older one, and a run that has written 64 MiB ends its log with a `stop` line that says so, so a file stays near 128 MiB at most. A named file that cannot be opened, or that another server writes, stops the start; with the default name the server warns and runs without the log | for mistral5-nano `NAME.kv-idle.jsonl` beside a request log `NAME.jsonl` when one is written; otherwise off |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
-| `--max-concurrency N` | maximum admitted requests; valid range `1..12` | `1` |
+| `--max-concurrency N` | maximum admitted requests; `1..24` on mistral5-nano, `1..12` on the Qwen models | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `300000` |
 | `--prefill-chunk N` | text-prefill chunk | `16384` for mistral5-nano; otherwise `4096` |
-| `--mixed-forward N` | prefill step width while other requests decode: the prefilling request advances at most `N` tokens per step and yields `--mixed-forward-rounds` decode rounds between steps; a multiple of `256`, at most `--prefill-chunk` and `4096`; `0` prefills the whole prompt first | `4096` |
-| `--mixed-forward-rounds N` | decode rounds between shared prefill steps | `12` |
-| `--mixed-forward-min-tokens N` | remaining uncached suffix threshold for shared pacing; smaller suffixes finish prefill-first; `0` applies the fixed cadence to every suffix and disables short-prefill interruption | `4096` |
+| `--mixed-forward N` | prefill step width while other requests decode: the prefilling request advances at most `N` tokens per step and yields `--mixed-forward-rounds` decode rounds between steps; a multiple of `256`, at most `--prefill-chunk` and `4096`. mistral5-nano, Flash-Next and Qwen4-35B-A3B keep their own step at every width: one `--prefill-chunk`, or Flash-Next's super-chunk; `0` prefills the whole prompt first | `4096` |
+| `--mixed-forward-rounds N` | decode rounds between shared prefill steps; with `--prefill-overlap`, the fewest rounds from the start of one step to the start of the next | `12` |
+| `--mixed-forward-min-tokens N` | remaining uncached suffix threshold for shared pacing; smaller suffixes finish prefill-first; `0` applies the fixed cadence to every suffix and disables short-prefill interruption; where prefill overlaps decode, `--prefill-overlap-min-tokens` replaces this pacing threshold if set, and this option decides only interruption | `4096` |
+| `--prefill-overlap on\|off\|SMS` | mistral5-nano with `--expert-helper-pci`: run shared prefill steps at the same time as decode rounds; `off` takes turns; a number limits prefill to that many SMs of the RTX 5090, also while nothing decodes. Other configurations always take turns | `on` |
+| `--prefill-overlap-min-tokens N` | with `--prefill-overlap`: remaining suffixes of at least N tokens run beside decode rounds, shorter ones run alone while decode waits | `--mixed-forward-min-tokens` |
+| `--prefill-helper-yield on\|off` | with `--prefill-overlap`: prefill makes room for decode rounds on the expert helper; results do not depend on it | `on` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--device N` | CUDA device index | `0` |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
@@ -981,7 +1089,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--spec none\|dflash\|mtp` | explicit backend override; `mtp` is mistral5-nano's MTP head and other targets reject it | DFlash2 if present; MTP for mistral5-nano; otherwise off |
 | `--draft-tokens N` | DFlash2: 27B `1..7`, Flash-Next and Qwen4-35B-A3B `0..7` (with `--adaptive-draft`, the ceiling); mistral5-nano MTP `0..3` (0 selects 3) | automatic: `7` for 27B and Qwen4-35B-A3B, ceiling `3` for Flash-Next (`7` with `--expert-helper-pci`, capped at K5 from C3) and mistral5-nano; otherwise `0` |
 | `--adaptive-draft` | Qwen3.8-27B and helper Flash-Next: pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on helper Flash-Next, whose arms are K0 up to the startup ceiling). Primary-only Flash-Next takes its FX1 table width within the ceiling, without exploration. DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four. On Qwen4-35B-A3B and Mistral 5 Nano, choose one available chain width for the live batch from estimated published tokens per second; the Engine learns during generation and periodically tests other widths | on with automatic DFlash2 or MTP; otherwise off |
-| `--qualify-draft-tokens K` | benchmark qualification only, Qwen4-35B-A3B DFlash2 or Mistral 5 Nano MTP with `--adaptive-draft`: every round of every request in the process verifies width K in 0..ceiling instead of the controller's choice, clipped to each row's room (a batch with no room runs K0), so one adaptive build measures each captured width. Requires an explicit `--spec` and `--adaptive-draft`. Not a serving control | unset |
+| `--qualify-draft-tokens K` | benchmark qualification only, Qwen4-35B-A3B DFlash2 or Mistral 5 Nano MTP with `--adaptive-draft`: every round of every request in the process verifies width K in 0..ceiling instead of the controller's choice, clipped to each row's room (a batch with no room runs K0), so one adaptive build measures each captured width. On mistral5-nano K=3 is rejected above `--max-concurrency 12` and K=2 above 16, because a round holds at most 48 packed columns. Requires an explicit `--spec` and `--adaptive-draft`. Not a serving control | unset |
 | `--dflash-verify-width N` | 27B only: pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | 27B optimized proposal head; unsupported on Flash-Next | on with automatic 27B DFlash2; otherwise off |
@@ -992,14 +1100,23 @@ curl http://127.0.0.1:8080/v1/models \
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--ngram-table PATH` | Qwen4-family identities (qwen3.8-flash-next and qwen4-35b-a3b) only, and required by them: the target's 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | Qwen4-family identities only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value Flash-Next's real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. On qwen4-35b-a3b a 4 GiB tier shortened prose decode rounds by 5–6% at 8–12 concurrent requests and code or single-request rounds by at most 1%. Other targets reject it | `off` |
-| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM for the routed-expert records its VRAM slots do not hold, read through mapped memory; the rest are read from the artifact on demand ([CLI](cli.md#context-and-memory)). Other targets reject it | `all` |
-| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
+| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM for the routed-expert records its VRAM slots do not hold, read through mapped memory; the rest are read from the artifact on demand ([CLI](cli.md#context-and-memory)). With `--expert-helper-pci` it sizes the shared pool of copies of helper-owned records instead (unset or `all`: 8192), and the experts at home in host RAM are pinned besides. Other targets reject it | `all` |
+| `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental gfx1201 R9700 expert helper for decode, verification and prefill: one address for Flash-Next, up to two for mistral5-nano by repeating the flag; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
+| `--expert-helper-return serial\|concurrent[:W]` | Startup-only Nano decode/verification FP32 return qualification. Explicit selection requires exactly two helpers. Concurrent receive starts at packed width W (1–48, default 33), independently of dispatch | `serial` (omitted) |
+| `--expert-helper-dispatch serial\|paired` | Startup-only Nano decode/verification dispatch qualification. Explicit selection requires exactly two helpers and has no effect on prefill | `serial` (omitted) |
+| `--routed-prepare host\|published` | Startup-only Nano decode, verification and MTP preparation. Published requires a helper backend, no host homes and primary-resident enabled MTP experts | `host` (omitted) |
+| `--expert-counts PATH` | mistral5-nano with `--expert-helper-pci` only: a local file with one decode count per routed expert, and nothing about any request. The server reads it to place the experts, adds its own counts every five minutes while idle and at shutdown, and the next start uses them. Each layer keeps the weight of at most a million columns, so old use fades. A missing file starts from the compiled counts; a file that is not this model's counts file is ignored with a warning and never written | unset |
+| `--expert-mirrors ram\|any` | mistral5-nano with `--expert-helper-pci` only: which helper-owned experts can also have a copy in the RTX 5090's expert cache: those that `--expert-ram-capacity` holds in host RAM, or any, read back from their owning helpers in the background. `any` pins about 27 MB more host RAM per helper and works with a small `--expert-ram-capacity` | `ram` |
+| `--output-head bf16\|mxfp8-rescore` | mistral5-nano with `--spec mtp` only: the logits of speculative rounds. `mxfp8-rescore` computes them with an 8-bit copy of the output head, made at startup, and computes the best ones of every position (at most 192, and as many of the allowed tokens under a token mask) again with the BF16 head. Rounds of more than 45 columns, prompts and scoring keep the BF16 head. The copy takes 792 MiB of device memory, which would otherwise hold 249 routed experts | `bf16` |
+| `--expert-counts-history PATH` | mistral5-nano with `--expert-helper-pci` only: appends the expert use of every ten minutes with decode rounds as one JSON line, from which a default placement can be made ([Expert counts history](#expert-counts-history)). Not the file of `--expert-counts` | unset |
 | `--expert-route-profile PATH` | Qwen4 family only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH`; Qwen4-35B-A3B records them only while this is set, with one extra launch per layer per round | unset |
 | `--speculation-log PATH` | appends numeric lane, batch and request statistics for Qwen4-family DFlash2 or Mistral 5 Nano MTP as JSONL | unset |
 | `--qsa-select-budget 512\|1024\|2048` | Qwen4-family identities only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | Qwen4-family identities only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale (with the Flash-Next helper, on both cards, sending the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--default-thinking-token-budget N\|off` | cap inherited by thinking requests that omit their reasoning budget | `off` |
+| `--thinking-off-budget N` | mistral5-nano only: run requests with thinking disabled at effort `low`, capped at `N` hidden reasoning tokens that are added to the output limit | reject such requests |
+| `--default-json-schema-strict` | mistral5-nano only: enforce a `json_schema` response format whose `strict` is absent or null | enforce only a JSON object or array |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
 | `--system-prepend TEXT` | prepend TEXT to the leading system/developer instruction on every request; inserts a system turn if none exists | off |
 | `--cors` | permissive browser CORS headers | off |
@@ -1124,6 +1241,46 @@ Each cell's `round_timing_ms` gives the mean `timing` fields per executed K (`-s
 pipelined rounds).
 Both diagnostics are available with the same flags in the CLI.
 
+### Expert counts history
+
+The `--expert-counts` file caps the weight of each layer at a million columns so recent routes
+have more influence on the next startup. `--expert-counts-history PATH` (mistral5-nano with
+`--expert-helper-pci`) records each interval separately so users can choose and weight intervals:
+
+```sh
+history=tools/debug/mistral5_nano/expert_counts_history.py
+python3 -I "$history" list example-experts.jsonl
+# Example: give intervals 0 and 2 a combined weight of 2, and interval 1 a weight of 1.
+python3 -I "$history" combine example-experts.jsonl --group 2:0,2 --group 1:1 \
+  --output example-default.counts
+```
+
+`combine` creates a new file for `--expert-counts` and never replaces one. By default it stands for
+a million columns, ten times the weight of the compiled counts. The server goes on adding its own
+traffic to the file it is given, so keep the original and start from a copy whenever the chosen
+default shall apply again. Do not replace the file of a running server: its next save overwrites it.
+
+A record covers about ten minutes, also under load, and the last one ends at shutdown. It holds the
+start and end (Unix seconds) and per trunk expert the unscaled decode and verification counts
+(rejected drafts included): the columns routed to it, and the rounds that used it at all, which is
+closer to what an expert costs. Both are apart for rounds of 1-2, 3-6, 7-11, 12-16 and 17-24
+decoding requests, with the number of rounds and columns of each. Draft steps have the same two counts for
+the draft head, and prefill has its routed columns. No text, token, client or request id is written.
+An interval without decode rounds writes nothing; prefill in it joins the next record. A crash loses
+at most the interval in progress. `combine` adds the five kinds of rounds up and weighs the experts
+by columns, or with `--by uses` by rounds.
+
+File size depends on how many width bands each interval contains. The file is never shortened;
+stop the server before moving it. Count histories describe routing activity and should not be
+published if they were recorded from live requests.
+
+The counts are taken between two rounds and written by a thread of their own. If the file cannot be
+opened or written, for example on a full disk, the server warns once and goes on; it loses the
+interval, tries again with the next one, and `list` skips a record that was cut short. The file must
+be a regular one, not a symbolic link, with one server at a time; any other kind of file is left
+alone. New files are created with mode `0600` and belong to the server's user, which is root in a
+container by default, so another user needs the right to read them before `list` and `combine`.
+
 ### Scheduling and cache options
 
 Mixed prefill defaults to `--mixed-forward 4096 --mixed-forward-rounds 12
@@ -1137,6 +1294,23 @@ With DFlash, eligible shared steps run alongside target verification; initial ad
 prefill remains separate. Other backends yield separate decode rounds between shared steps.
 The cadence is not a fixed fraction of GPU time or accepted tokens. These are startup
 options, not per-request API fields. Concurrency and speculation remain independent options.
+
+mistral5-nano with an expert helper runs a shared prefill step and decode rounds at the same time
+(`--prefill-overlap`). The step has streams of its own below the rounds' priority, and rounds
+continue until it ends. Its results are those of the same step alone. `--mixed-forward-rounds` is
+then a minimum: a step that ran beside fewer rounds is followed by the missing ones before the next
+step starts, and `1` leaves no pause between steps. One prompt is prefilled at a time; others wait
+in the queue, and a short one may still go first between two steps of a long one. A finished
+prompt's first token is published by the round boundary after its last step ends, before another
+step starts. Suffixes below `--prefill-overlap-min-tokens` still finish prefill-first: that gives
+their own request the earliest first token and stops decode meanwhile. One decode round follows each
+of them, so several that arrive together do not stop decode for all their time. A request that may
+interrupt a long prompt (below `--mixed-forward-min-tokens`) follows the same rule. `--mixed-forward
+0` or `--max-concurrency 1` turns the overlap off. A cancelled prompt leaves at the end of its step,
+and a request that grows its KV window by more pages than are free waits for that end with all
+rounds, so a narrower `--prefill-chunk` shortens both. The second workspace takes GPU memory from
+the expert cache. The server sets `CUDA_DEVICE_MAX_CONNECTIONS=32` for this configuration unless the
+environment has a value.
 
 At a completed chunk boundary, an eligible queued text suffix below the threshold may run
 before a large owner continues, provided a spare lane and all required resources already fit.
@@ -1223,30 +1397,67 @@ Run `./build/apps/ninfer-serve --help` for the exact option contract.
 
 ### Experimental expert-helper startup
 
-For Flash-Next only, add `--expert-helper-pci 0000:13:00.0` to the usual server command in an
-[opt-in dual-card build](maintainer/code-quality.md#opt-in-dual-card-development-container).
-The address must be a complete hexadecimal domain:bus:device.function (device 00–1f, function
-0–7); it is normalized to lowercase. Empty/malformed addresses, a different model identity or
-an OFF build are rejected. There is no request JSON field or per-request toggle; OpenAI and
-Anthropic schemas are unchanged. Omitting the flag keeps the ordinary CUDA path. The server environment needs
-`ROCR_VISIBLE_DEVICES=<R9700 ROCm UUID>` and `HIP_VISIBLE_DEVICES=0`: HIP also honors
-`CUDA_VISIBLE_DEVICES` as its device filter, which hides the R9700 when it selects the NVIDIA
-primary (see [CLI](cli.md#experimental-flash-next-expert-helper)). `--expert-residency adaptive`
-and its `--expert-residency-*` parameters (see [CLI](cli.md)) move records between the cards and
-host RAM while serving; the default `static` keeps the startup placement.
+Add `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` in a build configured with
+`NINFER_ENABLE_HIP_EXPERT_HELPER=ON`. Flash-Next accepts one address; mistral5-nano accepts a
+second distinct address via a second flag. Addresses are normalized to lowercase; malformed or
+unsupported lists are rejected at startup. There is no request JSON field or per-request toggle;
+OpenAI and Anthropic schemas are unchanged. Omit the flag for the CUDA-only path. Set ROCm UUID
+visibility and the HIP device filter as described in the [CLI](cli.md#experimental-expert-helper).
+`--expert-residency adaptive` and its `--expert-residency-*` parameters are Flash-Next only.
 
-One gfx1201 R9700 holds an immutable, compiled-profile-selected subset of routed experts for
+For Flash-Next, one gfx1201 R9700 holds an immutable, compiled-profile-selected subset of routed experts for
 packed decode/verification. One RTX 5090 remains primary; prefill, shared experts, routing,
 n-gram state and drafting stay local. Upload checksum and startup nonce validation precede
 readiness. Missing/unsupported devices or failed initialization/exchange fail startup, never
-silently fall back. A failed helper round is drained and cannot publish output or cache state.
-This adds 192 MiB of transient startup read slots and up to about 34 MiB of pinned exchange storage,
-not another host copy of the expert arena. Startup logs and Engine memory summaries separate
+silently fall back. A failed helper round is drained and cannot publish output or cache state:
+the Engine fails every request, `/health` answers 503, and the server keeps running until it is
+stopped. A helper round that cannot even be joined is different, because the Engine's thread is
+then blocked in the helper's runtime for good: the server logs
+`unrecoverable failure, exiting with status 70: <cause>` and exits at once with status 70, without
+saving chats that no cache tier holds yet, so that a supervisor restarts it.
+
+The round watchdog, on both targets, is armed before final publication. It can abort at the round
+deadline (120 seconds for decode or verification, 300 for prefill) and exits if the joins remain
+blocked for 30 seconds after the abort or the start of joining, whichever is later.
+
+On mistral5-nano the helper banks divide the trunk MoE work in decode, verification and prefill.
+With exactly two helpers, `--expert-helper-dispatch paired` qualifies an alternate decode and
+verification send path. Independently, `--expert-helper-return concurrent[:W]` qualifies one
+concurrent receive launch at or above packed width W, including verification padding. Both
+settings default to `serial`. FP32 addition order, prefill and failure handling are unchanged. The [expert uses console report](cli.md#experimental-expert-helper) is available in
+both modes. With `--routed-prepare published`, the CUDA draft submission phase is also watched
+before mailbox begin, without attributing work to a helper before its mailbox opens. Each card
+has its own mailbox and round watchdog. A separate host-only stall watch covers the
+whole helper set for each traffic kind. While helper-dependent host work is outstanding, 15 seconds
+without progress anywhere in that set is fatal. A response from any helper or a completed watched
+wait extends the bound. The watch stays armed after the last response through the final joins.
+The message names the stalled phase, the time since the last observed progress and the indices
+(zero-based in flag order) of helpers whose HIP work was still outstanding. If a host exception abandons a round, the watch disarms without
+waiting on the devices. The Engine fails requests and `/health` answers 503 without a stall exit.
+After a host-side failure, the process may still exit with status 70 if a card stream also stops
+retiring during cleanup.
+The 15-second watch does not cover startup waits such as bank upload or mirror warm-up, or shutdown
+waits. The service restarts a server that never becomes ready, and stopping has its own timeout.
+
+The KFD detector applies while the round watch is armed (before final publication and outside
+abort grace) and while the Engine is idle. For each selected helper, it exits if a kernel `SUSPEND` leaves that card's queues
+stopped for 10 seconds without progress. The first fatal detector to fire determines the exit
+message. The server writes it to stderr before exiting, so a blocked stderr can delay exit; the CLI
+uses the default abort handler rather than the server's status-70 handler. The reset of any AMD GPU
+of the host can suspend the queues; the cause then reads
+`the kernel suspended the helper's queues and never restored them: an AMD GPU on this host was
+reset or suspended`. Any other stop of the queues ends nothing by itself: the log notes one that
+lasted a second or more when it ends
+(`expert helper <pci>: the kernel stopped the helper's queues for 3.2 s (trigger userptr)`), and
+once one that still lasts after 10 seconds (`… has kept the helper's queues stopped for …`).
+Nano streams banks in order, reusing the startup upload memory budget (192 MiB of transient
+read slots). Persistent mailbox and optional mirror-read staging are per helper; the optional
+host pool of expert copies is shared across banks. Startup logs and Engine memory summaries separate
 helper VRAM from primary fixed/KV-lendable cache and CUDA panels (included in workspace).
 
 The FP32 partial join changes reduction association, not represented weights; cross-mode output
 need not be bitwise identical. Which experts run on the primary in decode and verification also
-follows the mirrors that earlier traffic placed, so with the helper a repeated greedy request can
+follows the mirrors that earlier traffic placed, so with helpers a repeated greedy request can
 differ from its earlier run. Helper-enabled inference, Engine lifecycle, protocol smoke and performance qualification
 remain pending. CUDA-only performance results do not qualify this
 experimental option. `--expert-route-profile` remains output-only; no runtime placement JSON
@@ -1286,6 +1497,13 @@ reports `vram` (including the `vram_spare` slots that promotions and prefill sta
 `host`, and `copy` (slots in KV extents the pool currently lends, which fall as requests take
 extents back); `ninfer_routed_expert_records` and `ninfer_routed_expert_record_bytes` size the
 model's records.
+`ninfer_expert_helper_queue_evictions_total{helper,trigger}` counts queue stops since startup
+for each Nano helper whose driver reports them. `helper` is the zero-based startup flag index;
+`trigger` is `userptr` or `other`. In `/metrics.json`, `routed_experts.helper_queue_evictions`
+is an array of `{helper,userptr,other}` objects, empty if unavailable. Only this process's stops
+are counted. A driver can report the same stop on multiple cards, so do not sum these counters to
+obtain a process-wide count. See [expert-helper startup](#experimental-expert-helper-startup) for
+failure behavior.
 
 ```bash
 curl -s http://127.0.0.1:8080/metrics | head
@@ -1349,8 +1567,8 @@ counts 32 to 262144, decode rate 5 to 1000 tok/s, prefill rate 250 to 30000 tok/
 ## Structured request log
 
 `--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE`
-in append mode and flushes every event, so successive model or speculative blocks may share one campaign
-file. The parent directory must already exist. Failure to open the file aborts startup; the log path
+in append mode and flushes request events and batches of prefill steps, so successive model or
+speculative blocks may share one campaign file. The parent directory must already exist. Failure to open the file aborts startup; the log path
 is also rejected if it resolves to the model artifact.
 
 ```bash
@@ -1358,7 +1576,7 @@ is also rejected if it resolves to the model artifact.
   --request-log-jsonl profiles/bench/run/server.requests.jsonl
 ```
 
-Every line is one `ninfer_serve_request_log` schema-v24 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-v28 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance.
 
@@ -1371,12 +1589,15 @@ that server instance.
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `reuse_source` (`none` / `vram_resident` / `host_ram` / `host_disk`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), this request's phase clocks, `recovery` (including `cycle_exclusions`), complete speculative-decoding counters, `tool_call_count`, and `ignored_qwen_tool_call_names` (empty unless a tools-off completion contained parseable Qwen `<tool_call>` markup). Process KV occupancy and lifetime counters are not on this event |
 | `recovery` | one line per published engine recovery event: `request.id`, `kind`, raw `cause` (including exhausted detail), attempts, cycle exclusions, discarded tool calls and reasoning tokens, generated tokens, remaining tokens |
 | `request_error` | the resolved request configuration and generation error message |
-| `throughput` | interval token deltas and rates, scheduler occupancy including GPU KV pages and absolute `kv_cache_fallbacks`, interval `timings_seconds` for RAM/disk copy and disk `kv_disk_h2d`, decode-round batch statistics, and for a target with a routed-expert residency `routed_experts`: the interval's decode and prefill lookups by outcome, decode evictions and artifact reads, with the current copy slots |
+| `prefill_step` | one settled Mistral 5 Nano dispatch with prompt work: request ID, lane, appended tokens, context at its end, effective chunk, decode overlap, pending queue size and histograms, and host timings |
+| `throughput` | interval token deltas and rates, scheduler occupancy including GPU KV pages and absolute `kv_cache_fallbacks`, interval `timings_seconds` for RAM/disk copy and disk `kv_disk_h2d`, decode-round batch statistics, and for a target with a routed-expert residency `routed_experts`: the interval's decode and prefill lookups by outcome, decode evictions and artifact reads, with the current copy slots and `helper_queue_evictions`: the interval's queue stops, an array of `{helper,userptr,other}` objects |
 
 `request_done.timings_seconds` contains `prepare`, `prepare_cpu`, `media_wait`, `media_fetch`,
 `queued`, `copy_hold`, `ttft`, `vision`, `prefill`, `decode`, `total`, `recovery_prepare`,
 `recovery_prefill`, `kv_ram_save`, `kv_ram_load`, `kv_disk_save`, `kv_disk_load`, `kv_disk_h2d`,
-and `http_tail` as full-precision JSON numbers. Those phases need not sum to `total`: recovery
+and `http_tail` as full-precision JSON numbers. `result.prefill_steps` counts token-bearing
+prefill dispatches (a fully reused prompt can sample without one). Those phases need not sum to
+`total`: recovery
 re-prefill, copy CUDA time, and copy-hold wall overlap, and `http_tail` is handler time minus
 engine end-to-end. `prepare_cpu` is prepare minus media permit wait and media fetch. `queued` is
 pending-FIFO wall and excludes copy-hold. `copy_hold` is wall blocked on victim spill or restore
@@ -1390,6 +1611,38 @@ those two keys as interval sums. Its `speculative` object contains `backend`, `d
 `p_less_draft_temperature` (the DFlash2 draft temperature of the request's last p-less chain round,
 calibrated or pinned; `0` when it ran none), and `rounds_per_draft`. Rates can be
 derived downstream from raw token counts and seconds instead of rounded stderr strings.
+
+For Mistral 5 Nano, `queue_prefill_owner`, `queue_no_free_lane`, `queue_kv_admission`, and
+`queue_other` partition `queued`. These are scheduler-boundary estimates of the ingress gate,
+not independent counterfactuals for each request. Prefill ownership takes precedence over full
+lanes; a failed KV admission or pressure gate with a free lane is charged to KV until another
+scheduler gate takes over or admission proceeds. Other time includes planning and scheduling not
+attributed to a specific gate. Requeues contribute additional waiting; copy holds and live KV
+suspension are not ingress wait. Other targets report the queue total under `queue_other`.
+`admission_setup` measures host admission setup after dequeue and lane initialization, excluding
+prefix setup; `resident_prefix_setup` measures host submission of a resident fork or install of
+reused lane state. A fork's submission is also inside `copy_hold`. RAM and SSD copy timings are
+unchanged. `first_token_setup` measures finalization and sampling in the Program, including any
+existing device wait in the sampling call; it is part of prefill wall, not extra TTFT.
+
+A `prefill_step` has the dispatch-start timestamp, `request_id`, zero-based `lane`, appended
+`tokens`, `context_tokens` after the step, and `prefill_chunk_tokens` latched at the step boundary.
+A dispatch can contain internal segments when it crosses a cache checkpoint. `decode_overlap`
+means the scheduler dispatched a decode round while the prefill step was outstanding; it is not
+a GPU overlap measurement. `timings_seconds.wall` is dispatch-to-settlement wall; `route_id_wait`
+and `helper_join` sum host time in the existing route-ID waits and helper answer/stream joins,
+respectively. The latter does not measure time waiting on device streams before the host joins.
+For example, a route-ID wait can include earlier expert work that must finish before IDs are ready.
+`pending_requests` counts the ingress FIFO at dispatch, not suspended lanes. Both histograms use
+buckets below 512, 2,048, 4,096, 8,192, 16,384, and at least 16,384 tokens. `pending_prompt_tokens`
+uses prepared prompt sizes for all pending requests (upper bounds on their suffixes).
+`pending_known_suffix_tokens` counts the subset known to require cold prefill. For reuse candidates,
+the winning prefix is not known until admission, and telemetry does not probe the cache. The
+reporter polls for settled steps once per second independently of throughput reporting, so a step
+line can appear after `request_done`. If the 4,096-record handoff fills, inference continues and
+new step records are dropped. The process-lifetime count appears as `prefill_step_records_dropped`
+in throughput reports, `ninfer_prefill_step_records_dropped_total` in `/metrics`, and
+`engine.prefill_step_records_dropped` in `/metrics.json`.
 
 The JSONL file contains no generated response text and never records an API-key value; `argv`
 replaces that value with `<redacted>`. The existing stderr summaries remain available for operators
@@ -1408,11 +1661,32 @@ and do not receive request IDs.
 By default the server also reports aggregate activity every five seconds. `prefill` counts prompt
 suffix tokens actually computed during the interval, excluding prefix-cache hits; `decode` counts
 tokens finally committed by decode rounds, excluding the first token produced by prefill. For DFlash this is the accepted committed output, not draft or rejected tokens.
-`avg_decode_batch` is decode row-rounds divided by decode rounds during the same interval. A target
+`avg_decode_batch` is decode row-rounds divided by decode rounds during the same interval.
+For Mistral 5 Nano, `decode_round_p50_ms` and `decode_round_p99_ms` estimate the wall time from a
+decode dispatch through batch resolution. `committed_token_gap_p99_ms` estimates consecutive
+commit gaps within a request, including the gap from the token sampled at prefill completion;
+tokens committed together by verification have zero gaps. These are host histograms, not stream
+or client timing, and empty intervals report zero. JSONL puts these values in `timings_seconds`
+under `decode_round_p50`, `decode_round_p99`, and `committed_token_gap_p99`. The console reports
+`prefill_chunk` at the end of the interval; JSONL uses `prefill_chunk_tokens`. An interval spanning
+a change can contain steps at both widths; refer to the step records to distinguish them.
+`/metrics` exposes the current `ninfer_prefill_chunk_tokens` and the latest interval estimates as
+`ninfer_decode_round_p50_seconds`, `ninfer_decode_round_p99_seconds`, and
+`ninfer_committed_token_gap_p99_seconds`; `/metrics.json` places the corresponding fields under
+`engine`. With `--log-stats-interval-ms 0`, throughput lines are disabled, but the reporter still
+publishes metric intervals once per second.
+
+A target
 with a routed-expert residency adds `experts decode_hit=` (the interval's decode lookups served
 from VRAM or copy slots), `promoted=` and `mapped=` (its decode lookups copied in or read from host
 memory) and `file_reads=`; experts are shared by every request in a batch, so these are process
-interval values, not attributed to requests. The
+interval values, not attributed to requests. For each helper whose driver reports queue stops,
+`helper_evictions[N] userptr= other=` counts the interval's stops on that helper by trigger; work on the helpers stands still from a stop until
+the driver restores the queues. `userptr` means that the kernel invalidated host pages of a range a
+helper maps through a registration, as when it unmaps or moves one: it stays 0 while the host leaves
+that memory in place. `other` is every other trigger (a move of device memory, GPU suspend,
+checkpointing, shared virtual memory migration). Both are lower bounds, since the driver drops
+events nobody reads in time, and an interval with a stop is logged even when the server is idle. The
 `running`, `prefilling`, `decode_ready`, and `waiting` fields are the Engine scheduler snapshot at
 the end of the interval. Fully idle zero intervals are omitted. The JSONL `throughput` event keeps
 the raw token and round deltas as well as derived rates; downstream measurement should prefer those
@@ -1439,7 +1713,7 @@ handler processing; these logs alone cannot attribute such a gap to a client or 
 ## Execution behavior
 
 The server owns one resident Engine with a startup-fixed capacity of `1..12` active generation
-requests. At each decode boundary, every decode-ready request is compacted into one batch and
+requests (`1..24` on mistral5-nano). At each decode boundary, every decode-ready request is compacted into one batch and
 processed by one model traversal and, when graphs are enabled, one exact-batch CUDA Graph replay. A
 request joins that batch only after its single-request prefill finishes; when it completes or is
 cancelled, the next boundary rebuilds the batch without an empty row.

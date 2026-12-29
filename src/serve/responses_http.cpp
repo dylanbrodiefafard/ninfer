@@ -225,7 +225,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     const auto preparation_started = std::chrono::steady_clock::now();
     PreparedRequest prepared;
     try {
-        prepared = service_->prepare(request.generation, [&req] { return disconnected(req); });
+        prepared =
+            service_->prepare(request.generation, [&req] { return disconnected(req); }, req_id);
     } catch (const ApiException& exception) {
         const ApiError error = responses_error(exception.error());
         record_rejection(make_request_rejection_log_context(req_id, "openai_responses",

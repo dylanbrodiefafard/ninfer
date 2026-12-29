@@ -9406,6 +9406,18 @@ bool KVDiskCache::entry_available(std::uint64_t entry_id) const {
     return it != entries_.end() && !it->second.unavailable;
 }
 
+std::vector<std::pair<std::uint32_t, PrefixHash128>> KVDiskCache::held_prefixes() const {
+    std::lock_guard lock(mutex_);
+    std::vector<std::pair<std::uint32_t, PrefixHash128>> prefixes;
+    for (const std::uint64_t id : fifo_) {
+        const IndexEntry& record = require(id);
+        if (!record.unavailable) {
+            prefixes.emplace_back(record.meta.execution_frontier, record.meta.hash_f);
+        }
+    }
+    return prefixes;
+}
+
 DeviceSpillResult KVDiskCache::wait_device_spill(std::uint64_t ticket) {
     std::unique_lock lock(mutex_);
     const auto it = device_spills_.find(ticket);

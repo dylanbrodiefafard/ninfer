@@ -1,4 +1,5 @@
 #include "targets/mistral5/impl/runtime/expert_residency.h"
+#include "targets/mistral5/impl/runtime/expert_record_reader.h"
 
 #include "core/device.h"
 #include "core/device_copy.h"
@@ -94,8 +95,10 @@ std::int32_t ExpertResidency::SlotOrder::oldest(Skip&& skip) const {
 
 ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots,
                                  std::int32_t host_slots, MtpExecution mtp,
-                                 std::span<std::byte* const> copy_slots)
+                                 std::span<std::byte* const> copy_slots,
+                                 std::int32_t slots_per_extent)
     : reader_(file.path), records_(file.range), vram_slots_(vram_slots), host_slots_(host_slots),
+      slots_per_extent_(slots_per_extent),
       host_records_(host_pool_bytes(vram_slots, host_slots), artifact::Reader::direct_io_alignment),
       location_(static_cast<std::size_t>(kRecords)),
       vram_owner_(static_cast<std::size_t>(vram_slots), -1),
@@ -184,7 +187,7 @@ ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram
     for (std::int32_t slot = host_slots - 1; slot >= placed_host; --slot) {
         free_host_slots_.push_back(slot);
     }
-    read_records(reads, destinations);
+    read_expert_records(reader_, records_, kRecordBytes, reads, destinations);
     if (warmed > 0) {
         // The copy slots are KV pages whose startup writes (the State zeroing its storage) may
         // still be in flight on another stream.
@@ -295,6 +298,19 @@ void ExpertResidency::return_copy_slots(std::int32_t first, std::int32_t count) 
     held_copy_slots_ += count;
 }
 
+void ExpertResidency::reclaim(std::span<const std::int32_t> extents, cudaStream_t compute) {
+    for (const std::int32_t extent : extents) {
+        borrow_copy_slots(extent * slots_per_extent_, slots_per_extent_, compute);
+    }
+}
+
+void ExpertResidency::return_extents(std::span<const std::int32_t> extents,
+                                     cudaStream_t /*compute*/) {
+    for (const std::int32_t extent : extents) {
+        return_copy_slots(extent * slots_per_extent_, slots_per_extent_);
+    }
+}
+
 template <class Routed>
 ExpertResidency::Destination ExpertResidency::take_destination(Routed&& routed) {
     if (!free_copy_slots_.empty()) {
@@ -314,41 +330,6 @@ ExpertResidency::Destination ExpertResidency::take_destination(Routed&& routed) 
     spare_slots_.pop_front();
     vram_order_.remove(oldest);
     return Destination{.entry = spare, .victim = oldest};
-}
-
-void ExpertResidency::read_records(std::span<const std::int64_t> records,
-                                   std::span<std::byte* const> destinations) {
-    std::vector<artifact::StreamRange> ranges;
-    ranges.reserve(records.size());
-    for (const std::int64_t record : records) {
-        ranges.push_back(artifact::StreamRange{
-            .range =
-                artifact::FileRange{.offset = records_.offset +
-                                              static_cast<std::uint64_t>(record) * kRecordBytes,
-                                    .bytes  = kRecordBytes},
-            .unit_bytes = kRecordBytes});
-    }
-    PinnedHostBuffer slot_storage(artifact::Reader::stream_slot_bytes *
-                                      artifact::Reader::stream_slot_count,
-                                  artifact::Reader::direct_io_alignment);
-    std::vector<std::span<std::byte>> slots;
-    slots.reserve(artifact::Reader::stream_slot_count);
-    auto* const base = static_cast<std::byte*>(slot_storage.data());
-    for (std::size_t i = 0; i < artifact::Reader::stream_slot_count; ++i) {
-        slots.emplace_back(base + i * artifact::Reader::stream_slot_bytes,
-                           artifact::Reader::stream_slot_bytes);
-    }
-    // A chunk holds whole records and each range is one record, so a chunk is one record. Each
-    // worker copies on its own per-thread default stream (cudaMemcpyDefault: the destination is
-    // device or pinned host memory) and waits for the copy before its slot is read again.
-    const auto consume = [&](artifact::StreamChunk chunk, std::size_t) {
-        CUDA_CHECK(cudaMemcpyAsync(destinations[chunk.range], chunk.payload.data.data(),
-                                   chunk.payload.data.size(), cudaMemcpyDefault,
-                                   cudaStreamPerThread));
-        return artifact::Reader::Completion{
-            [] { CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread)); }};
-    };
-    static_cast<void>(reader_.stream(ranges, slots, consume));
 }
 
 void ExpertResidency::load_from_file(std::int64_t record, std::span<const bool> routed_in_call,

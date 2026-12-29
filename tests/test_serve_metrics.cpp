@@ -104,6 +104,9 @@ int main() {
     metrics.attach(options, load, {}, "id \"quoted\"\nline", "13.1", "13.1");
 
     ScrapeInputs inputs;
+    inputs.prefill_chunk_tokens                  = 2048;
+    inputs.stats.prefill_step_records_dropped    = 7;
+    inputs.latency                               = {0.125, 0.25, 0.5};
     inputs.stats.kv_ram_system_prompt_limit      = 4;
     inputs.stats.kv_ram_system_prompt_entries    = 2;
     inputs.stats.kv_ram_system_prompt_used_bytes = 2048;
@@ -125,6 +128,18 @@ int main() {
     inputs.stats.kv_disk_spill_elapsed_seconds = 12.165;
     const auto snapshot                        = metrics.snapshot(inputs);
     const std::string text                     = snapshot.prometheus_text();
+    const auto engine = nlohmann::json::parse(snapshot.json()).at("engine");
+    failures += check(contains(text, "ninfer_prefill_chunk_tokens 2048\n") &&
+                          contains(text, "ninfer_prefill_step_records_dropped_total 7\n") &&
+                          contains(text, "ninfer_decode_round_p50_seconds 0.125\n") &&
+                          contains(text, "ninfer_decode_round_p99_seconds 0.25\n") &&
+                          contains(text, "ninfer_committed_token_gap_p99_seconds 0.5\n") &&
+                          engine.at("prefill_chunk_tokens") == 2048 &&
+                          engine.at("prefill_step_records_dropped") == 7 &&
+                          engine.at("decode_round_p50_seconds") == 0.125 &&
+                          engine.at("decode_round_p99_seconds") == 0.25 &&
+                          engine.at("committed_token_gap_p99_seconds") == 0.5,
+                      "metrics lost the effective prefill chunk or latest interval latency");
     failures += check(contains(text, "ninfer_kv_execution_window_tokens 8192\n") &&
                           contains(text, "ninfer_kv_growth_blocked_requests 2\n") &&
                           contains(text, "ninfer_kv_suspended_requests 3\n") &&
@@ -239,14 +254,33 @@ int main() {
             contains(experts, "ninfer_routed_expert_record_bytes 5767168\n") &&
             contains(experts, "ninfer_routed_expert_records 14848\n") &&
             contains(experts, "ninfer_routed_expert_slots{tier=\"vram_spare\"} 128\n") &&
-            contains(experts, "ninfer_routed_expert_slots{tier=\"copy\"} 816\n"),
+            contains(experts, "ninfer_routed_expert_slots{tier=\"copy\"} 816\n") &&
+            !contains(experts, "ninfer_expert_helper_queue_evictions_total{"),
         "Prometheus lost routed-expert residency counters or slots");
     const auto experts_json = nlohmann::json::parse(residency_snapshot.json()).at("routed_experts");
     failures += check(experts_json.at("decode_lookups").at("promoted") == 50 &&
                           experts_json.at("prefill_lookups").at("vram") == 70 &&
                           experts_json.at("slots").at("host") == 10848 &&
-                          experts_json.at("file_read_seconds") == 0.25,
+                          experts_json.at("file_read_seconds") == 0.25 &&
+                          experts_json.at("helper_queue_evictions") == nlohmann::json::array(),
                       "JSON lost routed-expert residency counters or slots");
+    residency.stats.routed_experts->helper_queue_evictions = {
+        ninfer::HelperQueueEvictions{.userptr = 7, .other = 3},
+        ninfer::HelperQueueEvictions{.userptr = 2, .other = 11}};
+    const auto helper_snapshot = metrics.snapshot(residency);
+    const std::string helper   = helper_snapshot.prometheus_text();
+    const auto helper_json     = nlohmann::json::parse(helper_snapshot.json())
+                                     .at("routed_experts")
+                                     .at("helper_queue_evictions");
+    failures += check(
+        contains(
+            helper,
+            "ninfer_expert_helper_queue_evictions_total{helper=\"0\",trigger=\"userptr\"} 7\n") &&
+            contains(helper, "ninfer_expert_helper_queue_evictions_total{helper=\"1\",trigger="
+                             "\"other\"} 11\n") &&
+            helper_json == nlohmann::json::array({{{"helper", 0}, {"userptr", 7}, {"other", 3}},
+                                                  {{"helper", 1}, {"userptr", 2}, {"other", 11}}}),
+        "metrics lost the helpers' queue evictions");
 
     ServeMetrics fresh_metrics;
     const std::string fresh = fresh_metrics.snapshot({}).prometheus_text();
@@ -347,7 +381,22 @@ int main() {
     limit_event.kind  = ninfer::RecoveryEventKind::RetryTriggered;
     limit_event.cause = "reasoning_limit";
     metrics.observe_recovery_event(limit_event);
+    ninfer::RecoveryEvent loop_event;
+    loop_event.kind  = ninfer::RecoveryEventKind::LoopCut;
+    loop_event.cause = "repeated_reasoning_closed";
+    metrics.observe_recovery_event(loop_event);
+    loop_event.kind  = ninfer::RecoveryEventKind::LoopKept;
+    loop_event.cause = "tool_argument_loop";
+    metrics.observe_recovery_event(loop_event);
     const auto replay_metrics = metrics.snapshot(inputs);
+    failures += check(
+        contains(replay_metrics.prometheus_text(),
+                 "ninfer_recovery_events_total{cause=\"repeated_reasoning_closed\",kind=\"loop_"
+                 "cut\"} 1\n") &&
+            contains(replay_metrics.prometheus_text(),
+                     "ninfer_recovery_events_total{cause=\"tool_argument_loop\",kind=\"loop_"
+                     "kept\"} 1\n"),
+        "loop events lost their metric labels");
     failures += check(
         contains(
             replay_metrics.prometheus_text(),

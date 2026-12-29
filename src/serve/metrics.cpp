@@ -165,7 +165,8 @@ constexpr const char* kPrefixSources[] = {"none", "vram_resident", "host_ram", "
                                           "unknown"};
 constexpr const char* kRecoveryKinds[] = {
     "cycle_exclusion",  "retry_triggered", "retry_started", "retry_prefill_complete",
-    "replay_discarded", "finished",        "exhausted",
+    "replay_discarded", "finished",        "exhausted",     "loop_cut",
+    "loop_kept",
 };
 // Direct causes carried verbatim by recovery events.
 constexpr const char* kDirectRecoveryCauses[] = {
@@ -180,6 +181,11 @@ constexpr const char* kDirectRecoveryCauses[] = {
     "output_limit",
     "context_capacity",
     "stop",
+    "reasoning_loop",
+    "reasoning_data_loop",
+    "reasoning_loop_closed",
+    "repeated_reasoning_closed",
+    "tool_argument_loop",
 };
 constexpr const char* kRecoveryCauses[] = {
     "reasoning_limit",
@@ -188,6 +194,11 @@ constexpr const char* kRecoveryCauses[] = {
     "duplicate_tool_call",
     "repeated_content",
     "reasoning_replay",
+    "reasoning_loop",
+    "reasoning_data_loop",
+    "reasoning_loop_closed",
+    "repeated_reasoning_closed",
+    "tool_argument_loop",
 
     "cancelled",
     "tool_calls",
@@ -338,6 +349,10 @@ template <std::size_t N>
         return 5;
     case ninfer::RecoveryEventKind::Exhausted:
         return 6;
+    case ninfer::RecoveryEventKind::LoopCut:
+        return 7;
+    case ninfer::RecoveryEventKind::LoopKept:
+        return 8;
     }
     return 6;
 }
@@ -736,6 +751,19 @@ void write_routed_experts(TextWriter& w, const std::optional<ninfer::RoutedExper
             w.sample(label_text({{"tier", tier}}), std::uint64_t{slots});
         }
     }
+    w.family("ninfer_expert_helper_queue_evictions_total",
+             "Stops of the process's queues by the expert helpers' driver, by its trigger.",
+             "counter");
+    if (experts) {
+        const auto& helpers = experts->helper_queue_evictions;
+        for (std::size_t h = 0; h < helpers.size(); ++h) {
+            if (const auto& counts = helpers[h]) {
+                const std::string helper = std::to_string(h);
+                w.sample(label_text({{"helper", helper}, {"trigger", "userptr"}}), counts->userptr);
+                w.sample(label_text({{"helper", helper}, {"trigger", "other"}}), counts->other);
+            }
+        }
+    }
 }
 
 std::string render_text(const MetricsSnapshotData& data) {
@@ -749,8 +777,20 @@ std::string render_text(const MetricsSnapshotData& data) {
     w.family("ninfer_build_info", "CUDA build identity.", "gauge");
     w.sample(info_labels(startup.build_labels), std::uint64_t{1});
     w.gauge("ninfer_max_context_tokens", "Configured max context tokens.", startup.max_context);
-    w.gauge("ninfer_prefill_chunk_tokens", "Configured prefill chunk tokens.",
-            startup.prefill_chunk);
+    w.gauge("ninfer_prefill_chunk_tokens", "Current effective prefill chunk tokens.",
+            data.inputs.prefill_chunk_tokens != 0 ? data.inputs.prefill_chunk_tokens
+                                                  : startup.prefill_chunk);
+    w.counter("ninfer_prefill_step_records_dropped_total",
+              "Completed prefill step records dropped because the serving handoff was full.",
+              stats.prefill_step_records_dropped);
+    w.gauge("ninfer_decode_round_p50_seconds",
+            "Decode round median in the last reporting interval.",
+            data.inputs.latency.decode_round_median_seconds);
+    w.gauge("ninfer_decode_round_p99_seconds", "Decode round p99 in the last reporting interval.",
+            data.inputs.latency.decode_round_p99_seconds);
+    w.gauge("ninfer_committed_token_gap_p99_seconds",
+            "Per-request committed token gap p99 in the last reporting interval.",
+            data.inputs.latency.committed_token_gap_p99_seconds);
     w.gauge("ninfer_pending_timeout_seconds", "Pending FIFO timeout.",
             startup.pending_timeout_seconds);
     w.gauge("ninfer_default_max_tokens", "Default max output tokens.", startup.default_max_tokens);
@@ -1072,18 +1112,20 @@ std::string render_text(const MetricsSnapshotData& data) {
                     {"promoted", in.promotions},
                     {"mapped", in.mapped_reads}};
     };
-    return Json{{"decode_lookups", lookups(experts->decode)},
-                {"prefill_lookups", lookups(experts->prefill)},
-                {"decode_evictions", experts->decode_evictions},
-                {"file_reads", experts->file_reads},
-                {"file_read_seconds", experts->file_read_seconds},
-                {"record_bytes", experts->record_bytes},
-                {"records", experts->records},
-                {"slots",
-                 {{"vram", experts->vram_slots},
-                  {"vram_spare", experts->spare_slots},
-                  {"host", experts->host_slots},
-                  {"copy", experts->copy_slots}}}};
+    return Json{
+        {"decode_lookups", lookups(experts->decode)},
+        {"prefill_lookups", lookups(experts->prefill)},
+        {"decode_evictions", experts->decode_evictions},
+        {"file_reads", experts->file_reads},
+        {"file_read_seconds", experts->file_read_seconds},
+        {"record_bytes", experts->record_bytes},
+        {"records", experts->records},
+        {"slots",
+         {{"vram", experts->vram_slots},
+          {"vram_spare", experts->spare_slots},
+          {"host", experts->host_slots},
+          {"copy", experts->copy_slots}}},
+        {"helper_queue_evictions", helper_queue_evictions_json(experts->helper_queue_evictions)}};
 }
 
 template <const auto& Bounds>
@@ -1109,14 +1151,20 @@ Json render_json(const MetricsSnapshotData& data) {
 
     Json engine = Json::object();
     for (const auto& [key, value] : startup.engine_labels) { engine[key] = value; }
-    engine["max_context_tokens"]                  = startup.max_context;
-    engine["prefill_chunk_tokens"]                = startup.prefill_chunk;
-    engine["pending_timeout_seconds"]             = startup.pending_timeout_seconds;
-    engine["default_max_tokens"]                  = startup.default_max_tokens;
-    engine["keep_frac"]                           = optional_json(startup.keep_frac);
-    engine["xattn_tau"]                           = optional_json(startup.xattn_tau);
-    engine["xattn_min_len"]                       = optional_json(startup.xattn_min_len);
-    engine["dflash_verify_width"]                 = optional_json(startup.dflash_verify_width);
+    engine["max_context_tokens"]              = startup.max_context;
+    engine["prefill_chunk_tokens"]            = data.inputs.prefill_chunk_tokens != 0
+                                                    ? data.inputs.prefill_chunk_tokens
+                                                    : startup.prefill_chunk;
+    engine["prefill_step_records_dropped"]    = stats.prefill_step_records_dropped;
+    engine["decode_round_p50_seconds"]        = data.inputs.latency.decode_round_median_seconds;
+    engine["decode_round_p99_seconds"]        = data.inputs.latency.decode_round_p99_seconds;
+    engine["committed_token_gap_p99_seconds"] = data.inputs.latency.committed_token_gap_p99_seconds;
+    engine["pending_timeout_seconds"]         = startup.pending_timeout_seconds;
+    engine["default_max_tokens"]              = startup.default_max_tokens;
+    engine["keep_frac"]                       = optional_json(startup.keep_frac);
+    engine["xattn_tau"]                       = optional_json(startup.xattn_tau);
+    engine["xattn_min_len"]                   = optional_json(startup.xattn_min_len);
+    engine["dflash_verify_width"]             = optional_json(startup.dflash_verify_width);
     engine["speculative_configured_draft_tokens"] = startup.configured_draft_tokens;
     engine["load_seconds"]                        = startup.load_seconds;
 

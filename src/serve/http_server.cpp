@@ -13,7 +13,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,6 +42,8 @@ void handle_health(bool available, httplib::Response& response) {
 }
 
 namespace {
+
+constexpr char kPrefillChunkPath[] = "/internal/prefill-chunk";
 
 struct StreamingRequest {
     explicit StreamingRequest(PreparedRequest request) : prepared(std::move(request)) {}
@@ -125,6 +129,14 @@ routed_expert_interval(const std::optional<ninfer::RoutedExpertStats>& previous,
     interval.decode_evictions -= previous->decode_evictions;
     interval.file_reads -= previous->file_reads;
     interval.file_read_seconds -= previous->file_read_seconds;
+    for (std::size_t h = 0; h < interval.helper_queue_evictions.size(); ++h) {
+        auto& counts       = interval.helper_queue_evictions[h];
+        const auto& before = previous->helper_queue_evictions[h];
+        if (counts && before) {
+            counts->userptr -= before->userptr;
+            counts->other -= before->other;
+        }
+    }
     return interval;
 }
 
@@ -153,6 +165,7 @@ bool report_has_activity(const ThroughputReport& report, const ninfer::RuntimeSt
     return report.computed_prefill_tokens != 0 || report.committed_decode_tokens != 0 ||
            report.decode_rounds != 0 || report.scheduler.running_requests != 0 ||
            report.scheduler.waiting_requests != 0 ||
+           report.scheduler.prefill_step_records_dropped != previous.prefill_step_records_dropped ||
            report.scheduler.kv_ram_captures != previous.kv_ram_captures ||
            report.scheduler.kv_ram_restores != previous.kv_ram_restores ||
            report.scheduler.kv_ram_evictions != previous.kv_ram_evictions ||
@@ -175,7 +188,13 @@ bool report_has_activity(const ThroughputReport& report, const ninfer::RuntimeSt
            report.kv_disk_entry_count != previous.kv_disk_entry_count ||
            report.scheduler.kv_cache_fallbacks != previous.kv_cache_fallbacks ||
            report.scheduler.gpu_kv_main_entitled_pages != previous.gpu_kv_main_entitled_pages ||
-           report.scheduler.gpu_kv_spec_entitled_pages != previous.gpu_kv_spec_entitled_pages;
+           report.scheduler.gpu_kv_spec_entitled_pages != previous.gpu_kv_spec_entitled_pages ||
+           // A stop of the helpers' queues on an idle server is still worth its line.
+           (report.routed_experts &&
+            std::ranges::any_of(report.routed_experts->helper_queue_evictions,
+                                [](const auto& counts) {
+                                    return counts && (counts->userptr != 0 || counts->other != 0);
+                                }));
 }
 
 std::string_view unstreamed_content(const GenerationOutcome& outcome) {
@@ -221,6 +240,11 @@ HttpServer::HttpServer(ServeOptions options)
     : options_(std::move(options)),
       response_store_(options_.response_store_max_records, options_.response_store_max_bytes),
       request_jsonl_(options_.request_log_jsonl, options_.artifact_path) {
+    const char* admin_key = std::getenv("NINFER_ADMIN_API_KEY");
+    if (admin_key != nullptr) { admin_api_key_ = admin_key; }
+    if (!admin_api_key_.empty() && admin_api_key_ == options_.api_key) {
+        throw std::invalid_argument("admin and generation API keys must differ");
+    }
     configure_worker_pool(server_, options_);
     server_.set_payload_max_length(options_.max_request_bytes);
     register_routes();
@@ -340,6 +364,52 @@ HttpServer::recovery_callback(std::uint64_t request_id) {
     };
 }
 
+void HttpServer::handle_prefill_chunk(const httplib::Request& request,
+                                      httplib::Response& response) {
+    using Json = nlohmann::ordered_json;
+    if (admin_api_key_.empty()) {
+        response.status = 404;
+        return;
+    }
+    if (request.get_header_value("Authorization") != ("Bearer " + admin_api_key_)) {
+        response.status = 401;
+        return;
+    }
+    if (service_ == nullptr || !service_->available()) {
+        response.status = 503;
+        return;
+    }
+    const auto bad_size = [&] {
+        response.status = 400;
+        response.set_content(Json{{"error", "tokens must be a positive multiple of 128 no greater "
+                                            "than the startup prefill chunk"}}
+                                 .dump(),
+                             "application/json");
+    };
+    const auto body = Json::parse(request.body, nullptr, false);
+    if (!body.is_object() || body.size() != 1 || !body.contains("tokens") ||
+        !body.at("tokens").is_number_unsigned()) {
+        bad_size();
+        return;
+    }
+    const auto tokens = body.at("tokens").get<std::uint64_t>();
+    if (tokens > std::numeric_limits<std::uint32_t>::max()) {
+        bad_size();
+        return;
+    }
+    switch (service_->set_prefill_chunk(static_cast<std::uint32_t>(tokens))) {
+    case ninfer::PrefillChunkUpdate::Applied:
+        response.set_content(Json{{"prefill_chunk_tokens", tokens}}.dump(), "application/json");
+        return;
+    case ninfer::PrefillChunkUpdate::InvalidSize:
+        bad_size();
+        return;
+    case ninfer::PrefillChunkUpdate::Unsupported:
+        response.status = 404;
+        return;
+    }
+}
+
 void HttpServer::handle_metrics_scrape(httplib::Response& response, bool json) {
     if (service_ == nullptr) {
         response.status = 503;
@@ -347,7 +417,12 @@ void HttpServer::handle_metrics_scrape(httplib::Response& response, bool json) {
         return;
     }
     ScrapeInputs inputs;
-    inputs.stats                   = service_->runtime_stats();
+    inputs.stats                = service_->runtime_stats();
+    inputs.prefill_chunk_tokens = service_->effective_prefill_chunk();
+    {
+        std::lock_guard lock(stats_mutex_);
+        inputs.latency = latest_latency_;
+    }
     inputs.http_in_flight          = service_->in_flight_requests();
     inputs.response_records        = response_store_.size();
     inputs.response_bytes          = response_store_.bytes();
@@ -365,45 +440,57 @@ void HttpServer::log_throughput(const ThroughputReport& report) {
 }
 
 void HttpServer::run_stats_reporter() {
-    using Clock                     = std::chrono::steady_clock;
+    using Clock = std::chrono::steady_clock;
+    static_cast<void>(service_->take_serving_latency()); // Do not report warm-up samples.
     ninfer::RuntimeStats previous   = service_->runtime_stats();
     Clock::time_point previous_time = Clock::now();
-    const auto interval             = std::chrono::milliseconds(options_.log_stats_interval_ms);
-
-    for (;;) {
-        {
-            std::unique_lock lock(stats_mutex_);
-            if (stats_cv_.wait_for(lock, interval, [this] { return stats_stopping_; })) { break; }
-        }
-
+    const bool emit_throughput      = options_.log_stats_interval_ms != 0;
+    const auto interval =
+        std::chrono::milliseconds(emit_throughput ? options_.log_stats_interval_ms : 1000);
+    constexpr auto drain_interval = std::chrono::seconds(1);
+    const bool drain_steps        = request_jsonl_.enabled();
+    auto next_drain   = drain_steps ? previous_time + drain_interval : Clock::time_point::max();
+    const auto sample = [&](bool stopping) {
         const ninfer::RuntimeStats current = service_->runtime_stats();
         const Clock::time_point now        = Clock::now();
         ThroughputReport report            = make_throughput_report(
             previous, current, std::chrono::duration<double>(now - previous_time).count());
+        report.prefill_chunk_tokens = service_->effective_prefill_chunk();
+        report.latency              = service_->take_serving_latency();
+        {
+            std::lock_guard lock(stats_mutex_);
+            latest_latency_ = report.latency;
+        }
         report.kv_ram_capacity_bytes  = current.kv_ram_capacity_bytes;
         report.kv_ram_used_bytes      = current.kv_ram_used_bytes;
         report.kv_ram_entry_count     = current.kv_ram_entry_count;
         report.kv_disk_capacity_bytes = current.kv_disk_capacity_bytes;
         report.kv_disk_used_bytes     = current.kv_disk_used_bytes;
         report.kv_disk_entry_count    = current.kv_disk_entry_count;
-        if (report_has_activity(report, previous)) { log_throughput(report); }
+        const bool active =
+            stopping
+                ? report.computed_prefill_tokens != 0 || report.committed_decode_tokens != 0 ||
+                      report.decode_rounds != 0 ||
+                      current.prefill_step_records_dropped != previous.prefill_step_records_dropped
+                : report_has_activity(report, previous);
+        if (emit_throughput && active) { log_throughput(report); }
         previous      = current;
         previous_time = now;
-    }
-
-    const ninfer::RuntimeStats current = service_->runtime_stats();
-    const Clock::time_point now        = Clock::now();
-    ThroughputReport tail              = make_throughput_report(
-        previous, current, std::chrono::duration<double>(now - previous_time).count());
-    tail.kv_ram_capacity_bytes  = current.kv_ram_capacity_bytes;
-    tail.kv_ram_used_bytes      = current.kv_ram_used_bytes;
-    tail.kv_ram_entry_count     = current.kv_ram_entry_count;
-    tail.kv_disk_capacity_bytes = current.kv_disk_capacity_bytes;
-    tail.kv_disk_used_bytes     = current.kv_disk_used_bytes;
-    tail.kv_disk_entry_count    = current.kv_disk_entry_count;
-    if (tail.computed_prefill_tokens != 0 || tail.committed_decode_tokens != 0 ||
-        tail.decode_rounds != 0) {
-        log_throughput(tail);
+    };
+    for (;;) {
+        const auto next_sample = previous_time + interval;
+        bool stopping;
+        {
+            std::unique_lock lock(stats_mutex_);
+            stopping = stats_cv_.wait_until(lock, std::min(next_sample, next_drain),
+                                            [this] { return stats_stopping_; });
+        }
+        if (const auto now = Clock::now(); drain_steps && (stopping || now >= next_drain)) {
+            next_drain = now + drain_interval;
+            request_jsonl_.write_prefill_steps(service_->take_prefill_steps());
+        }
+        if (stopping || Clock::now() >= next_sample) { sample(stopping); }
+        if (stopping) { return; }
     }
 }
 
@@ -447,8 +534,9 @@ void HttpServer::register_routes() {
     server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         http_request_clock.started = std::chrono::steady_clock::now();
         http_request_clock.active  = true;
+        // The internal control has its own credential and never accepts the generation key.
         if (options_.api_key.empty() || is_unauthenticated_path(req.path) ||
-            req.method == "OPTIONS") {
+            req.method == "OPTIONS" || (req.method == "POST" && req.path == kPrefillChunkPath)) {
             return httplib::Server::HandlerResponse::Unhandled;
         }
         // Accept both the OpenAI-style bearer token and the Anthropic-style
@@ -509,6 +597,9 @@ void HttpServer::register_routes() {
     });
     server_.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
         handle_model(req, res);
+    });
+    server_.Post(kPrefillChunkPath, [this](const httplib::Request& req, httplib::Response& res) {
+        handle_prefill_chunk(req, res);
     });
     server_.Post("/v1/chat/completions",
                  [this](const httplib::Request& req, httplib::Response& res) {
@@ -600,7 +691,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     PreparedRequest prepared;
     try {
         prepared = service_->prepare(
-            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); });
+            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); },
+            req_id);
     } catch (const ApiException& e) {
         record_rejection(make_request_rejection_log_context(req_id, "openai_chat_completions",
                                                             request, e.error()),
@@ -866,7 +958,8 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     PreparedRequest prepared;
     try {
         prepared = service_->prepare(
-            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); });
+            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); },
+            req_id);
     } catch (const ApiException& e) {
         record_rejection(
             make_request_rejection_log_context(req_id, "anthropic_messages", request, e.error()),
@@ -1092,10 +1185,8 @@ bool HttpServer::listen() {
     if (public_model_id_.empty()) {
         throw std::logic_error("HTTP public model id is not resolved");
     }
-    if (options_.log_stats_interval_ms != 0) {
-        stats_stopping_ = false;
-        stats_thread_   = std::thread([this] { run_stats_reporter(); });
-    }
+    stats_stopping_ = false;
+    stats_thread_   = std::thread([this] { run_stats_reporter(); });
     try {
         const bool result = server_.listen_after_bind();
         stop_stats_reporter();

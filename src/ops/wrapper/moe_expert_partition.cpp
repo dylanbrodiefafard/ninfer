@@ -9,10 +9,12 @@
 #include "ops/launcher/moe_expert_partition.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -21,6 +23,7 @@ namespace ninfer::ops {
 // The helper contract's routing is moe_route's: ten ids per token over 512 experts.
 static_assert(kMoeHelperRoutesPerToken == kMoeTopK && kMoeHelperExperts == kMoeExperts &&
               kMoeExpertMaskWords * 32 == kMoeExperts);
+static_assert(kNanoMoe.top_k == kMoeHelperRoutesPerToken && kNanoMoe.experts == kMoeHelperExperts);
 
 namespace {
 
@@ -48,11 +51,14 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
                           Tensor& compact_x, Tensor& compact_ids, Tensor& compact_weights,
                           cudaStream_t stream) {
     constexpr const char* kOp   = "moe_expert_partition";
+    const std::int32_t hidden   = x.ne[0];
     const std::int32_t tokens   = x.ne[1];
     const std::int32_t capacity = compact_x.ne[1];
+    require(hidden == kFlashNextMoe.hidden || hidden == kNanoMoe.hidden, kOp,
+            "x must be BF16 [2560,T] (Flash-Next) or [768,T] (Nano)");
     require(tokens >= 1 && tokens <= kMoeHelperMaxTokens, kOp, "T must be in [1,96]");
-    require(is_tensor(x, DType::BF16, kMoeHidden, tokens), kOp,
-            "x must be aligned contiguous BF16 [2560,T]");
+    require(is_tensor(x, DType::BF16, hidden, tokens), kOp,
+            "x must be aligned contiguous BF16 [H,T]");
     require(is_tensor(expert_ids, DType::I32, kMoeHelperRoutesPerToken, tokens), kOp,
             "expert_ids must be aligned contiguous I32 [10,T]");
     require(is_tensor(route_weights, DType::FP32, kMoeHelperRoutesPerToken, tokens), kOp,
@@ -81,8 +87,8 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
             "compact_map must be aligned contiguous I32 [T]");
     require(is_tensor(compact_count, DType::I32, 1, 1), kOp,
             "compact_count must be aligned contiguous I32 [1]");
-    require(capacity >= tokens && is_tensor(compact_x, DType::BF16, kMoeHidden, capacity), kOp,
-            "compact_x must be aligned contiguous BF16 [2560,C] with C >= T");
+    require(capacity >= tokens && is_tensor(compact_x, DType::BF16, hidden, capacity), kOp,
+            "compact_x must be aligned contiguous BF16 [H,C] with C >= T");
     require(is_tensor(compact_ids, DType::I32, kMoeHelperRoutesPerToken, capacity), kOp,
             "compact_ids must be aligned contiguous I32 [10,C]");
     require(is_tensor(compact_weights, DType::FP32, kMoeHelperRoutesPerToken, capacity), kOp,
@@ -127,7 +133,51 @@ void moe_expert_partition(const Tensor& x, const Tensor& expert_ids, const Tenso
         static_cast<std::int32_t*>(compact_map.data),
         static_cast<std::uint32_t*>(compact_count.data),
         static_cast<std::uint16_t*>(compact_x.data), static_cast<std::int32_t*>(compact_ids.data),
-        static_cast<float*>(compact_weights.data), tokens, stream);
+        static_cast<float*>(compact_weights.data), hidden, tokens, stream);
+}
+
+void moe_expert_partition_paired(const Tensor& ids, const Tensor& weights,
+                                 const std::array<MoePairedPartitionPanel, 2>& panels,
+                                 cudaStream_t stream) {
+    constexpr const char* kOp = "moe_expert_partition_paired";
+    const auto tokens         = ids.ne[1];
+    require(tokens >= 1 && tokens <= kMoeHelperPersistentMaxTokens, kOp, "T must be in [1,48]");
+    require(is_tensor(ids, DType::I32, kMoeHelperRoutesPerToken, tokens) &&
+                is_tensor(weights, DType::FP32, kMoeHelperRoutesPerToken, tokens),
+            kOp, "routes must be aligned contiguous I32 and FP32 [10,T]");
+    detail::MoePairedPartitionOperands operands{};
+    const auto& [a, b] = panels;
+    const std::array inputs{&ids, &weights, &a.elsewhere, &b.elsewhere};
+    const std::array outputs{&a.map, &a.count, &a.source, &a.ids, &a.weights,
+                             &b.map, &b.count, &b.source, &b.ids, &b.weights};
+    for (std::size_t h = 0; h < panels.size(); ++h) {
+        const auto& p = panels.at(h);
+        require(is_tensor(p.elsewhere, DType::I32, kMoeExpertMaskWords, 1), kOp,
+                "elsewhere must be aligned contiguous I32 [16]");
+        require(is_tensor(p.map, DType::I32, tokens, 1) &&
+                    is_tensor(p.source, DType::I32, tokens, 1) &&
+                    is_tensor(p.count, DType::I32, 1, 1) &&
+                    is_tensor(p.ids, DType::I32, kMoeHelperRoutesPerToken, tokens) &&
+                    is_tensor(p.weights, DType::FP32, kMoeHelperRoutesPerToken, tokens),
+                kOp, "invalid compact output shape, alignment or dtype");
+        operands.panels[h] = {static_cast<const std::uint32_t*>(p.elsewhere.data),
+                              static_cast<std::int32_t*>(p.map.data),
+                              static_cast<std::uint32_t*>(p.count.data),
+                              static_cast<std::int32_t*>(p.source.data),
+                              static_cast<std::int32_t*>(p.ids.data),
+                              static_cast<float*>(p.weights.data)};
+    }
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        for (const auto* input : inputs) {
+            require(!overlaps(*outputs[i], *input), kOp, "outputs must be disjoint from inputs");
+        }
+        for (std::size_t j = i + 1; j < outputs.size(); ++j) {
+            require(!overlaps(*outputs[i], *outputs[j]), kOp, "outputs must be disjoint");
+        }
+    }
+    detail::moe_expert_partition_paired_launch(static_cast<const std::int32_t*>(ids.data),
+                                               static_cast<const float*>(weights.data), operands,
+                                               tokens, stream);
 }
 
 void moe_expert_prefill_routes(const Tensor& expert_ids, const Tensor& route_weights,
@@ -176,6 +226,58 @@ void moe_expert_prefill_join(const Tensor& partial, const Tensor& helper, Tensor
     detail::moe_expert_prefill_join_launch(static_cast<const float*>(partial.data),
                                            static_cast<const std::uint16_t*>(helper.data),
                                            static_cast<std::uint16_t*>(y.data), tokens, stream);
+}
+
+void moe_expert_join(const Tensor& partial, std::span<const MoeHelperPartial> helpers,
+                     const Tensor& norm, float eps, Tensor& y, Tensor& nonfinite,
+                     cudaStream_t stream) {
+    constexpr const char* kOp     = "moe_expert_join";
+    constexpr std::int32_t hidden = kNanoMoe.hidden;
+    const std::int32_t tokens     = partial.ne[1];
+    require(tokens >= 1 && tokens <= kMoeMaxTokens, kOp, "T must be in [1,16384]");
+    require(!helpers.empty() && helpers.size() <= std::size_t{kMoeJoinMaxHelpers}, kOp,
+            "the join takes one or two helpers");
+    require(is_tensor(partial, DType::FP32, hidden, tokens), kOp,
+            "partial must be aligned contiguous FP32 [768,T]");
+    require(is_tensor(y, DType::BF16, hidden, tokens), kOp,
+            "y must be aligned contiguous BF16 [768,T]");
+    require(is_tensor(norm, DType::BF16, hidden, 1), kOp,
+            "norm must be aligned contiguous BF16 [768]");
+    require(eps > 0.0F && std::isfinite(eps), kOp, "eps must be positive and finite");
+    require(!overlaps(y, partial) && !overlaps(y, norm), kOp,
+            "y must be disjoint from every input");
+    require(is_tensor(nonfinite, DType::I32, kMoeJoinMaxHelpers, 1), kOp,
+            "nonfinite must be aligned contiguous I32 [2]");
+    require(!overlaps(nonfinite, partial) && !overlaps(nonfinite, norm) && !overlaps(nonfinite, y),
+            kOp, "nonfinite must be disjoint from every other operand");
+    detail::MoeExpertJoinOperands operands;
+    operands.nonfinite    = static_cast<std::int32_t*>(nonfinite.data);
+    operands.partial      = static_cast<const float*>(partial.data);
+    operands.norm         = static_cast<const std::uint16_t*>(norm.data);
+    operands.eps          = eps;
+    operands.y            = static_cast<std::uint16_t*>(y.data);
+    operands.helper_count = static_cast<std::int32_t>(helpers.size());
+    for (std::size_t h = 0; h < helpers.size(); ++h) {
+        const Tensor& sums          = helpers[h].sums;
+        const Tensor& map           = helpers[h].column_of_token;
+        const std::int32_t capacity = sums.ne[1];
+        require(capacity >= tokens && is_tensor(sums, DType::FP32, hidden, capacity), kOp,
+                "a helper's sums must be aligned contiguous FP32 [768,C] with C >= T");
+        require(!overlaps(y, sums), kOp, "y must be disjoint from every input");
+        require(!overlaps(nonfinite, sums), kOp,
+                "nonfinite must be disjoint from every other operand");
+        if (map.data != nullptr) {
+            require(is_tensor(map, DType::I32, tokens, 1), kOp,
+                    "a helper's column map must be aligned contiguous I32 [T]");
+            require(!overlaps(y, map), kOp, "y must be disjoint from every input");
+            require(!overlaps(nonfinite, map), kOp,
+                    "nonfinite must be disjoint from every other operand");
+        }
+        operands.helpers[h] = {.sums        = static_cast<const float*>(sums.data),
+                               .map         = static_cast<const std::int32_t*>(map.data),
+                               .last_column = capacity - 1};
+    }
+    detail::moe_expert_join_launch(operands, tokens, stream);
 }
 
 } // namespace ninfer::ops

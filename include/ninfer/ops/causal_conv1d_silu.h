@@ -46,7 +46,7 @@ void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, Tensor& con
  * `conv_states` is contiguous BF16 [C,3,Slots], and `initial_state_slots` and
  * `snapshot_base_slots` are contiguous I32 [B]. `valid_columns` is either contiguous I32 [B],
  * with every value in [1,W], or an empty Tensor meaning every row has W valid columns. B=1
- * accepts every positive W; B=2..12 accepts W=1..16.
+ * accepts every positive W; B=2..24 accepts W=1..16.
  *
  * Row b starts from the window selected by initial_state_slots[b]. After valid column j, the new
  * window is written to snapshot_base_slots[b]+j. Invalid-tail output columns are exact BF16 zero
@@ -65,7 +65,7 @@ void causal_conv1d_silu_snapshot(const Tensor& x, const Tensor& weight, Tensor& 
  * invalid-tail zeros, with the output channel ranges written to `query`, `key` and `value`
  * (contiguous BF16 [Cq,W,B], [Ck,W,B] and [Cv,W,B], C = Cq + Ck + Cv) instead of one [C,W,B]
  * output, so a lane-batched recurrence reads its q, k and v operands without a copy. B is in
- * [1,12] and W in [1,16] for every B. The outputs are disjoint from every input, the state pool
+ * [1,24] and W in [1,16] for every B. The outputs are disjoint from every input, the state pool
  * and one another. The numerical oracle and output criterion are the snapshot form's.
  */
 void causal_conv1d_silu_snapshot_split(const Tensor& x, const Tensor& weight, Tensor& conv_states,

@@ -109,7 +109,8 @@ private:
     std::size_t size_ = 0;
 };
 
-// One contiguous, fully resident CUDA-registered region with a first-fit block allocator.
+// One contiguous, fully resident CUDA-registered region with a first-fit block allocator. Its
+// backing is private anonymous memory that a forked child does not inherit.
 // try_alloc never throws for capacity; construction throws if the host reservation or CUDA
 // registration fails. Valid frees allocate no metadata; a metadata allocation failure in
 // try_alloc leaves the arena unchanged.

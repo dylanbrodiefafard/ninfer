@@ -1,6 +1,7 @@
 #include "targets/qwen4/impl/runtime/expert_helper.h"
 
 #include "targets/qwen4/impl/config.h"
+#include "core/anonymous_pinned_memory.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include NINFER_QWEN4_LEAF_MODEL
@@ -52,8 +53,13 @@ constexpr std::size_t kRegistrationProbeBytes = std::size_t{256} << 20;
 
 std::size_t units(std::size_t bytes, std::size_t unit) { return (bytes + unit - 1) / unit; }
 
-// Each mirror readback has its own deadline, as long as the mailbox's decode-round deadline
-// (ExpertMailbox::begin). Discarding a reservation does not change that deadline.
+// FP32 [2560] local partial sum of one column, and one route plane row.
+constexpr std::size_t kLocalPartialBytes = 2 * std::size_t{kHelperGeometry.result_bytes};
+constexpr std::size_t kRouteRowBytes     = expert_route_plane_bytes(kHelperGeometry);
+
+// Each mirror readback and bank copy has its own deadline. One that completed while a round
+// outlasted it still counts as done; one whose stream could not run while the round waited for a
+// disk fails. Discarding a reservation does not change the deadline.
 constexpr std::chrono::seconds kMirrorReadbackDeadline{30};
 // Sleep between completion queries of a waiting readback.
 constexpr std::chrono::microseconds kMirrorReadbackPoll{100};
@@ -72,13 +78,12 @@ ExpertRoundPanels allocate_round_panels(std::uint32_t capacity, ExpertDecodeRing
     panels.routed_local =
         static_cast<std::uint32_t*>(allocate(kMoeExpertMaskWords * sizeof(std::uint32_t)));
     if (ring == ExpertDecodeRing::Primary) {
-        panels.local_partial = static_cast<float*>(allocate(c * kExpertPartialBytes));
+        panels.local_partial = static_cast<float*>(allocate(c * kLocalPartialBytes));
     }
-    panels.remote_partial =
-        static_cast<ExpertDecodeResult*>(allocate(c * kExpertDecodeResultBytes));
-    panels.compact_x       = static_cast<std::uint16_t*>(allocate(c * kExpertActivationBytes));
-    panels.compact_ids     = static_cast<std::int32_t*>(allocate(c * (kExpertMetadataBytes / 2)));
-    panels.compact_weights = static_cast<float*>(allocate(c * (kExpertMetadataBytes / 2)));
+    panels.remote_partial = static_cast<HelperResult*>(allocate(c * kHelperGeometry.result_bytes));
+    panels.compact_x = static_cast<std::uint16_t*>(allocate(c * kHelperGeometry.activation_bytes));
+    panels.compact_ids     = static_cast<std::int32_t*>(allocate(c * kRouteRowBytes));
+    panels.compact_weights = static_cast<float*>(allocate(c * kRouteRowBytes));
     panels.compact_map     = static_cast<std::int32_t*>(allocate(c * sizeof(std::int32_t)));
     panels.compact_count   = static_cast<std::uint32_t*>(allocate(sizeof(std::uint32_t)));
     if (split) {
@@ -175,10 +180,13 @@ struct ExpertHelper::Impl {
     // Host staging for one mirror readback at a time. A draining readback has no CUDA
     // reservation but still owns the staging, the event and its original deadline. The copy
     // stream is destroyed before the registration and the buffer; ExpertResidency is destroyed
-    // before the helper and drains the CUDA consumer of the bytes.
+    // before the helper and drains the CUDA consumer of the bytes. The helper maps the staging
+    // while rounds run, so it is private anonymous memory, which the kernel leaves mapped under
+    // CUDA's pin (AnonymousPinnedMemory); the primary only copies from it.
     struct MirrorStaging {
         enum class State : std::uint8_t { Idle, Pending, Draining };
-        PinnedHostBuffer bytes{expert_record_bytes(ops::MoeExpertCodec::F3G32)};
+        AnonymousPinnedMemory bytes{expert_record_bytes(ops::MoeExpertCodec::F3G32),
+                                    CudaHostAccess::Copies};
         HipHostRegistration registration{bytes.data(), bytes.size()};
         HipEvent done;
         HipStream copy_stream;
@@ -328,7 +336,8 @@ struct ExpertHelper::Impl {
           cuda_storage(ExpertHelper::cuda_device_bytes(
               ExpertHelper::round_capacity(lanes, round_width), split_tokens,
               checked_prefill_tokens(prefill_tokens))),
-          mailbox(ExpertHelper::round_capacity(lanes, round_width), split_tokens, prefill_tokens),
+          mailbox(kHelperGeometry, ExpertHelper::round_capacity(lanes, round_width), split_tokens,
+                  {.tokens = prefill_tokens, .entries = kHelperPrefillEntries}),
           residency(residency_mode) {
         if (initial.wall_clock_khz <= 0) {
             throw HipError("expert helper " + initial.pci + " has no constant wall clock");
@@ -344,29 +353,34 @@ struct ExpertHelper::Impl {
         if (split) {
             cuda.rounds[1] =
                 allocate_round_panels(split_tokens, ExpertDecodeRing::Split, true, allocate);
-            cuda.rounds[1].mailbox = mailbox.cuda_view(ExpertDecodeRing::Split);
-            cuda.round_ids =
-                static_cast<std::int32_t*>(allocate(max_t * (kExpertMetadataBytes / 2)));
-            cuda.round_weights = static_cast<float*>(allocate(max_t * (kExpertMetadataBytes / 2)));
+            cuda.rounds[1].mailbox  = mailbox.cuda_view(ExpertDecodeRing::Split);
+            cuda.round_ids          = static_cast<std::int32_t*>(allocate(max_t * kRouteRowBytes));
+            cuda.round_weights      = static_cast<float*>(allocate(max_t * kRouteRowBytes));
             cuda.round_shared_scale = static_cast<float*>(allocate(max_t * sizeof(float)));
         }
         const auto side_words = sides.words();
         cuda.mirror_sides     = static_cast<const std::int32_t*>(
             cuda_storage.alloc_bytes(side_words.size_bytes()).data);
         cuda.prefill_tokens = prefill_tokens;
-        cuda.prefill_codes  = static_cast<std::uint8_t*>(
-            cuda_storage.alloc_bytes(prefill_tokens * (kExpertActivationBytes / 2)).data);
+        cuda.prefill_codes =
+            static_cast<std::uint8_t*>(cuda_storage
+                                           .alloc_bytes(std::size_t{prefill_tokens} *
+                                                        kHelperGeometry.prefill_a8.activation_bytes)
+                                           .data);
         cuda.prefill_scales = static_cast<float*>(
-            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillScaleBytes).data);
+            cuda_storage
+                .alloc_bytes(std::size_t{prefill_tokens} * kHelperGeometry.prefill_a8.scale_bytes)
+                .data);
         cuda.prefill_ids = static_cast<std::int32_t*>(
-            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillPlaneBytes).data);
+            cuda_storage.alloc_bytes(std::size_t{prefill_tokens} * kRouteRowBytes).data);
         cuda.prefill_weights = static_cast<float*>(
-            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillPlaneBytes).data);
+            cuda_storage.alloc_bytes(std::size_t{prefill_tokens} * kRouteRowBytes).data);
         cuda.prefill_remote = static_cast<std::uint16_t*>(
-            cuda_storage.alloc_bytes(prefill_tokens * kExpertPrefillResultBytes).data);
-        for (std::uint32_t entry = 0; entry < kExpertPrefillRing; ++entry) {
+            cuda_storage.alloc_bytes(std::size_t{prefill_tokens} * kHelperGeometry.result_bytes)
+                .data);
+        for (std::uint32_t entry = 0; entry < kHelperPrefillEntries; ++entry) {
             cuda.prefill_partial[entry] = static_cast<float*>(
-                cuda_storage.alloc_bytes(prefill_tokens * kExpertPartialBytes).data);
+                cuda_storage.alloc_bytes(std::size_t{prefill_tokens} * kLocalPartialBytes).data);
             cuda.prefill_write_scale[entry] = static_cast<float*>(
                 cuda_storage.alloc_bytes(std::size_t{prefill_tokens} * 4 * sizeof(float)).data);
         }
@@ -425,11 +439,11 @@ struct ExpertHelper::Impl {
                                : 0;
     }
 
-    // Measures the helper VRAM that registering kRegistrationProbeBytes of CUDA-pinned host
-    // memory, as the RAM pool's chunks are, takes (GPU page tables of the mapping), then releases
-    // it, so free VRAM returns to its sample.
+    // Measures the helper VRAM that registering kRegistrationProbeBytes of CUDA-pinned private
+    // anonymous host memory, as the RAM pool's chunks are, takes (GPU page tables of the mapping),
+    // then releases it, so free VRAM returns to its sample.
     void probe_registration() {
-        PinnedHostBuffer host(kRegistrationProbeBytes, 4096);
+        const AnonymousPinnedMemory host(kRegistrationProbeBytes, CudaHostAccess::Copies);
         device.bind();
         const auto before = device.info().free_bytes;
         const auto after  = [&] {
@@ -737,24 +751,23 @@ std::uint32_t ExpertHelper::split_capacity(HelperPipeline pipeline, std::int32_t
 
 std::size_t ExpertHelper::cuda_device_bytes(std::uint32_t max_tokens, std::uint32_t split_tokens,
                                             std::uint32_t prefill_tokens) {
-    if (max_tokens == 0 || max_tokens > kExpertMailboxMaxTokens ||
-        split_tokens > kExpertMailboxMaxTokens) {
+    constexpr std::uint32_t kWidest = kMaxLanes * kDflashWidth;
+    if (max_tokens == 0 || max_tokens > kWidest || split_tokens > kWidest) {
         throw std::invalid_argument("expert helper CUDA capacities must be in [1,96] and [0,96]");
     }
     const std::size_t prefill = checked_prefill_tokens(prefill_tokens);
     const bool split          = split_tokens != 0;
     return round_panel_bytes(max_tokens, ExpertDecodeRing::Primary, split) +
            (split ? round_panel_bytes(split_tokens, ExpertDecodeRing::Split, true) +
-                        2 * aligned(std::size_t{max_tokens} * (kExpertMetadataBytes / 2)) +
+                        2 * aligned(std::size_t{max_tokens} * kRouteRowBytes) +
                         aligned(std::size_t{max_tokens} * sizeof(float))
                   : 0) +
            aligned(kExpertSideClasses * sizeof(ops::MoeMirrorSide)) +
-           aligned(prefill * (kExpertActivationBytes / 2)) +
-           aligned(prefill * kExpertPrefillScaleBytes) +
-           2 * aligned(prefill * kExpertPrefillPlaneBytes) +
-           aligned(prefill * kExpertPrefillResultBytes) +
-           kExpertPrefillRing *
-               (aligned(prefill * kExpertPartialBytes) + aligned(prefill * 4 * sizeof(float)));
+           aligned(prefill * kHelperGeometry.prefill_a8.activation_bytes) +
+           aligned(prefill * kHelperGeometry.prefill_a8.scale_bytes) +
+           2 * aligned(prefill * kRouteRowBytes) + aligned(prefill * kHelperGeometry.result_bytes) +
+           kHelperPrefillEntries *
+               (aligned(prefill * kLocalPartialBytes) + aligned(prefill * 4 * sizeof(float)));
 }
 
 const ExpertSlotPlan& ExpertHelper::primary_plan() const noexcept { return impl_->primary; }
@@ -1062,7 +1075,7 @@ RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTime
     for (std::size_t ring = 0; joined && ring < rings; ++ring) {
         const ExpertMailboxView& view =
             impl_->mailbox.host_view(static_cast<ExpertDecodeRing>(ring));
-        for (std::size_t layer = 0; layer < kExpertMailboxLayers; ++layer) {
+        for (std::size_t layer = 0; layer < kHelperGeometry.layers; ++layer) {
             const std::uint64_t word = view.slots[layer].request->word;
             const std::uint32_t columns =
                 expert_packet_tokens(static_cast<ExpertDecodeRing>(ring), impl_->round_tokens,
@@ -1092,8 +1105,9 @@ RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTime
 std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {
     impl_->require_records();
     impl_->device.bind();
-    const auto sequence = impl_->mailbox.begin_prefill(requests, impl_->cuda_queue, impl_->stream,
-                                                       impl_->prefill_response_stream);
+    const auto sequence =
+        impl_->mailbox.begin_prefill(requests, kHelperPrefillEntries, impl_->cuda_queue,
+                                     impl_->stream, impl_->prefill_response_stream);
     impl_->prefill_requests = requests;
     impl_->round_tokens     = 0;
     return sequence;

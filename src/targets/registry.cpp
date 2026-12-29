@@ -56,7 +56,8 @@ void validate_options(const EngineOptions& options) {
         throw std::invalid_argument("Engine kv_capacity mode is invalid");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,12]");
+        throw std::invalid_argument("Engine max_concurrency must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
     }
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
@@ -209,6 +210,16 @@ Qwen3_6_27BInstance::Qwen3_6_27BInstance(std::unique_ptr<LoadedQwen3_6_27B> stab
                                           std::move(kv_ram_arena))) {}
 
 Qwen3_6_27BInstance::~Qwen3_6_27BInstance() = default;
+
+void prepare_cuda_environment(const EngineOptions& options) {
+    if (options.expert_helper_pci.empty() || !options.prefill_overlap ||
+        artifact::Reader(options.artifact_path).identity().model_id != Mistral5Nano::model_id) {
+        return;
+    }
+    if (setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0) != 0) {
+        throw std::system_error(errno, std::generic_category(), "CUDA_DEVICE_MAX_CONNECTIONS");
+    }
+}
 
 ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& device) {
     validate_options(options);

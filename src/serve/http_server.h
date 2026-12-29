@@ -77,6 +77,7 @@ private:
     void log_request_error(const RequestLogContext& context, const std::string& message,
                            const ninfer::ReasoningLimitStats* reasoning_limit = nullptr);
     void log_throughput(const ThroughputReport& report);
+    void handle_prefill_chunk(const httplib::Request& request, httplib::Response& response);
     void run_stats_reporter();
     void stop_stats_reporter();
     void emit_openai_error(httplib::Response& response, const ApiError& error);
@@ -100,7 +101,9 @@ private:
     JsonlRequestLog request_jsonl_;
     httplib::Server server_;
     std::atomic<std::uint64_t> request_seq_{0};
+    std::string admin_api_key_;
     std::mutex stats_mutex_;
+    ninfer::ServingLatency latest_latency_;
     std::condition_variable stats_cv_;
     std::thread stats_thread_;
     bool stats_stopping_ = false;

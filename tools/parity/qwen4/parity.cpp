@@ -253,7 +253,7 @@ struct Options {
     std::filesystem::path artifact;
     std::filesystem::path ngram_table;
     std::uint64_t ngram_ram_capacity_bytes = 0;
-    std::optional<std::string> expert_helper_pci;
+    std::vector<std::string> expert_helper_pci;
     std::filesystem::path tokens;
     std::filesystem::path out;
     std::int64_t sequences      = 1;
@@ -449,7 +449,7 @@ Options parse(std::span<char*> args) {
         } else if (flag == "--expert-route-profile") {
             options.expert_route_profile = std::filesystem::path(value());
         } else if (flag == "--expert-helper-pci") {
-            options.expert_helper_pci = ninfer::normalize_helper_pci(value());
+            ninfer::append_expert_helper_pci(options.expert_helper_pci, value());
         } else if (flag == "--profile-decode") {
             options.profile_decode = true;
         } else if (flag == "--decode") {
@@ -551,7 +551,7 @@ Options parse(std::span<char*> args) {
     }
     ninfer::targets::validate_expert_helper_option(options.expert_helper_pci,
                                                    fn::Package::model_id);
-    if (options.expert_helper_pci &&
+    if (!options.expert_helper_pci.empty() &&
         (!options.calib_counts.empty() || options.trace_mode || options.lanes_trace_mode)) {
         throw std::invalid_argument(
             "--expert-helper-pci uses the compiled placement profile; --calib-counts and "
@@ -574,7 +574,8 @@ Options parse(std::span<char*> args) {
                                     "and pipeline-check; dflash-acceptance fixes K=3");
     }
 #ifdef NINFER_QWEN4_EXPERT_HELPER
-    if (options.expert_adaptive && (!options.lanes_time_mode || !options.expert_helper_pci)) {
+    if (options.expert_adaptive &&
+        (!options.lanes_time_mode || options.expert_helper_pci.empty())) {
         throw std::invalid_argument("--expert-residency adaptive needs lanes-time mode and "
                                     "--expert-helper-pci");
     }
@@ -798,7 +799,9 @@ fn::ProgramOptions program_options_for(const Options& options, std::int32_t cont
         .expert_window_layers = options.window,
         .expert_cache_bytes   = std::nullopt,
         .calib_counts         = calib_counts,
-        .expert_helper_pci    = options.expert_helper_pci,
+        .expert_helper_pci    = options.expert_helper_pci.empty()
+                                    ? std::nullopt
+                                    : std::optional{options.expert_helper_pci.front()},
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         .helper_pipeline  = options.helper_pipeline,
         .expert_sides     = options.expert_sides,
@@ -1382,7 +1385,7 @@ struct ExactComparison {
 // set differs or no pipelined shape kept its mirror set, and 0 otherwise.
 int run_pipeline_check(const Options& options, std::span<const std::int32_t> stream_tokens) {
 #ifdef NINFER_QWEN4_EXPERT_HELPER
-    if (!options.expert_helper_pci) {
+    if (options.expert_helper_pci.empty()) {
         throw std::invalid_argument("pipeline-check needs --expert-helper-pci");
     }
     if (options.speculative.backend == ninfer::SpeculativeBackend::None ||
@@ -2268,7 +2271,8 @@ int run_decode_forced(const Options& options, std::span<const std::int32_t> all_
     }
     std::ofstream report(options.out / "decode_forced.json");
     report << "{\"expert_helper_pci\": "
-           << (options.expert_helper_pci ? "\"" + *options.expert_helper_pci + "\"" : "null")
+           << (options.expert_helper_pci.empty() ? "null"
+                                                 : "\"" + options.expert_helper_pci.front() + "\"")
            << ", \"sequences\": " << sequences << ", \"length\": " << length << "}\n";
     if (!report) { throw std::runtime_error("cannot write decode_forced.json"); }
     return 0;

@@ -45,8 +45,8 @@ __host__ __device__ inline int sampler_p_less_workers_per_column(int partial_blo
 }
 
 // The multi-block route is deliberately finite. A single final merge tile must
-// hold every group candidate and the registered sampling/speculative routes use at most sixteen
-// columns.
+// hold every group candidate, and one launch holds at most kSamplerMaxColumns columns: sample()
+// splits wider batches, and speculative acceptance has that many verification columns per row.
 __host__ __device__ inline bool sampler_multiblock_ok(int vocab, int cols, int partial_blocks,
                                                       int group_count) {
     return vocab > kSamplerTileItems && cols > 0 && cols <= kSamplerMaxColumns &&

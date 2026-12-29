@@ -10,6 +10,12 @@ namespace {
 // the host test checks typed asynchronous failure and teardown, outside sanitizer runs.
 __global__ void asynchronous_error(std::uint32_t* destination) { *destination = 1; }
 
+// One thread occupies its stream for `ns`.
+__global__ void delay(std::uint64_t ns) {
+    const std::uint64_t start = ninfer::expert_wire_cuda::now_ns();
+    while (ninfer::expert_wire_cuda::now_ns() - start < ns) {}
+}
+
 // One thread leaves an idle stream with a claimed writer, reproducing a missing publication
 // without a CUDA runtime fault. HIP's bounded seal wait must report a fatal deadline.
 __global__ void claim_writer(ninfer::ExpertMailboxView view) {
@@ -91,6 +97,11 @@ cudaError_t mailbox_test_fuzz_reader(const std::uint64_t* word, const std::uint6
 
 cudaError_t mailbox_test_claim_writer(ninfer::ExpertMailboxView view, cudaStream_t stream) {
     claim_writer<<<1, 1, 0, stream>>>(view);
+    return cudaGetLastError();
+}
+
+cudaError_t mailbox_test_cuda_delay(std::uint64_t ns, cudaStream_t stream) {
+    delay<<<1, 1, 0, stream>>>(ns);
     return cudaGetLastError();
 }
 

@@ -57,12 +57,31 @@ constexpr Invocation kInvocations[]{
     Invocation{33, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{48, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{49, CallForm::Policy, ops::LinearPolicy::A16Only},
+    Invocation{64, CallForm::Policy, ops::LinearPolicy::AllowA8},
     Invocation{96, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{97, CallForm::Policy, ops::LinearPolicy::AllowA8},
     Invocation{128, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{384, CallForm::Policy, ops::LinearPolicy::A16Only},
     Invocation{385, CallForm::Policy, ops::LinearPolicy::A16Only, true},
     Invocation{1000, CallForm::Policy, ops::LinearPolicy::A16Only},
+};
+
+// The vocabulary head at the widths of a round (one column, and up to 48 with drafts), every tile
+// tier on both sides of its boundary, and the 64 columns of a score() call.
+constexpr Problem kVocabulary{"vocabulary head", 262144, 3072, Comparison::Sampled};
+constexpr Invocation kVocabularyInvocations[]{
+    Invocation{1, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{2, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{8, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{9, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{16, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{17, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{24, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{25, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{32, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{33, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{48, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
+    Invocation{64, CallForm::A16Convenience, ops::LinearPolicy::A16Only},
 };
 
 // The A16 routes need no workspace; test_mxfp8_a8.cpp checks the AllowA8 capacities.
@@ -95,6 +114,9 @@ int run_mxfp8_a16() {
             std::string("MXFP8_A16 ") + problem.name, ActivationCompute::A16, make_mxfp8_weight,
             {problem.n, problem.k, seed++, problem.comparison, true, kInvocations});
     }
+    failures += run_shape(
+        "MXFP8_A16 vocabulary head", ActivationCompute::A16, make_mxfp8_weight,
+        {kVocabulary.n, kVocabulary.k, seed, kVocabulary.comparison, true, kVocabularyInvocations});
     return failures;
 }
 

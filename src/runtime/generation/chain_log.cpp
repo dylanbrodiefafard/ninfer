@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <stdexcept>
 #include <type_traits>
 
 namespace ninfer::runtime {
@@ -96,6 +97,18 @@ json encode(const ChainLogStart& start) {
             {"context_tokens", start.context_tokens}};
 }
 
+const char* timing_name(AdaptiveTimingSample timing) {
+    switch (timing) {
+    case AdaptiveTimingSample::Clean:
+        return "clean";
+    case AdaptiveTimingSample::KvCopyOverlap:
+        return "kv_overlap";
+    case AdaptiveTimingSample::PrefillOverlap:
+        return "prefill_overlap";
+    }
+    throw std::logic_error("chain log: unknown timing sample");
+}
+
 json encode(const ChainLogBatch& batch) {
     json value = {{"type", "batch"},
                   {"batch", batch.batch},
@@ -105,7 +118,7 @@ json encode(const ChainLogBatch& batch) {
                   {"frontier", batch.frontier},
                   {"arm", batch.arm},
                   {"selection", selection_name(batch.selection)},
-                  {"timing", batch.timing == AdaptiveTimingSample::Clean ? "clean" : "kv_overlap"},
+                  {"timing", timing_name(batch.timing)},
                   {"exchange", batch.exchange},
                   {"discarded", batch.discarded},
                   {"seconds", batch.seconds},

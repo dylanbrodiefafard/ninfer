@@ -13,7 +13,7 @@
 namespace ninfer::runtime::record_log {
 
 void CloseFile::operator()(std::FILE* file) const noexcept {
-    if (std::fclose(file) != 0) { std::cerr << "speculation log: close failed\n"; }
+    if (std::fclose(file) != 0) { std::cerr << "record log: close failed\n"; }
 }
 
 void append_line(std::FILE* file, std::string_view line) {
@@ -33,8 +33,11 @@ void flush(std::FILE* file) {
     }
 }
 
-File open(const std::filesystem::path& path, int version) {
-    const auto context = "speculation log '" + path.string() + "': ";
+namespace {
+
+// Opens and locks `path` as open() specifies and sets `bytes` to the file's size under the lock,
+// after any earlier writer's close.
+File open_locked(const std::filesystem::path& path, const std::string& context, off_t& bytes) {
     // O_NOFOLLOW rejects a symlink as the final component. O_NONBLOCK keeps an existing FIFO
     // from blocking this open, so fstat rejects every non-regular file before any lock or write;
     // it has no effect on regular-file I/O.
@@ -58,13 +61,35 @@ File open(const std::filesystem::path& path, int version) {
         if (::close(fd) != 0) { std::cerr << context << "close failed\n"; }
         throw std::system_error(error, std::generic_category(), context + "fdopen");
     }
-    // The tail check needs the size observed under the lock, after any earlier writer's close.
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0 || ::fstat(fd, &status) != 0) {
         throw std::system_error(errno, std::generic_category(), context + "lock/stat");
     }
-    if (status.st_size > 0) {
+    // Another writer may have renamed the file between the open and the lock.
+    struct stat named{};
+    if (::stat(path.c_str(), &named) != 0 || named.st_ino != status.st_ino ||
+        named.st_dev != status.st_dev) {
+        throw std::runtime_error(context + "another process is replacing the file");
+    }
+    bytes = status.st_size;
+    return file;
+}
+
+} // namespace
+
+File open(const std::filesystem::path& path, int version, const char* name,
+          std::uint64_t max_bytes) {
+    const auto context = std::string(name) + " '" + path.string() + "': ";
+    off_t bytes        = 0;
+    File file          = open_locked(path, context, bytes);
+    if (static_cast<std::uint64_t>(bytes) >= max_bytes) {
+        std::filesystem::path older = path;
+        older += ".1";
+        std::filesystem::rename(path, older); // still locked, so no other writer is in it
+        file = open_locked(path, context, bytes);
+    }
+    if (bytes > 0) {
         char last = '\0';
-        if (::pread(fd, &last, 1, status.st_size - 1) != 1) {
+        if (::pread(::fileno(file.get()), &last, 1, bytes - 1) != 1) {
             throw std::runtime_error(context + "cannot read existing log tail");
         }
         // Keep even a crash-torn tail append-only, but don't concatenate it with the new session.

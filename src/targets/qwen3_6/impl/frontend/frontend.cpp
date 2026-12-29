@@ -1025,7 +1025,7 @@ public:
     }
 
     // Clean retries splice feedback after the abandoned turn's native generation prologue; a
-    // format without one has no recovery context.
+    // format without one has no recovery context (see Frontend::can_continue_generation).
     [[nodiscard]] std::shared_ptr<const GenerationRecoveryContext>
     recovery_context(const PromptInput& input) const {
         return chat_template.generation_framing() ? GenerationRecoveryContext::analyze(input)
@@ -1794,6 +1794,12 @@ bool OutputSession::preview_free_text_content() const noexcept {
            !impl_->preview_state.constrained_content && !impl_->preview_tools.selected_tool;
 }
 
+bool OutputSession::preview_in_tool_block() const noexcept {
+    return impl_ && impl_->preview_ready && !impl_->preview_state.terminal &&
+           impl_->id_tool_calls &&
+           impl_->preview_tools.id_part != Impl::ToolPublication::IdCallPart::None;
+}
+
 bool OutputSession::model_stop_tokens_allowed() const noexcept {
     return impl_ == nullptr ||
            model_stop_allowed(impl_->state, impl_->raw, impl_->tool_output_enabled);
@@ -2378,6 +2384,127 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         session.impl_->replay.reference = recovery_source->impl_->replay.reference;
     }
     return session;
+}
+
+bool Frontend::can_continue_generation() const noexcept {
+    return impl_ != nullptr && impl_->id_framing.has_value();
+}
+
+namespace {
+
+// Whether a repeating unit without digits is hexadecimal data: every word is a group of hex letters
+// of even length, and either all of them are uppercase or each is one two-letter byte. The `x` of
+// an escape such as `\xFF` belongs to no group. Lowercase words such as "dead" or "face" are
+// neither.
+bool is_hex_unit(std::string unit) {
+    const auto lower  = [](char c) { return c >= 'a' && c <= 'z'; };
+    const auto letter = [&](char c) { return lower(c) || (c >= 'A' && c <= 'Z'); };
+    // The unit can begin or end inside a word, which its next copy completes. Without a separator
+    // the unit itself is the group.
+    const auto separator = std::ranges::find_if_not(unit, letter);
+    std::ranges::rotate(unit, separator == unit.end() ? unit.begin() : separator);
+    bool uppercase      = true;
+    bool bytes          = true;
+    bool escape         = false; // the previous character is a backslash
+    std::size_t groups  = 0;
+    std::size_t length  = 0;
+    const auto end_word = [&] {
+        const bool even = length % 2 == 0;
+        groups += length == 0 ? 0 : 1;
+        bytes  = bytes && (length == 0 || length == 2);
+        length = 0;
+        return even;
+    };
+    for (const char c : unit) {
+        if (static_cast<unsigned char>(c) >= 0x80) { return false; }
+        const bool escaped = std::exchange(escape, c == '\\');
+        if (escaped && c == 'x') { continue; }
+        if (!letter(c)) {
+            if (!end_word()) { return false; }
+            continue;
+        }
+        if ((lower(c) ? c - 'a' : c - 'A') >= 6) { return false; }
+        uppercase = uppercase && !lower(c);
+        ++length;
+    }
+    return end_word() && groups != 0 && (uppercase || bytes);
+}
+
+} // namespace
+
+bool Frontend::is_data_unit(std::span<const TokenId> unit) const {
+    std::string once;
+    for (const TokenId token : unit) { once += token_bytes(token); }
+    // A unit can begin or end inside a UTF-8 sequence, which its next copy completes.
+    std::string bytes      = once + once;
+    const std::string text = consume_generated_utf8(bytes);
+    const auto codepoints  = ninfer::text::unicode_internal::utf8_codepoints(text, "loop unit");
+    return std::ranges::any_of(codepoints,
+                               [](const auto& codepoint) {
+                                   return ninfer::text::unicode_internal::is_number(
+                                       codepoint.value);
+                               }) ||
+           std::ranges::none_of(codepoints,
+                                [](const auto& codepoint) {
+                                    return ninfer::text::unicode_internal::is_letter(
+                                        codepoint.value);
+                                }) ||
+           is_hex_unit(std::move(once));
+}
+
+std::optional<Frontend::Continuation> Frontend::continue_generation(
+    std::vector<TokenId> prompt, std::vector<TokenId> kept, const OutputSession& source,
+    bool close_reasoning, const StopPolicy& caller_stop, const OutputOptions& output,
+    bool generation_recovery, runtime::ReasoningLimitAction action) const {
+    if (!can_continue_generation()) {
+        throw std::logic_error("the prompt format cannot resume an attempt");
+    }
+    if (source.impl_ == nullptr || source.impl_->preview_ready) {
+        throw std::logic_error("a continuation requires a committed output session");
+    }
+    const auto start = Clock::now();
+    if (close_reasoning) { kept.push_back(impl_->reasoning_end_token); }
+    auto data                 = std::make_unique<PreparedPromptData>();
+    data->tool_output_enabled = source.impl_->tool_output_enabled;
+    data->token_grammar       = source.impl_->grammar_data;
+    data->identity.rewrite_checkpoint =
+        RewriteCheckpointSpec{.kind     = RewriteCheckpointKind::ResponseReplay,
+                              .frontier = checked_token_count(prompt.size())};
+    data->token_ids = std::move(prompt);
+
+    PreparedPrompt continued(std::move(data));
+    Continuation result{.prompt    = {},
+                        .session   = make_output_session(continued, caller_stop, output,
+                                                         generation_recovery, nullptr, action),
+                        .kept      = {},
+                        .reasoning = {}};
+    // The session splits a round where the next token's eligible domain changes.
+    for (std::span<const TokenId> rest(kept); !rest.empty();) {
+        const auto decision = result.session.preview(rest, checked_token_count(rest.size() + 1),
+                                                     FinishReason::OutputLimit);
+        if (decision.finished()) { return std::nullopt; }
+        if (decision.accepted_tokens == 0) {
+            throw std::logic_error("a continuation kept a token that its attempt rejected");
+        }
+        for (const auto& delta : result.session.commit_preview()) {
+            if (delta.channel == OutputChannel::Reasoning) { result.reasoning += delta.text; }
+        }
+        rest = rest.subspan(decision.accepted_tokens);
+    }
+    auto& state           = result.session.impl_->state;
+    state.reasoning_limit = source.impl_->state.reasoning_limit;
+    // The model did not choose to end its reasoning, so its end of turn may not follow at once. A
+    // grammar decides that for constrained content.
+    if (close_reasoning && !state.constrained_content) { state.require_initial_content = true; }
+
+    auto& tokens = continued.data_->token_ids;
+    tokens.insert(tokens.end(), kept.begin(), kept.end());
+    (void)checked_token_count(tokens.size());
+    assign_text_positions(*continued.data_);
+    continued.data_->prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
+    result.prompt                    = std::move(continued);
+    result.kept                      = std::move(kept);
+    return result;
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

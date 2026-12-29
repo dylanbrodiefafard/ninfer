@@ -26,6 +26,9 @@ struct Options {
     KvCapacityPolicy kv_capacity = KvCapacityPolicy::automatic();
     std::optional<std::uint32_t> kv_idle_timeout;
     std::optional<std::uint32_t> kv_idle_headroom;
+    std::optional<std::uint32_t> kv_expert_floor;
+    std::optional<std::uint32_t> kv_idle_floor_timeout;
+    std::optional<std::uint32_t> kv_idle_tool_timeout;
     std::size_t kv_ram_capacity_bytes   = 0;
     std::uint32_t kv_ram_system_prompts = 0;
     std::size_t kv_disk_capacity_bytes  = 0;
@@ -53,7 +56,14 @@ struct Options {
     std::optional<std::uint64_t> expert_ram_capacity_bytes;
     std::filesystem::path expert_route_profile_path;
     std::filesystem::path speculation_log_path;
-    std::optional<std::string> expert_helper_pci;
+    std::vector<std::string> expert_helper_pci;
+    std::optional<ExpertHelperDispatch> expert_helper_dispatch;
+    std::optional<ExpertHelperReturn> expert_helper_return;
+    std::optional<RoutedPrepare> routed_prepare;
+    std::filesystem::path expert_counts_path;
+    bool expert_mirror_any = false;
+    OutputHead output_head = OutputHead::Bf16;
+    std::filesystem::path expert_counts_history_path;
     ExpertResidencyOptions expert_residency;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;

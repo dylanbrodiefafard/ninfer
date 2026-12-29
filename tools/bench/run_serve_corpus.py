@@ -97,7 +97,7 @@ KV_CACHE_LOG_NAMES = {
 RUN_ARTIFACT_TYPE = "ninfer_serve_corpus_result"
 RUN_SCHEMA_VERSION = 5
 SERVER_LOG_ARTIFACT_TYPE = "ninfer_serve_request_log"
-SERVER_LOG_SCHEMA_VERSION = 24
+SERVER_LOG_SCHEMA_VERSION = 28
 STARTUP_TIMEOUT_SECONDS = 1800.0
 REQUEST_TIMEOUT_SECONDS = 24.0 * 60.0 * 60.0
 LOG_EVENT_TIMEOUT_SECONDS = 10.0
@@ -176,7 +176,9 @@ class ServerLogTail:
                 raise CampaignError(f"invalid serving JSONL record in {self.path}: {exc}") from exc
             if not isinstance(event, dict):
                 raise CampaignError(f"serving JSONL record is not an object in {self.path}")
-            self.pending.append(event)
+            # Per-step telemetry is not part of the corpus result or its request correlation.
+            if event.get("event") != "prefill_step":
+                self.pending.append(event)
 
     def wait_for(
         self,
@@ -546,6 +548,9 @@ def validate_server_start(
         "speculative_draft_window": engine.get("speculative_draft_window"),
         "proposal_head": engine.get("proposal_head"),
     }
+    proposal_head = "none"
+    if spec.speculative_backend == "dflash":
+        proposal_head = "optimized" if lm_head_draft else "full"
     expected = {
         "device": device,
         "max_context": 262144,
@@ -556,7 +561,7 @@ def validate_server_start(
         "prefix_reuse": False,
         "speculative_backend": spec.speculative_backend,
         "speculative_draft_window": spec.draft_tokens,
-        "proposal_head": "optimized" if spec.draft_tokens and lm_head_draft else "full",
+        "proposal_head": proposal_head,
     }
     if actual != expected:
         raise CampaignError(f"server_start Engine configuration mismatch: {actual!r}")

@@ -2,10 +2,10 @@
 // between registered host memory and device buffers, through the mailbox's own HIP objects
 // (HipHostRegistration, HipStream, hip_copy_to_device, hip_copy_to_host in core/hip_device.h).
 //
-// The mailbox's host memory is CUDA-owned (cudaHostAlloc, mapped and portable) and registered
-// with HIP by hipHostRegister(hipHostRegisterMapped). This probe uses no CUDA: its host memory
-// is anonymous page-aligned memory, populated before registration as cudaHostAlloc returns it,
-// then registered by the same HipHostRegistration. `--host hip-pinned` uses hipHostMalloc
+// The mailbox's host memory is private anonymous memory that CUDA pins (cudaHostRegister) and
+// hipHostRegister(hipHostRegisterMapped) registers with HIP. This probe uses no CUDA: its host
+// memory is populated anonymous page-aligned memory without that pin, registered by the same
+// HipHostRegistration. `--host hip-pinned` uses hipHostMalloc
 // staging (HipPinnedBuffer) instead.
 //
 // Per token count T, both directions move T x 2560 x 2 bytes (BF16 activations to the helper, a

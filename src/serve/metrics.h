@@ -29,6 +29,10 @@ inline constexpr std::string_view kMetricFamilies[] = {
     "ninfer_build_info",
     "ninfer_max_context_tokens",
     "ninfer_prefill_chunk_tokens",
+    "ninfer_prefill_step_records_dropped_total",
+    "ninfer_decode_round_p50_seconds",
+    "ninfer_decode_round_p99_seconds",
+    "ninfer_committed_token_gap_p99_seconds",
     "ninfer_pending_timeout_seconds",
     "ninfer_default_max_tokens",
     "ninfer_keep_frac",
@@ -92,6 +96,7 @@ inline constexpr std::string_view kMetricFamilies[] = {
     "ninfer_routed_expert_record_bytes",
     "ninfer_routed_expert_records",
     "ninfer_routed_expert_slots",
+    "ninfer_expert_helper_queue_evictions_total",
     "ninfer_kv_ram_capacity_bytes",
     "ninfer_kv_ram_used_bytes",
     "ninfer_kv_ram_entries",
@@ -170,6 +175,8 @@ struct HttpRouteClass {
 
 struct ScrapeInputs {
     ninfer::RuntimeStats stats;
+    std::uint32_t prefill_chunk_tokens = 0;
+    ninfer::ServingLatency latency{};
     std::size_t http_in_flight   = 0;
     std::size_t response_records = 0;
     std::size_t response_bytes   = 0;

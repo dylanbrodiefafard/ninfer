@@ -8,17 +8,24 @@
 #include "serve/request.h"
 #include "serve/serve_options.h"
 
+#include <nlohmann/json.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <mutex>
+#include <span>
 #include <optional>
 #include <string>
 
 namespace ninfer::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 24;
+inline constexpr int kRequestLogSchemaVersion        = 28;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
+
+// Shared representation of cumulative metrics and interval log samples.
+[[nodiscard]] nlohmann::ordered_json
+helper_queue_evictions_json(const HelperQueueEvictionStats& helpers);
 
 [[nodiscard]] inline const char* finish_reason_name(ninfer::FinishReason reason) {
     switch (reason) {
@@ -119,6 +126,10 @@ struct RequestLogContext {
     bool enable_thinking                   = true;
     bool preserve_thinking                 = false;
     bool preserve_thinking_semantic_change = false;
+    // ResolvedRequestSemantics' fields of the same names.
+    bool hide_reasoning                  = false;
+    std::uint32_t output_token_allowance = 0;
+    bool schema_strict_defaulted         = false;
     ninfer::ResolvedSamplingParameters sampling;
     double synchronous_prepare_seconds = 0;
 };
@@ -155,6 +166,8 @@ struct ServerLogEnvironment {
 };
 
 struct ThroughputReport {
+    std::uint32_t prefill_chunk_tokens = 0;
+    ninfer::ServingLatency latency{};
     double interval_seconds               = 0.0;
     std::uint64_t computed_prefill_tokens = 0;
     std::uint64_t committed_decode_tokens = 0;
@@ -233,6 +246,8 @@ std::string format_request_error_json(const std::string& server_instance_id,
 std::string format_recovery_event_json(const std::string& server_instance_id,
                                        std::uint64_t timestamp_unix_ms, std::uint64_t request_id,
                                        const ninfer::RecoveryEvent& event);
+std::string format_prefill_step_json(const std::string& server_instance_id,
+                                     const ninfer::PrefillStepObservation& step);
 std::string format_throughput_json(const std::string& server_instance_id,
                                    std::uint64_t timestamp_unix_ms, const ThroughputReport& report);
 
@@ -266,6 +281,7 @@ public:
                              const ninfer::ReasoningLimitStats* reasoning_limit = nullptr);
     void write_recovery(std::uint64_t request_id, const ninfer::RecoveryEvent& event);
     void write_throughput(const ThroughputReport& report);
+    void write_prefill_steps(std::span<const ninfer::PrefillStepObservation> steps);
 
 private:
     void append(const std::string& record);

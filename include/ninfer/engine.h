@@ -105,6 +105,14 @@ public:
     [[nodiscard]] LoadSummary load_summary() const;
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;
+
+    // Concurrent control and observation for the serving process. Taking observations drains
+    // the bounded handoff; the serving reporter is its sole consumer. Overflow is reported in
+    // RuntimeStats.
+    [[nodiscard]] PrefillChunkUpdate set_prefill_chunk(std::uint32_t tokens);
+    [[nodiscard]] std::uint32_t effective_prefill_chunk() const;
+    [[nodiscard]] std::vector<PrefillStepObservation> take_prefill_steps();
+    [[nodiscard]] ServingLatency take_serving_latency();
     // Reports worker availability without waiting for GPU execution or cache-tier cleanup.
     [[nodiscard]] bool available() const;
     void reset_memory_peaks() noexcept;

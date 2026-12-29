@@ -85,6 +85,30 @@ function(ninfer_add_fused_linear_test name source common)
 endfunction()
 
 # Artifact framing and model-independent runtime contracts.
+# The Mistral 5 family's expert cache policy: host only, no GPU runtime linked.
+add_executable(ninfer_mistral5_expert_cache_policy_test
+  targets/mistral5/test_expert_cache_policy.cpp)
+target_link_libraries(ninfer_mistral5_expert_cache_policy_test PRIVATE
+  ninfer_mistral5_expert_cache_policy)
+add_test(NAME ninfer_mistral5_expert_cache_policy_test COMMAND ${NINFER_TEST_LAUNCHER}
+  $<TARGET_FILE:ninfer_mistral5_expert_cache_policy_test>)
+set_tests_properties(ninfer_mistral5_expert_cache_policy_test PROPERTIES LABELS cpu)
+# The expert helper's placement planner and split masks: host code only, no GPU.
+ninfer_add_test(ninfer_mistral5_nano_expert_placement_test
+  SOURCES targets/mistral5_nano/test_expert_placement_planner.cpp
+  LIBRARIES ninfer_mistral5_nano)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_expert_placement_test mistral5_nano)
+set_tests_properties(ninfer_mistral5_nano_expert_placement_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_mistral5_nano_expert_counts_file_test
+  SOURCES targets/mistral5_nano/test_expert_counts_file.cpp
+  LIBRARIES ninfer_mistral5_nano)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_expert_counts_file_test mistral5_nano)
+set_tests_properties(ninfer_mistral5_nano_expert_counts_file_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_mistral5_nano_expert_counts_history_test
+  SOURCES targets/mistral5_nano/test_expert_counts_history.cpp
+  LIBRARIES ninfer_mistral5_nano)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_expert_counts_history_test mistral5_nano)
+set_tests_properties(ninfer_mistral5_nano_expert_counts_history_test PROPERTIES LABELS cpu)
 # Experimental Qwen3.8-Flash-Next runtime pieces (CPU and direct I/O; no GPU).
 # Helper startup's fixed-cache budget: header-only arithmetic, no GPU runtime linked.
 add_executable(ninfer_flash_next_graph_memory_test targets/qwen3_8_flash_next/test_graph_memory.cpp)
@@ -107,6 +131,9 @@ ninfer_add_test(ninfer_flash_next_expert_side_table_test
   SOURCES targets/qwen3_8_flash_next/test_expert_side_table.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
 set_tests_properties(ninfer_flash_next_expert_side_table_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_moe_mxfp4_decode_test
+  SOURCES ops/test_moe_mxfp4_decode.cpp)
+set_tests_properties(ninfer_moe_mxfp4_decode_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_flash_next_expert_directory_test
   SOURCES targets/qwen3_8_flash_next/test_expert_directory.cpp
   LIBRARIES ninfer_qwen3_8_flash_next)
@@ -185,17 +212,70 @@ ninfer_mistral5_leaf(ninfer_mistral5_nano_program_real_test mistral5_nano)
 target_include_directories(ninfer_mistral5_nano_program_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 set_tests_properties(ninfer_mistral5_nano_program_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# The expert helpers' split of the forward pass, with a stand-in for the helpers on the primary.
+ninfer_add_test(ninfer_mistral5_nano_forward_split_real_test NEEDS_SOURCE_DIR
+  SOURCES targets/mistral5_nano/test_forward_split_real.cpp
+  LIBRARIES ninfer_mistral5_nano ninfer_engine)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_forward_split_real_test mistral5_nano)
+target_include_directories(ninfer_mistral5_nano_forward_split_real_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
+set_tests_properties(ninfer_mistral5_nano_forward_split_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# How much a prefill and decode rounds gain by running at the same time on the RTX 5090: a
+# measurement, run by hand (tests/targets/mistral5_nano/bench_overlap.cpp).
+ninfer_add_test(ninfer_mistral5_nano_overlap_bench NO_DEFAULT_TEST
+  SOURCES targets/mistral5_nano/bench_overlap.cpp targets/mistral5_nano/bench_overlap_hold.cu
+  LIBRARIES ninfer_mistral5_nano ninfer_engine)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_overlap_bench mistral5_nano)
+target_include_directories(ninfer_mistral5_nano_overlap_bench PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
+# The helper mode's expert memory on the primary alone, with a sparse stand-in for the artifact.
+ninfer_add_test(ninfer_mistral5_nano_expert_cache_residency_test
+  SOURCES targets/mistral5_nano/test_expert_cache_residency.cpp
+    targets/mistral5_nano/test_expert_cache_residency_read.cu
+  LIBRARIES ninfer_mistral5_nano)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_expert_cache_residency_test mistral5_nano)
+set_tests_properties(ninfer_mistral5_nano_expert_cache_residency_test PROPERTIES
+  SKIP_RETURN_CODE 77 LABELS cuda TIMEOUT 300)
+# The lanes' state while a round's fold is still queued on another stream; no artifact.
+ninfer_add_test(ninfer_mistral5_nano_state_fold_test
+  SOURCES targets/mistral5_nano/test_state_fold.cpp
+  LIBRARIES ninfer_mistral5_nano)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_state_fold_test mistral5_nano)
+set_tests_properties(ninfer_mistral5_nano_state_fold_test PROPERTIES
+  SKIP_RETURN_CODE 77 LABELS cuda)
+# The draft limit of wide mistral5-nano rounds: host arithmetic and the chain controller.
+ninfer_add_test(ninfer_mistral5_nano_round_columns_test
+  SOURCES targets/mistral5_nano/test_round_columns.cpp)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_round_columns_test mistral5_nano)
+set_tests_properties(ninfer_mistral5_nano_round_columns_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_mistral5_nano_routed_prepare_test
+  SOURCES targets/mistral5_nano/test_routed_prepare.cpp)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_routed_prepare_test mistral5_nano)
+set_tests_properties(ninfer_mistral5_nano_routed_prepare_test PROPERTIES LABELS cpu)
 # mistral5-nano through the public Engine on the real artifact: concurrency, retention, RAM/SSD
 # tiers and live suspension, one Engine per mode, each without and with the MTP drafter
 # (tests/targets/mistral5_nano/test_engine_real.cpp).
-ninfer_add_test(ninfer_mistral5_nano_engine_real_test NO_DEFAULT_TEST
+ninfer_add_test(ninfer_mistral5_nano_engine_real_test NO_DEFAULT_TEST NEEDS_SOURCE_DIR
   SOURCES targets/mistral5_nano/test_engine_real.cpp
   LIBRARIES ninfer_engine ninfer_mistral5_nano)
 ninfer_mistral5_leaf(ninfer_mistral5_nano_engine_real_test mistral5_nano PACKAGE)
 target_include_directories(ninfer_mistral5_nano_engine_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/mistral5_nano/export)
-foreach(mode IN ITEMS engine retained ram-tiers disk-tiers live-tiers)
+foreach(mode IN ITEMS engine live-tiers)
+  string(REPLACE "-" "_" test_mode "${mode}")
+  add_test(NAME ninfer_mistral5_nano_${test_mode}_rescored_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER}
+      $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --${mode} --mtp --rescored)
+  set_tests_properties(ninfer_mistral5_nano_${test_mode}_rescored_real_test
+    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+endforeach()
+add_test(NAME ninfer_mistral5_nano_masked_rescored_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --masked-mtp --rescored)
+set_tests_properties(ninfer_mistral5_nano_masked_rescored_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 1800)
+foreach(mode IN ITEMS engine retained ram-tiers disk-tiers live-tiers loops)
   string(REPLACE "-" "_" test_mode "${mode}")
   add_test(NAME ninfer_mistral5_nano_${test_mode}_real_test
     COMMAND ${NINFER_TEST_LAUNCHER}
@@ -311,7 +391,11 @@ ninfer_add_test(ninfer_tensor_test       SOURCES test_tensor.cpp)
 ninfer_add_test(ninfer_arena_test        SOURCES test_arena.cpp)
 ninfer_add_test(ninfer_request_memory_test SOURCES test_request_memory.cpp)
 ninfer_add_test(ninfer_idle_lane_policy_test SOURCES test_idle_lane_policy.cpp)
+ninfer_add_test(ninfer_idle_log_policy_test SOURCES test_idle_log_policy.cpp NEEDS_SOURCE_DIR)
+ninfer_add_test(ninfer_kv_idle_log_test SOURCES test_kv_idle_log.cpp NEEDS_SOURCE_DIR)
 ninfer_add_test(ninfer_admission_policy_test SOURCES test_admission_policy.cpp)
+ninfer_add_test(ninfer_serving_schedule_test SOURCES test_serving_schedule.cpp)
+set_tests_properties(ninfer_serving_schedule_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_kv_capacity_test SOURCES test_kv_capacity.cpp)
 ninfer_add_test(ninfer_typical_cycle_test SOURCES test_typical_cycle.cpp)
 ninfer_add_test(ninfer_adaptive_draft_test SOURCES test_adaptive_draft.cpp)
@@ -386,6 +470,8 @@ ninfer_add_test(ninfer_qwen3_6_recovery_executor_test
 target_include_directories(ninfer_qwen3_6_recovery_executor_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/impl)
+# Its stand-in Programs have no device work: no GPU.
+set_tests_properties(ninfer_qwen3_6_recovery_executor_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_qwen3_6_schema_grammar_test
   SOURCES targets/qwen3_6/test_schema_grammar.cpp
   LIBRARIES ninfer_token_grammar)
@@ -605,9 +691,17 @@ ninfer_add_test(ninfer_cli_options_test
   SOURCES test_cli_options.cpp
           ${PROJECT_SOURCE_DIR}/apps/cli/options.cpp)
 target_include_directories(ninfer_cli_options_test PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+# The target libraries use the frontend that ninfer_engine holds, and ninfer_engine uses them: the
+# linker must search the archives again.
 ninfer_add_test(ninfer_product_startup_test
   SOURCES test_product_startup.cpp
-  LIBRARIES ninfer_product_startup)
+  LIBRARIES ninfer_product_startup
+    "$<LINK_GROUP:RESCAN,ninfer_engine,ninfer_qwen3_8_flash_next,ninfer_qwen4_35b_a3b,ninfer_mistral5_nano>")
+target_include_directories(ninfer_product_startup_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/export
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export
+  ${PROJECT_SOURCE_DIR}/src/targets/mistral5_nano/export)
 ninfer_add_test(ninfer_serve_system_prepend_real_test
   SOURCES test_serve_system_prepend_real.cpp
   LIBRARIES ninfer_serve ninfer_engine)
@@ -659,6 +753,8 @@ set(ninfer_op_tests
   layer_norm
   embedding
   argmax
+  rescore_logits
+  mxfp8_encode
   nll_from_logits
   token_logprobs
   gdn_gating
@@ -700,6 +796,8 @@ ninfer_add_op_test(ninfer_gqa_attention_test
   SOURCES ops/test_gqa_attention.cpp
   LIBRARIES ninfer_ops)
 ninfer_add_sanitizer_cases(ninfer_a4_activation_test)
+ninfer_add_sanitizer_cases(ninfer_rescore_logits_test)
+ninfer_add_sanitizer_cases(ninfer_mxfp8_encode_test)
 add_test(NAME ninfer_moe_expert_cache_refill_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_moe_expert_cache_test> --refill)
 set_tests_properties(ninfer_moe_expert_cache_refill_test PROPERTIES LABELS "kernel;sanitizer;racecheck")
@@ -761,6 +859,7 @@ ninfer_add_linear_test(ninfer_linear_mxfp8_a16_test ops/linear/test_mxfp8_a16.cp
 ninfer_add_linear_test(ninfer_linear_mxfp8_a8_test ops/linear/test_mxfp8_a8.cpp)
 ninfer_add_linear_test(ninfer_linear_nvfp4_a4_test ops/linear/test_nvfp4_a4.cpp)
 ninfer_add_op_test(ninfer_nvfp4_codec_test SOURCES ops/test_nvfp4_codec.cu LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_dsa_dot_error_test SOURCES ops/test_dsa_dot_error.cu LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_attn_input_proj_test
   SOURCES ops/test_attn_input_proj.cpp
   LIBRARIES ninfer_ops)
@@ -920,7 +1019,115 @@ add_test(NAME ninfer_expert_mailbox_word_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_word_test>)
 set_tests_properties(ninfer_expert_mailbox_word_test PROPERTIES LABELS cpu)
 
+add_executable(ninfer_expert_stall_watch_test test_expert_stall_watch.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/expert_stall_watch.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/unrecoverable_failure.cpp)
+target_include_directories(ninfer_expert_stall_watch_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(ninfer_expert_stall_watch_test PRIVATE Threads::Threads)
+add_test(NAME ninfer_expert_stall_watch_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_stall_watch_test>)
+set_tests_properties(ninfer_expert_stall_watch_test PROPERTIES LABELS cpu)
+add_test(NAME ninfer_expert_stall_mask_cleanup_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_stall_watch_test> mask-cleanup)
+set_tests_properties(ninfer_expert_stall_mask_cleanup_test PROPERTIES LABELS "cpu;slow" TIMEOUT 30)
+add_test(NAME ninfer_expert_stall_progressing_mask_cleanup_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_stall_watch_test> progressing-mask-cleanup)
+set_tests_properties(ninfer_expert_stall_progressing_mask_cleanup_test
+  PROPERTIES LABELS "cpu;slow" TIMEOUT 30)
+
 if(NINFER_ENABLE_HIP_EXPERT_HELPER)
+  # The helper's queue events are read from text and the process's end is host code: neither needs
+  # a card. The sources need the AMD driver's header, so the test exists in HIP builds only.
+  add_executable(ninfer_kfd_queue_events_test test_kfd_queue_events.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/kfd_queue_evictions.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/unrecoverable_failure.cpp)
+  target_include_directories(ninfer_kfd_queue_events_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  add_test(NAME ninfer_kfd_queue_events_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_kfd_queue_events_test>)
+  set_tests_properties(ninfer_kfd_queue_events_test PROPERTIES LABELS cpu)
+
+  # The helper refuses to start without the driver settings, before any CUDA or HIP call: no GPU.
+  ninfer_add_test(ninfer_mistral5_nano_helper_start_test
+    SOURCES targets/mistral5_nano/test_expert_helper_start.cpp
+    LIBRARIES ninfer_mistral5_nano)
+  ninfer_mistral5_leaf(ninfer_mistral5_nano_helper_start_test mistral5_nano)
+  set_target_properties(ninfer_mistral5_nano_helper_start_test PROPERTIES LINKER_LANGUAGE CXX)
+  set_tests_properties(ninfer_mistral5_nano_helper_start_test PROPERTIES LABELS cpu)
+  # Every record of the helper's bank against the artifact's, computed on both cards.
+  ninfer_add_test(ninfer_mistral5_nano_expert_bank_real_test
+    SOURCES targets/mistral5_nano/test_expert_bank_real.cpp
+    LIBRARIES ninfer_mistral5_nano ninfer_engine)
+  ninfer_mistral5_leaf(ninfer_mistral5_nano_expert_bank_real_test mistral5_nano)
+  target_include_directories(ninfer_mistral5_nano_expert_bank_real_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
+  set_target_properties(ninfer_mistral5_nano_expert_bank_real_test PROPERTIES LINKER_LANGUAGE CXX)
+  set_tests_properties(ninfer_mistral5_nano_expert_bank_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 900
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  # A prefill step beside rounds on both cards: exact results, and the time it saves.
+  ninfer_add_test(ninfer_mistral5_nano_overlap_real_test NEEDS_SOURCE_DIR
+    SOURCES targets/mistral5_nano/test_overlap_real.cpp
+    LIBRARIES ninfer_mistral5_nano ninfer_engine)
+  ninfer_mistral5_leaf(ninfer_mistral5_nano_overlap_real_test mistral5_nano)
+  target_include_directories(ninfer_mistral5_nano_overlap_real_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
+  set_target_properties(ninfer_mistral5_nano_overlap_real_test PROPERTIES LINKER_LANGUAGE CXX)
+  set_tests_properties(ninfer_mistral5_nano_overlap_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 1800
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  # The same with the most lanes a Program serves, 23 of them decoding beside the prefill.
+  ninfer_add_test(ninfer_mistral5_nano_overlap_wide_real_test NEEDS_SOURCE_DIR
+    SOURCES targets/mistral5_nano/test_overlap_real.cpp
+    LIBRARIES ninfer_mistral5_nano ninfer_engine)
+  ninfer_mistral5_leaf(ninfer_mistral5_nano_overlap_wide_real_test mistral5_nano)
+  target_compile_definitions(ninfer_mistral5_nano_overlap_wide_real_test PRIVATE
+    NINFER_OVERLAP_LANES=24)
+  target_include_directories(ninfer_mistral5_nano_overlap_wide_real_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
+  set_target_properties(ninfer_mistral5_nano_overlap_wide_real_test PROPERTIES LINKER_LANGUAGE CXX)
+  set_tests_properties(ninfer_mistral5_nano_overlap_wide_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 1800
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  add_test(NAME ninfer_mistral5_nano_concurrent_return_overlap_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_mistral5_nano_overlap_wide_real_test>
+      --widths-check --expert-helper-return concurrent)
+  add_test(NAME ninfer_mistral5_nano_return_identity_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test>
+      --return-identity --mtp --expert-helper-return concurrent:1)
+  set_tests_properties(ninfer_mistral5_nano_concurrent_return_overlap_real_test
+    ninfer_mistral5_nano_return_identity_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 1800
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  # The Program and the Engine with the helper, both cards. Each Engine fills the bank anew, so
+  # these share their starts: --helper-replay runs both drafting variants in one process.
+  add_test(NAME ninfer_mistral5_nano_helper_replay_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER}
+      $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --helper-replay)
+  # The same with one hardware queue on the RTX 5090, where a wait blocks the work that was queued
+  # behind it: a wait queued before what ends it hangs here. The compute, link and answer streams
+  # share it; CUDA may keep streams of another priority (side, latent) apart.
+  add_test(NAME ninfer_mistral5_nano_helper_replay_one_queue_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER}
+      $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --helper-replay)
+  set_tests_properties(ninfer_mistral5_nano_helper_replay_one_queue_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 1800
+    ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=1;HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  add_test(NAME ninfer_mistral5_nano_helper_engine_mtp_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER}
+      $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --engine --mtp --with-helper)
+  add_test(NAME ninfer_mistral5_nano_helper_live_tiers_mtp_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER}
+      $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --live-tiers --mtp --with-helper)
+  add_test(NAME ninfer_mistral5_nano_helper_loops_mtp_real_test
+    COMMAND ${NINFER_TEST_LAUNCHER}
+      $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --loops --mtp --with-helper)
+  set_tests_properties(ninfer_mistral5_nano_helper_replay_real_test
+    ninfer_mistral5_nano_helper_engine_mtp_real_test
+    ninfer_mistral5_nano_helper_live_tiers_mtp_real_test
+    ninfer_mistral5_nano_helper_loops_mtp_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 1800
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  set_target_properties(ninfer_mistral5_nano_engine_real_test PROPERTIES LINKER_LANGUAGE CXX)
   # Adaptive residency's executor against a simulated device: host code only, no GPU.
   ninfer_add_test(ninfer_flash_next_expert_movement_test
     SOURCES targets/qwen3_8_flash_next/test_expert_movement.cpp
@@ -942,11 +1149,96 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     LIBRARIES ninfer_qwen3_8_flash_next Threads::Threads)
   ninfer_qwen4_leaf(ninfer_expert_mailbox_test qwen3_8_flash_next)
   set_target_properties(ninfer_expert_mailbox_test PROPERTIES LINKER_LANGUAGE CXX)
+  # The start condition of the driver-memory settings; no device.
+  add_test(NAME ninfer_expert_mailbox_driver_memory_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> driver-memory)
+  set_tests_properties(ninfer_expert_mailbox_driver_memory_test PROPERTIES
+    LABELS "cpu" TIMEOUT 10)
+  add_test(NAME ninfer_expert_mailbox_prefill_sparse_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-sparse)
+  set_tests_properties(ninfer_expert_mailbox_prefill_sparse_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 90)
+  add_test(NAME ninfer_expert_mailbox_prefill_blocked_acquire_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-blocked-acquire)
+  set_tests_properties(ninfer_expert_mailbox_prefill_blocked_acquire_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 45)
+  # Forced reclaim of the mailbox's pages under the settings a Nano helper needs.
+  add_test(NAME ninfer_expert_mailbox_reclaim_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> reclaim)
+  set_tests_properties(ninfer_expert_mailbox_reclaim_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  add_test(NAME ninfer_expert_mailbox_host_abort_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-abort)
+  set_tests_properties(ninfer_expert_mailbox_host_abort_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60)
+  # The widest geometry, with scale planes, on both import routes.
+  add_test(NAME ninfer_expert_mailbox_iq_geometry_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> iq-geometry)
+  set_tests_properties(ninfer_expert_mailbox_iq_geometry_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 120)
+  add_test(NAME ninfer_expert_mailbox_iq_mapped_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> iq-mapped)
+  set_tests_properties(ninfer_expert_mailbox_iq_mapped_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 120)
+  add_test(NAME ninfer_expert_mailbox_iq_mapped_failures_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> iq-mapped-failures)
+  set_tests_properties(ninfer_expert_mailbox_iq_mapped_failures_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 90)
+  # Mistral 5 Nano's geometry: Mapped at every width, publishes on a stream of their own, a prefill
+  # block of up to four sub-chunks, a captured decode round with a publish branch. The one-queue
+  # cases ask both runtimes for one hardware queue.
+  add_test(NAME ninfer_expert_mailbox_nano_geometry_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-geometry)
+  set_tests_properties(ninfer_expert_mailbox_nano_geometry_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 120)
+  add_test(NAME ninfer_expert_mailbox_nano_mapped_failures_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-mapped-failures)
+  set_tests_properties(ninfer_expert_mailbox_nano_mapped_failures_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 90)
+  add_test(NAME ninfer_expert_mailbox_nano_paired_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-paired)
+  set_tests_properties(ninfer_expert_mailbox_nano_paired_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip" TIMEOUT 120
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  add_test(NAME ninfer_expert_mailbox_nano_return_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-return)
+  set_tests_properties(ninfer_expert_mailbox_nano_return_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip" TIMEOUT 120
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0;CUDA_DEVICE_MAX_CONNECTIONS=1;GPU_MAX_HW_QUEUES=1")
+  add_test(NAME ninfer_expert_mailbox_nano_return_deadlines_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-return-deadlines)
+  set_tests_properties(ninfer_expert_mailbox_nano_return_deadlines_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip;slow" TIMEOUT 240
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  add_test(NAME ninfer_expert_mailbox_nano_routed_prepare_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-routed-prepare)
+  set_tests_properties(ninfer_expert_mailbox_nano_routed_prepare_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "cuda;hip" TIMEOUT 120
+    ENVIRONMENT "HSA_USE_SVM=0;HSA_USERPTR_FOR_PAGED_MEM=0")
+  add_test(NAME ninfer_expert_mailbox_nano_prefill_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-prefill)
+  set_tests_properties(ninfer_expert_mailbox_nano_prefill_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60)
+  add_test(NAME ninfer_expert_mailbox_nano_prefill_one_queue_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-prefill)
+  set_tests_properties(ninfer_expert_mailbox_nano_prefill_one_queue_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60
+    ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=1;GPU_MAX_HW_QUEUES=1")
+  add_test(NAME ninfer_expert_mailbox_nano_graph_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-graph)
+  set_tests_properties(ninfer_expert_mailbox_nano_graph_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60)
+  add_test(NAME ninfer_expert_mailbox_nano_graph_one_queue_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> nano-graph)
+  set_tests_properties(ninfer_expert_mailbox_nano_graph_one_queue_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60
+    ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=1;GPU_MAX_HW_QUEUES=1")
   add_test(NAME ninfer_expert_mailbox_prefill_cancel_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cancel)
   set_tests_properties(ninfer_expert_mailbox_prefill_cancel_test PROPERTIES
     LABELS "cuda;hip" TIMEOUT 90)
-  set_tests_properties(ninfer_expert_mailbox_test PROPERTIES LABELS "cuda;hip;slow" TIMEOUT 240)
+  set_tests_properties(ninfer_expert_mailbox_test PROPERTIES LABELS "cuda;hip;slow" TIMEOUT 330)
   add_test(NAME ninfer_expert_mailbox_host_exception_reuse_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-exception-reuse)
   set_tests_properties(ninfer_expert_mailbox_host_exception_reuse_test PROPERTIES
@@ -960,10 +1252,48 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> word-atomicity)
   set_tests_properties(ninfer_expert_mailbox_word_atomicity_test PROPERTIES
     LABELS "cuda;hip;slow" TIMEOUT 300)
+  # A request 70 s late, past the 20 s response wait and the 60 s until Linux resets a stuck drive.
+  add_test(NAME ninfer_expert_mailbox_slow_request_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> slow-request)
+  set_tests_properties(ninfer_expert_mailbox_slow_request_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 120)
+  # Poisons its CUDA context, so it needs its own process.
+  add_test(NAME ninfer_expert_mailbox_late_cuda_fault_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> late-cuda-fault)
+  set_tests_properties(ninfer_expert_mailbox_late_cuda_fault_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 120)
   add_test(NAME ninfer_expert_mailbox_late_finish_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> late-finish)
   set_tests_properties(ninfer_expert_mailbox_late_finish_test PROPERTIES
     LABELS "cuda;hip;slow" TIMEOUT 90)
+  add_test(NAME ninfer_expert_mailbox_group_prefill_progress_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> group-prefill-progress)
+  set_tests_properties(ninfer_expert_mailbox_group_prefill_progress_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 75)
+  # The watchdog, not the round deadline or test timeout, must end each process.
+  foreach(point IN ITEMS before-publish after-publish route-ids group-peer group-final)
+    if(point STREQUAL "route-ids")
+      set(phase "CUDA route-ID event")
+      set(helpers "none [(]host wait[)]")
+    elseif(point MATCHES "^group-")
+      set(phase "prefill response publication")
+      if(point STREQUAL "group-peer")
+        set(helpers "1")
+      else()
+        set(helpers "0, 1")
+      endif()
+    else()
+      set(phase "HIP compute stream join")
+      set(helpers "0")
+    endif()
+    add_test(NAME ninfer_expert_mailbox_stall-${point}_test
+      COMMAND ${CMAKE_COMMAND} "-DTEST_LAUNCHER=${NINFER_TEST_LAUNCHER}"
+        -DTEST_BINARY=$<TARGET_FILE:ninfer_expert_mailbox_test> -DSTALL_MODE=stall-${point}
+        "-DSTALL_PHASE=${phase}" "-DSTALL_HELPERS=${helpers}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/check_expert_stall_exit.cmake)
+    set_tests_properties(ninfer_expert_mailbox_stall-${point}_test PROPERTIES
+      LABELS "cuda;hip;slow" TIMEOUT 75)
+  endforeach()
   # Deliberate context poisoning belongs in its own process, never the sanitizer replay suite.
   add_test(NAME ninfer_expert_mailbox_async_error_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> async-error)
@@ -972,6 +1302,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_test(NAME ninfer_expert_mailbox_prefill_cuda_fault_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> prefill-cuda-fault)
   set_tests_properties(ninfer_expert_mailbox_prefill_cuda_fault_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 30)
+  add_test(NAME ninfer_expert_mailbox_publish_cuda_fault_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> publish-cuda-fault)
+  set_tests_properties(ninfer_expert_mailbox_publish_cuda_fault_test PROPERTIES
     LABELS "cuda;hip;slow" TIMEOUT 30)
   # One 30 s prefill wait deadline, then prompt exits of the queued acquires.
   add_test(NAME ninfer_expert_mailbox_prefill_stall_test
@@ -1027,4 +1361,12 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_test(NAME ninfer_moe_helper_experts_test
     COMMAND $<TARGET_FILE:ninfer_moe_helper_experts_test>)
   set_tests_properties(ninfer_moe_helper_experts_test PROPERTIES LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
+
+  add_executable(ninfer_moe_helper_nano_test ops/r9700/test_moe_helper_nano.hip)
+  ninfer_hip_target(ninfer_moe_helper_nano_test)
+  target_include_directories(ninfer_moe_helper_nano_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(ninfer_moe_helper_nano_test PRIVATE -ffp-contract=off)
+  target_link_libraries(ninfer_moe_helper_nano_test PRIVATE ninfer_hip_ops ninfer_hip_core Threads::Threads)
+  add_test(NAME ninfer_moe_helper_nano_test COMMAND $<TARGET_FILE:ninfer_moe_helper_nano_test>)
+  set_tests_properties(ninfer_moe_helper_nano_test PROPERTIES LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
 endif()

@@ -4,6 +4,9 @@
 
 namespace ninfer::targets::qwen3_8_flash_next::picker_prior {
 
+// Batch sizes the tables below cover: the target's lane limit.
+inline constexpr std::size_t kMaxRows = 12;
+
 // FX1 greedy fixed-arm grid (fdfe442b2). Root costs are ratios to K0 at the same C.
 struct SpeculativeBatchPolicy {
     std::int32_t fx1_arm;
@@ -14,8 +17,7 @@ struct SpeculativeBatchPolicy {
 // FX1 primary-only dispatch by compact batch. All narrower positive arms down to K1 were
 // measured, so a smaller configured ceiling can cap the table directly.
 [[nodiscard]] constexpr std::int32_t primary_arm(std::size_t rows, std::int32_t ceiling) {
-    constexpr std::array<std::int32_t, kMaximumConcurrency> kArms{3, 3, 2, 2, 2, 1,
-                                                                  1, 1, 1, 1, 1, 1};
+    constexpr std::array<std::int32_t, kMaxRows> kArms{3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1};
     return std::min(kArms.at(rows - 1U), ceiling);
 }
 
@@ -67,8 +69,8 @@ inline constexpr std::array<SpeculativeBatchPolicy, 8> kExpertHelperRows{{
      {{{0.823}, {0.810, 0.804}, {0.782, 0.801, 0.797}, {}, {}, {}, {}}},
      {1.49, 1.97, 2.40, 0, 0, 0, 0}},
 }};
-inline constexpr std::array<std::uint8_t, kMaximumConcurrency> kExpertHelperRowOfBatch{
-    0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 7, 7};
+inline constexpr std::array<std::uint8_t, kMaxRows> kExpertHelperRowOfBatch{0, 1, 2, 3, 4, 4,
+                                                                            5, 5, 5, 6, 7, 7};
 
 
 // K0 published tokens/s from the same grid (one token per row per replay).

@@ -61,6 +61,11 @@ struct GenerationMetrics {
     double media_fetch_seconds                       = 0;
     double queued_seconds                            = 0;
     double copy_hold_seconds                         = 0;
+    ninfer::QueueWaitSeconds queue_wait;
+    std::uint32_t prefill_steps          = 0;
+    double admission_setup_seconds       = 0.0;
+    double resident_prefix_setup_seconds = 0.0;
+    double first_token_setup_seconds     = 0.0;
     // HTTP handler clock minus engine e2e. Set by the HTTP layer, not the Engine.
     double http_tail_seconds = 0;
 };
@@ -118,6 +123,10 @@ struct PreparedRequest {
     bool enable_thinking                   = true;
     bool preserve_thinking                 = false;
     bool preserve_thinking_semantic_change = false;
+    // ResolvedRequestSemantics' fields of the same names.
+    bool hide_reasoning                  = false;
+    std::uint32_t output_token_allowance = 0;
+    bool schema_strict_defaulted         = false;
     std::shared_ptr<RequestLifetime> lifetime;
 };
 
@@ -135,6 +144,22 @@ public:
 
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
 
+    [[nodiscard]] ninfer::PrefillChunkUpdate set_prefill_chunk(std::uint32_t tokens) {
+        return engine_->set_prefill_chunk(tokens);
+    }
+
+    [[nodiscard]] std::uint32_t effective_prefill_chunk() const {
+        return engine_->effective_prefill_chunk();
+    }
+
+    [[nodiscard]] std::vector<ninfer::PrefillStepObservation> take_prefill_steps() {
+        return engine_->take_prefill_steps();
+    }
+
+    [[nodiscard]] ninfer::ServingLatency take_serving_latency() {
+        return engine_->take_serving_latency();
+    }
+
     [[nodiscard]] std::size_t in_flight_requests() const;
 
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const {
@@ -142,7 +167,8 @@ public:
     }
 
     [[nodiscard]] PreparedRequest prepare(const GenerationRequest& request,
-                                          std::function<bool()> is_cancelled = {}) const;
+                                          std::function<bool()> is_cancelled = {},
+                                          std::uint64_t observation_id       = 0) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& request,
                                           std::function<bool()> is_cancelled = {}) const;
 

@@ -215,6 +215,75 @@ int write_case(std::int32_t tokens, Placement placement, Updates updates,
     return failures;
 }
 
+// wide_residual_write_read against the separate Ops, whose bits it promises: in place with
+// `readers` readers, one or two updates.
+int write_read_case(std::int32_t tokens, std::size_t readers, Updates updates, std::uint32_t seed) {
+    const std::string label = "wide_residual_write_read T=" + std::to_string(tokens) +
+                              " readers=" + std::to_string(readers) +
+                              (updates == Updates::Two ? " two updates" : " one update");
+    const std::size_t words = static_cast<std::size_t>(kHidden) * tokens;
+    const auto random       = [&](std::size_t count, std::uint32_t salt, float low, float high) {
+        std::vector<float> values(count);
+        fill_uniform(values, seed + salt, low, high);
+        return encode_bf16(values);
+    };
+    const auto stream_bits  = encode_bf16(make_streams(tokens, seed));
+    const auto update_bits  = random(words, 1, -3.0F, 3.0F);
+    const auto second_bits  = random(words, 2, -3.0F, 3.0F);
+    const std::size_t bytes = words * sizeof(std::uint16_t);
+    auto separate           = upload(stream_bits.data(), bytes * kStreams);
+    auto joint              = upload(stream_bits.data(), bytes * kStreams);
+    auto device_update      = upload(update_bits.data(), bytes);
+    auto device_second      = upload(second_bits.data(), bytes);
+    constexpr std::array kGates{-0.4F, 1.6F,  0.05F, 2.5F,  -3.0F, 0.0F,
+                                0.7F,  -1.3F, 2.1F,  -0.2F, 0.4F,  -2.0F};
+    auto device_gates = upload(kGates.data(), sizeof(kGates));
+    const auto gates  = [&](std::size_t row) {
+        return Tensor(static_cast<float*>(device_gates.data()) + row * kStreams, DType::FP32,
+                      {kStreams});
+    };
+    const Tensor update(device_update.data(), DType::BF16, {kHidden, tokens});
+    const Tensor second = updates == Updates::Two
+                              ? Tensor(device_second.data(), DType::BF16, {kHidden, tokens})
+                              : Tensor{};
+    Tensor separate_streams(separate.data(), DType::BF16, {kHidden, kStreams, tokens});
+    Tensor joint_streams(joint.data(), DType::BF16, {kHidden, kStreams, tokens});
+
+    std::vector<GuardedDeviceBuffer> norms;
+    std::vector<GuardedDeviceBuffer> separate_x;
+    std::vector<GuardedDeviceBuffer> joint_x;
+    std::vector<ops::WideResidualReader> views;
+    ops::wide_residual_write(separate_streams, update, second, gates(0), gates(1), separate_streams,
+                             nullptr);
+    for (std::size_t r = 0; r < readers; ++r) {
+        const auto norm_bits = random(kHidden, 3 + static_cast<std::uint32_t>(r), 0.2F, 2.0F);
+        norms.push_back(upload(norm_bits.data(), norm_bits.size() * sizeof(std::uint16_t)));
+        separate_x.emplace_back(bytes);
+        joint_x.emplace_back(bytes);
+        views.push_back({.logits = gates(2 + r),
+                         .norm   = Tensor(norms.back().data(), DType::BF16, {kHidden}),
+                         .x      = Tensor(joint_x.back().data(), DType::BF16, {kHidden, tokens})});
+        Tensor x(separate_x.back().data(), DType::BF16, {kHidden, tokens});
+        ops::wide_residual_read(separate_streams, views.back().logits, views.back().norm, x,
+                                nullptr);
+    }
+    ops::wide_residual_write_read(joint_streams, update, second, gates(0), gates(1), joint_streams,
+                                  views, nullptr);
+    cuda_synchronize();
+
+    int failures = verify_exact((label + " streams").c_str(),
+                                from_device<std::uint16_t>(joint.data(), words * kStreams),
+                                from_device<std::uint16_t>(separate.data(), words * kStreams));
+    failures += joint.verify_guards(label + " streams");
+    for (std::size_t r = 0; r < readers; ++r) {
+        const std::string name = label + " reader " + std::to_string(r);
+        failures += verify_exact(name.c_str(), from_device<std::uint16_t>(joint_x[r].data(), words),
+                                 from_device<std::uint16_t>(separate_x[r].data(), words));
+        failures += joint_x[r].verify_guards(name);
+    }
+    return failures;
+}
+
 int invalid_argument_cases() {
     constexpr std::int32_t kTokens = 2;
     GuardedDeviceBuffer streams(static_cast<std::size_t>(kHidden) * kStreams * kTokens * 2);
@@ -263,6 +332,27 @@ int invalid_argument_cases() {
                                      out, nullptr);
         },
         "wide_residual_write accepted an update inside its output");
+    GuardedDeviceBuffer update(static_cast<std::size_t>(kHidden) * kTokens * 2);
+    const auto write_read = [&](std::vector<void*> outputs) {
+        std::vector<ops::WideResidualReader> readers;
+        for (void* output : outputs) {
+            readers.push_back({.logits = logits_tensor,
+                               .norm   = norm_tensor,
+                               .x      = Tensor(output, DType::BF16, {kHidden, kTokens})});
+        }
+        Tensor out(streams.data(), DType::BF16, {kHidden, kStreams, kTokens});
+        ops::wide_residual_write_read(
+            streams_tensor, Tensor(update.data(), DType::BF16, {kHidden, kTokens}), Tensor{},
+            logits_tensor, logits_tensor, out, readers, nullptr);
+    };
+    failures += expect_invalid_argument([&] { write_read({}); },
+                                        "wide_residual_write_read accepted no reader");
+    failures += expect_invalid_argument([&] { write_read({x.data(), x.data()}); },
+                                        "wide_residual_write_read accepted two readers with one x");
+    failures += expect_invalid_argument([&] { write_read({update.data()}); },
+                                        "wide_residual_write_read accepted x inside its update");
+    failures += expect_invalid_argument([&] { write_read({streams.data()}); },
+                                        "wide_residual_write_read accepted x inside the streams");
     return failures;
 }
 
@@ -280,6 +370,8 @@ int main(int argc, char** argv) {
             failures += read_case(3, kRead, 11U);
             failures += write_case(3, Placement::InPlace, Updates::Two, kWrite, kRetain, 13U);
             failures += write_case(3, Placement::Distinct, Updates::One, kWrite, kRetain, 17U);
+            failures += write_read_case(3, 1, Updates::One, 37U);
+            failures += write_read_case(3, 2, Updates::Two, 41U);
         } else {
             for (const std::int32_t tokens : {1, 7, 300}) {
                 failures += broadcast_case(tokens);
@@ -288,6 +380,14 @@ int main(int argc, char** argv) {
                     for (const Updates updates : {Updates::One, Updates::Two}) {
                         failures += write_case(tokens, placement, updates, kWrite, kRetain,
                                                23U + static_cast<std::uint32_t>(tokens));
+                    }
+                }
+            }
+            for (const std::int32_t tokens : {1, 4, 48, 1024}) {
+                for (const std::size_t readers : {1U, 2U}) {
+                    for (const Updates updates : {Updates::One, Updates::Two}) {
+                        failures += write_read_case(tokens, readers, updates,
+                                                    43U + static_cast<std::uint32_t>(tokens));
                     }
                 }
             }

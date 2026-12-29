@@ -167,10 +167,10 @@ ninfer::RequestOptions greedy(std::uint32_t outputs) {
 ninfer::EngineOptions engine_options(const Inputs& inputs, std::uint32_t lanes,
                                      std::uint32_t context, std::uint32_t kv_tokens) {
     ninfer::EngineOptions options;
-    options.artifact_path         = inputs.artifact;
-    options.ngram_table_path      = inputs.ngram_table;
-    options.speculative           = inputs.speculative;
-    options.expert_helper_pci     = inputs.expert_helper_pci;
+    options.artifact_path    = inputs.artifact;
+    options.ngram_table_path = inputs.ngram_table;
+    options.speculative      = inputs.speculative;
+    if (inputs.expert_helper_pci) { options.expert_helper_pci = {*inputs.expert_helper_pci}; }
     options.expert_residency.mode = inputs.expert_residency;
     if (inputs.expert_residency == ninfer::ExpertResidency::Adaptive) {
         // §17.6 test 10: parameters that move records within a suite's traffic.
@@ -1335,7 +1335,7 @@ void disk_close_before_drain(const Inputs& inputs, const ninfer::EngineOptions& 
         if (close_pending) {
             // No executor wait or cancellation precedes this close. The adapter owns draining
             // the destination's scatter and state transfers before its pages can be reused.
-            program.evict_retained_lane(0);
+            program.evict_retained_lane(0, 0);
             require(program.pending_disk_restore_ticket() == 0 && !program.has_retained_lane(0),
                     "closing an SSD destination left a live restore or lane");
         } else {
@@ -1347,7 +1347,7 @@ void disk_close_before_drain(const Inputs& inputs, const ninfer::EngineOptions& 
                         first.round.tokens.front() == expected.front(),
                     "SSD close/reopen changed the complete-state continuation");
             program.resolve_prefill_lane(0, true);
-            program.evict_retained_lane(0);
+            program.evict_retained_lane(0, 0);
         }
     }
     std::cout << "SSD destination close cancels its own pending restore; source restores exactly\n";
@@ -2794,7 +2794,7 @@ void helper_mirrors(const Inputs& inputs, std::string_view pci) {
 // across both requests. It does not compare different arithmetic profiles or claim model parity.
 void helper_smoke(const Inputs& inputs, std::string_view pci) {
     Inputs enabled            = inputs;
-    enabled.expert_helper_pci = ninfer::normalize_helper_pci(pci);
+    enabled.expert_helper_pci = {ninfer::normalize_helper_pci(pci)};
     {
         ninfer::Engine engine(engine_options(enabled, 1, 2048, 2048));
         const auto memory = engine.memory_summary();

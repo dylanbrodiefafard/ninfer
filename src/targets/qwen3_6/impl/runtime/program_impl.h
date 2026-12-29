@@ -365,8 +365,8 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
       dflash_verify_width(plan.dflash_verify_width), adaptive_draft(plan.adaptive_draft),
       p_less_draft_temperature(plan.p_less_draft_temperature), captured_ks(plan.captured_ks),
       dflash_shapes(plan.dflash_shapes), dflash_arms_by_batch([&] {
-          std::array<std::vector<std::uint32_t>, kMaximumConcurrency> arms;
-          for (std::uint32_t b = 1; b <= kMaximumConcurrency; ++b) {
+          std::array<std::vector<std::uint32_t>, kQwenMaximumConcurrency> arms;
+          for (std::uint32_t b = 1; b <= kQwenMaximumConcurrency; ++b) {
               arms[b - 1] = dflash_batch_arms(plan.dflash_shapes, b);
           }
           return arms;
@@ -1613,9 +1613,7 @@ ProgramImplCore::start_prefill_lane(std::uint32_t lane, PreparedPromptData&& pro
         }
         staged.elapsed_seconds = std::chrono::duration<double>(Clock::now() - started).count();
         request.lifecycle      = Lifecycle::Prefilling;
-        const runtime::PrefillStepResult first = advance_prefill(sequence, request, pace);
-        sequence.use_tick                      = next_use_tick_++;
-        return first;
+        return advance_prefill(sequence, request, pace);
     } catch (...) {
         synchronize_for_failure_cleanup(device);
         clear_lane(sequence, request);
@@ -1780,8 +1778,8 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
         throw std::logic_error("speculative pending batch has no ReplaySSM records");
     }
 
-    std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> fold_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> hidden_selectors{};
+    std::array<ops::GdnReplayFoldRow, kQwenMaximumConcurrency> fold_rows{};
+    std::array<std::int32_t, kQwenMaximumConcurrency> hidden_selectors{};
     bool needs_hidden_correction = false;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];
@@ -1901,7 +1899,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                 qwen3_6::DFlashDecodeState& frame = *io.dflash_decode;
                 const auto batch                  = static_cast<std::int32_t>(lanes.size());
                 Tensor compact_counts             = frame.append_counts.slice(0, 0, batch);
-                std::array<std::int32_t, kMaximumConcurrency> host_counts{};
+                std::array<std::int32_t, kQwenMaximumConcurrency> host_counts{};
                 for (std::size_t row = 0; row < lanes.size(); ++row) {
                     host_counts[row] =
                         cancelled[row] ? 0 : static_cast<std::int32_t>(accepted_tokens[row]);
@@ -1914,7 +1912,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                 // Tree accept mutates `execution_frontiers` as sampler `lengths`
                 // (E += committed). Compact copies packed slots E+path[i] → E+i,
                 // so the prefix must stay the verify-time window base.
-                std::array<std::int32_t, kMaximumConcurrency> host_prefix{};
+                std::array<std::int32_t, kQwenMaximumConcurrency> host_prefix{};
                 for (std::size_t row = 0; row < lanes.size(); ++row) {
                     host_prefix[row] =
                         checked_i32(requests[lanes[row]].pending.base_E, "DFlash compact prefix");
@@ -1945,9 +1943,9 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                                           device.stream);
                 }
             }
-            std::array<std::uint32_t, kMaximumConcurrency> append_lanes{};
-            std::array<std::uint32_t, kMaximumConcurrency> append_starts{};
-            std::array<std::uint32_t, kMaximumConcurrency> append_counts{};
+            std::array<std::uint32_t, kQwenMaximumConcurrency> append_lanes{};
+            std::array<std::uint32_t, kQwenMaximumConcurrency> append_starts{};
+            std::array<std::uint32_t, kQwenMaximumConcurrency> append_counts{};
             std::size_t append_size = 0;
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 if (!cancelled[row] && !row_rejected(row) && terminal[row]) {
@@ -2048,7 +2046,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
             if (terminal[row]) {
                 release_sequence_growth_entitlement(sequence);
                 unbind_sequence_kv(sequence);
-                sequence.retained = true;
+                mark_retained(sequence);
                 request.lifecycle = Lifecycle::Complete;
             } else {
                 request.lifecycle = Lifecycle::Active;
@@ -2081,8 +2079,13 @@ void ProgramImplCore::retain_committed_sequence(SequenceState& sequence, Request
     trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
     release_sequence_growth_entitlement(sequence);
     unbind_sequence_kv(sequence);
-    sequence.retained = true;
+    mark_retained(sequence);
     request.lifecycle = Lifecycle::Complete;
+}
+
+void ProgramImplCore::mark_retained(SequenceState& sequence) noexcept {
+    sequence.retained  = true;
+    sequence.idle_tick = next_idle_tick_++;
 }
 
 bool ProgramImplCore::retain_reusable_lane(std::uint32_t lane) {
@@ -2206,10 +2209,6 @@ bool ProgramImplCore::has_retained_lane(std::uint32_t lane) const noexcept {
     return lane < max_concurrency && sequences[lane].retained;
 }
 
-std::uint64_t ProgramImplCore::retained_use_tick(std::uint32_t lane) const noexcept {
-    return has_retained_lane(lane) ? sequences[lane].use_tick : 0;
-}
-
 void ProgramImplCore::mark_turn_closed(std::uint32_t lane) noexcept {
     if (has_retained_lane(lane)) { sequences[lane].turn_closed = true; }
 }
@@ -2226,7 +2225,7 @@ bool ProgramImplCore::retained_lane_precedes(std::uint32_t left,
     if (a.cache_retention != b.cache_retention) {
         return a.cache_retention == runtime::CacheRetention::Disposable;
     }
-    return a.use_tick < b.use_tick || (a.use_tick == b.use_tick && left < right);
+    return a.idle_tick < b.idle_tick || (a.idle_tick == b.idle_tick && left < right);
 }
 
 bool ProgramImplCore::preserve_retained_lane(std::uint32_t lane, std::uint64_t& entry_id,
@@ -3339,7 +3338,7 @@ void ProgramImplCore::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_
         sequence.prefix_identity = std::move(host.identity);
         sequence.disk_entry_id   = host.disk_entry_id;
         sequence.mtp_draft_count = 0;
-        sequence.retained        = true;
+        mark_retained(sequence);
         install_ram_context_checkpoints(sequence, host, entry_id, request_plan.reuse_base);
         if (qwen3_6::detail::is_staged_checkpoint_restore(request_plan.reuse)) {
             // unpack_device restored the matched head into current with the entry's KV.
@@ -3574,7 +3573,7 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
         sequence.prefix_identity = std::move(host.identity);
         sequence.disk_entry_id   = entry_id;
         sequence.mtp_draft_count = 0;
-        sequence.retained        = true;
+        mark_retained(sequence);
         if (qwen3_6::detail::is_staged_checkpoint_restore(request_plan.reuse)) {
             // The restore unpacks the planned head into current with the entry's KV.
             sequence.tier_unpacked_context_base = request_plan.reuse_base;
@@ -3736,7 +3735,7 @@ void ProgramImplCore::shutdown_kv_tiers(LoadProgress progress) {
         recycle_pending_disk_checkpoint_heads();
     }
     if (kv_disk_cache_) { kv_disk_cache_->cancel_idle_spill(); }
-    std::array<std::uint32_t, kMaximumConcurrency> failed_lanes{};
+    std::array<std::uint32_t, kQwenMaximumConcurrency> failed_lanes{};
     std::size_t failed_lane_count = 0;
     std::uint64_t retained        = 0;
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
@@ -3925,7 +3924,7 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
     sequence.fork_initialized           = false;
     sequence.turn_closed                = false;
     sequence.closure_frontier           = 0;
-    sequence.use_tick                   = 0;
+    sequence.idle_tick                  = 0;
     sequence.disk_entry_id              = 0;
     sequence.rewrite_checkpoint         = {};
     sequence.tier_unpacked_context_base = 0;
@@ -4589,7 +4588,7 @@ bool ProgramImplCore::any_token_logprobs(std::span<const std::uint32_t> lanes) c
 
 void ProgramImplCore::bind_tool_mask_batch(std::span<const std::uint32_t> lanes,
                                            std::span<const ops::SamplingConfig> configs) {
-    std::array<const qwen3_6::OutputSession*, kMaximumConcurrency> outputs{};
+    std::array<const qwen3_6::OutputSession*, kQwenMaximumConcurrency> outputs{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         outputs[row] = requests[lanes[row]].output;
     }
@@ -5164,7 +5163,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
 
     const std::uint32_t width      = draft_window + 1;
     std::uint32_t maximum_frontier = 0;
-    std::array<std::uint32_t, kMaximumConcurrency> row_ks{};
+    std::array<std::uint32_t, kQwenMaximumConcurrency> row_ks{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];
         if (lane >= max_concurrency ||
@@ -5199,7 +5198,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             row_ks[row] = std::min(request.adaptive.live_k, afford);
         }
     }
-    std::array<const runtime::AdaptiveDraftState*, kMaximumConcurrency> row_states{};
+    std::array<const runtime::AdaptiveDraftState*, kQwenMaximumConcurrency> row_states{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         row_states[row] = &requests[lanes[row]].adaptive;
     }
@@ -5312,7 +5311,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             runtime::adaptive_observe_round_time(adaptive_round_times, batch_idx + 1U, batch_k,
                                                  static_cast<float>(seconds), maximum_frontier);
         }
-        std::array<std::uint32_t, kMaximumConcurrency> next_caps{};
+        std::array<std::uint32_t, kQwenMaximumConcurrency> next_caps{};
         std::uint32_t next_length = 0;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence                           = sequences[lanes[row]];
@@ -5404,7 +5403,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             request.timings.decode_seconds += seconds;
         }
         if (adaptive_draft && lanes.size() > 1) {
-            std::array<runtime::AdaptiveDraftState*, kMaximumConcurrency> mut_states{};
+            std::array<runtime::AdaptiveDraftState*, kQwenMaximumConcurrency> mut_states{};
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 mut_states[row] = &requests[lanes[row]].adaptive;
                 row_states[row] = mut_states[row];
@@ -5453,8 +5452,8 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
 
     const std::uint32_t width      = dflash_verify_width;
     std::uint32_t maximum_frontier = 0;
-    std::array<std::uint32_t, kMaximumConcurrency> row_ks{};
-    std::array<std::uint32_t, kMaximumConcurrency> row_affords{};
+    std::array<std::uint32_t, kQwenMaximumConcurrency> row_ks{};
+    std::array<std::uint32_t, kQwenMaximumConcurrency> row_affords{};
     std::optional<std::uint32_t> explore_k;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];
@@ -5488,7 +5487,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         row_affords[row]                  = afford;
         row_ks[row] = adaptive_draft ? afford : std::min({draft_window, budget_extent, cap_extent});
     }
-    std::array<const runtime::AdaptiveDraftState*, kMaximumConcurrency> dflash_row_states{};
+    std::array<const runtime::AdaptiveDraftState*, kQwenMaximumConcurrency> dflash_row_states{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         dflash_row_states[row] = &requests[lanes[row]].adaptive;
     }
@@ -5525,7 +5524,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             batch_arm = runtime::adaptive_clamp_arm(arms, batch_st.live_k, cap_k);
         }
         // Exploration: a content-independent one-round override that leaves the incumbent arm.
-        std::array<runtime::AdaptiveDraftLaw, kMaximumConcurrency> row_laws{};
+        std::array<runtime::AdaptiveDraftLaw, kQwenMaximumConcurrency> row_laws{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             row_laws[row] = dflash_row_states[row]->law;
         }
@@ -5690,7 +5689,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                     static_cast<std::uint32_t>(dflash_host_ingress->proposal_extents[row]));
             }
         }
-        std::array<std::uint32_t, kMaximumConcurrency> next_caps{};
+        std::array<std::uint32_t, kQwenMaximumConcurrency> next_caps{};
         std::uint32_t next_length = 0;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence                           = sequences[lanes[row]];
@@ -5780,7 +5779,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             request.timings.decode_seconds += seconds;
         }
         if (adaptive_draft && lanes.size() > 1) {
-            std::array<runtime::AdaptiveDraftState*, kMaximumConcurrency> mut_states{};
+            std::array<runtime::AdaptiveDraftState*, kQwenMaximumConcurrency> mut_states{};
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 mut_states[row]        = &requests[lanes[row]].adaptive;
                 dflash_row_states[row] = mut_states[row];
@@ -5896,7 +5895,7 @@ void ProgramImplCore::resolve_non_speculative_pending(SequenceState& sequence,
         sequence.mtp_draft_count = 0;
         release_sequence_growth_entitlement(sequence);
         unbind_sequence_kv(sequence);
-        sequence.retained = true;
+        mark_retained(sequence);
     }
     request.lifecycle = terminal ? Lifecycle::Complete : Lifecycle::Active;
     request.pending   = {};

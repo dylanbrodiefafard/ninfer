@@ -239,8 +239,10 @@ struct SequenceState {
     // The latest request's own TurnClosure checkpoint when it sits at that request's generation
     // opener (preserve off, outside a tool loop); 0 otherwise. Only that checkpoint is cut at.
     std::uint32_t closure_frontier = 0;
-    std::uint64_t use_tick         = 0;
-    std::uint64_t disk_entry_id    = 0;
+    // next_idle_tick_ when the lane was last retained (mark_retained), so among retained lanes
+    // the smallest has been idle longest; 0 on a cleared lane.
+    std::uint64_t idle_tick     = 0;
+    std::uint64_t disk_entry_id = 0;
     RewriteCheckpoint rewrite_checkpoint;
     // Lane-owned pinned image of the rewrite checkpoint's GDN slot and DFlash cyclic lane,
     // carved from the Program's checkpoint-image slab; rewrite_checkpoint says whether its
@@ -415,7 +417,6 @@ public:
                                             std::uint32_t& rewrite_frontier) const;
     [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t lane);
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
-    [[nodiscard]] std::uint64_t retained_use_tick(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t lane) const noexcept;
     [[nodiscard]] bool retained_lane_precedes(std::uint32_t left,
                                               std::uint32_t right) const noexcept;
@@ -533,9 +534,9 @@ public:
     const std::vector<std::uint32_t> captured_ks;
     const std::vector<DFlashRoundShape> dflash_shapes;
     // Adaptive DFlash arm ids runnable at each batch size (index B-1).
-    const std::array<std::vector<std::uint32_t>, kMaximumConcurrency> dflash_arms_by_batch;
+    const std::array<std::vector<std::uint32_t>, kQwenMaximumConcurrency> dflash_arms_by_batch;
     runtime::AdaptiveRoundTimeModel adaptive_round_times{};
-    std::array<runtime::AdaptiveBatchKState, kMaximumConcurrency> adaptive_batch_k_by_c{};
+    std::array<runtime::AdaptiveBatchKState, kQwenMaximumConcurrency> adaptive_batch_k_by_c{};
     const SpeculativeBackend speculative_backend;
     const std::vector<std::uint32_t> context_marks;
     const DType kv_dtype;
@@ -566,7 +567,7 @@ public:
     std::optional<GdnReplayRecords> replay_records;
     std::optional<GdnHistory> gdn_history;
     // Host frontier mirrors the validated main-stream count publications, including the anchor.
-    std::array<std::uint32_t, kMaximumConcurrency> gdn_history_lengths{};
+    std::array<std::uint32_t, kQwenMaximumConcurrency> gdn_history_lengths{};
     std::optional<DFlashPersistentState> dflash;
     qwen3_6::RoundState io;
     Tensor prefill_hidden;
@@ -580,8 +581,8 @@ public:
     // Every pinned checkpoint image (per-lane rewrite images and the context-checkpoint pool),
     // prefaulted and registered at startup. Declared before every head that views it.
     std::optional<HostPinnedArena> checkpoint_image_slab_;
-    std::array<SequenceState, kMaximumConcurrency> sequences;
-    std::array<RequestControl, kMaximumConcurrency> requests;
+    std::array<SequenceState, kQwenMaximumConcurrency> sequences;
+    std::array<RequestControl, kQwenMaximumConcurrency> requests;
 
     DecodeGraphFamily ordinary_graphs;
     DecodeGraphFamily mtp_graphs;
@@ -609,8 +610,8 @@ public:
     std::size_t workspace_logical_peak_bytes = 0;
     std::optional<qwen3_6::detail::KVRamCache> kv_ram_cache_;
     std::optional<qwen3_6::detail::KVDiskCache> kv_disk_cache_;
-    std::uint64_t next_use_tick_ = 1;
-    bool kv_tiers_shutdown_      = false;
+    std::uint64_t next_idle_tick_ = 1;
+    bool kv_tiers_shutdown_       = false;
     std::optional<std::uint32_t> pending_disk_checkpoint_lane_;
     // Pool heads the disk restore workers decode into; the Program keeps them until the restore
     // installs them or cancel_restore() has quiesced every writer.
@@ -644,6 +645,9 @@ private:
     friend struct VerificationQualification;
     void clear_lane(SequenceState& sequence, RequestControl& request) noexcept;
     void retain_committed_sequence(SequenceState& sequence, RequestControl& request);
+    // Marks the lane retained and stamps the order in which lanes became idle, which
+    // retained_lane_precedes releases them in.
+    void mark_retained(SequenceState& sequence) noexcept;
     void ordered_reset(SequenceState& sequence);
     void materialize_gdn_history(std::uint32_t lane);
     void reset_gdn_history(std::uint32_t lane);

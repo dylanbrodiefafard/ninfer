@@ -156,6 +156,9 @@ Json request_json(const RequestLogContext& context) {
                                               : Json(nullptr)},
                 {"thinking_token_budget_param", context.thinking_token_budget_param},
                 {"enable_thinking", context.enable_thinking},
+                {"thinking_off_replaced", context.hide_reasoning},
+                {"output_token_allowance", context.output_token_allowance},
+                {"json_schema_strict_defaulted", context.schema_strict_defaulted},
                 {"preserve_thinking", context.preserve_thinking},
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
                 {"sampling", sampler_json(context.sampling)}};
@@ -336,6 +339,9 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.enable_thinking                    = prepared.enable_thinking;
     context.preserve_thinking                  = prepared.preserve_thinking;
     context.preserve_thinking_semantic_change  = prepared.preserve_thinking_semantic_change;
+    context.hide_reasoning                     = prepared.hide_reasoning;
+    context.output_token_allowance             = prepared.output_token_allowance;
+    context.schema_strict_defaulted            = prepared.schema_strict_defaulted;
     context.sampling                           = prepared.sampling;
     context.synchronous_prepare_seconds        = synchronous_prepare_seconds;
     return context;
@@ -379,8 +385,10 @@ std::string format_request_start(const RequestLogContext& context) {
         << (context.requested_output_tokens_client_set ? "(client)" : "(server default)")
         << " tools=" << context.tool_count
         << " tool_choice=" << tool_choice_name(context.tool_choice)
-        << " tool_history=" << (context.has_tool_history ? "yes" : "no")
-        << " thinking=" << (context.enable_thinking ? "on" : "off")
+        << " tool_history=" << (context.has_tool_history ? "yes" : "no") << " thinking="
+        << (context.hide_reasoning    ? "low (off requested)"
+            : context.enable_thinking ? "on"
+                                      : "off")
         << " preserve_thinking=" << (context.preserve_thinking ? "on" : "off")
         << " preserve_change=" << (context.preserve_thinking_semantic_change ? "yes" : "no")
         << " prepare_sync=" << std::fixed << std::setprecision(0)
@@ -407,6 +415,10 @@ const char* recovery_stage_name(ninfer::RecoveryEventKind kind) noexcept {
         return "finished";
     case ninfer::RecoveryEventKind::Exhausted:
         return "exhausted";
+    case ninfer::RecoveryEventKind::LoopCut:
+        return "loop_cut";
+    case ninfer::RecoveryEventKind::LoopKept:
+        return "loop_kept";
     }
     return "unknown";
 }
@@ -423,6 +435,10 @@ std::string format_recovery_event(std::uint64_t request_id, const ninfer::Recove
         << " framing_repairs=" << event.framing_repairs
         << " discarded_content_tokens=" << event.discarded_content_tokens
         << " gen=" << event.generated_tokens << " remaining=" << event.remaining_tokens;
+    if (event.loop) {
+        out << " loop_position=" << event.loop->position << " loop_period=" << event.loop->period
+            << " loop_repeated=" << event.loop->repeated << " kept=" << event.loop->kept_tokens;
+    }
     if (event.sampling) {
         const auto& sampling = *event.sampling;
         out << " p_less=" << sampling.p_less << " temperature=" << sampling.temperature
@@ -563,7 +579,13 @@ std::string format_throughput(const ThroughputReport& report) {
     std::ostringstream out;
     out << "throughput interval=" << std::fixed << std::setprecision(3) << report.interval_seconds
         << "s prefill=" << std::setprecision(1) << prefill_rate << "tok/s decode=" << decode_rate
-        << "tok/s running=" << report.scheduler.running_requests
+        << "tok/s prefill_chunk=" << report.prefill_chunk_tokens
+        << " prefill_step_records_dropped=" << report.scheduler.prefill_step_records_dropped
+        << std::setprecision(3)
+        << " decode_round_p50_ms=" << report.latency.decode_round_median_seconds * 1000.0
+        << " decode_round_p99_ms=" << report.latency.decode_round_p99_seconds * 1000.0
+        << " committed_token_gap_p99_ms=" << report.latency.committed_token_gap_p99_seconds * 1000.0
+        << " running=" << report.scheduler.running_requests
         << " prefilling=" << report.scheduler.prefilling_requests
         << " decode_ready=" << report.scheduler.decode_ready_requests
         << " kv_blocked=" << report.scheduler.kv_growth_blocked_requests
@@ -629,6 +651,13 @@ std::string format_throughput(const ThroughputReport& report) {
         }
         out << " promoted=" << decode.promotions << " mapped=" << decode.mapped_reads
             << " file_reads=" << report.routed_experts->file_reads;
+        const auto& helpers = report.routed_experts->helper_queue_evictions;
+        for (std::size_t h = 0; h < helpers.size(); ++h) {
+            if (const auto& counts = helpers[h]) {
+                out << " helper_evictions[" << h << "] userptr=" << counts->userptr
+                    << " other=" << counts->other;
+            }
+        }
     }
     if (report.scheduler.gpu_kv_main_capacity_pages != 0 ||
         report.scheduler.gpu_kv_spec_capacity_pages != 0) {
@@ -675,6 +704,9 @@ std::string format_server_start_json(const std::string& server_instance_id,
              {"default_thinking_token_budget", options.default_thinking_token_budget
                                                    ? Json(*options.default_thinking_token_budget)
                                                    : Json(nullptr)},
+             {"thinking_off_budget",
+              options.thinking_off_budget ? Json(*options.thinking_off_budget) : Json(nullptr)},
+             {"default_json_schema_strict", options.default_json_schema_strict},
              {"default_preserve_thinking", options.preserve_thinking}};
     record["artifact"] = Json{{"path", options.artifact_path},
                               {"size_bytes", std::move(artifact_size)},
@@ -802,6 +834,7 @@ std::string format_request_done_json(const std::string& server_instance_id,
         Json{{"finish_reason", finish_reason_name(outcome.finish_reason)},
              {"prompt_tokens", outcome.prompt_tokens},
              {"completion_tokens", outcome.completion_tokens},
+             {"prefill_steps", outcome.metrics.prefill_steps},
              {"computed_prefill_tokens",
               prefill_eval_tokens(outcome.prompt_tokens,
                                   static_cast<int>(outcome.metrics.prefix_cache_hit_tokens))},
@@ -821,31 +854,42 @@ std::string format_request_done_json(const std::string& server_instance_id,
                               {"discarded_reasoning_tokens", recovery.discarded_reasoning_tokens},
                               {"framing_repairs", recovery.framing_repairs},
                               {"discarded_content_tokens", recovery.discarded_content_tokens},
+                              {"reasoning_loop_cuts", recovery.reasoning_loop_cuts},
+                              {"reasoning_loop_closes", recovery.reasoning_loop_closes},
+                              {"tool_loop_redraws", recovery.tool_loop_redraws},
                               {"prefill_samples", recovery.prefill_samples},
                               {"prefill_tokens", recovery.prefill_tokens},
                               {"prepare_seconds", recovery.prepare_seconds},
                               {"prefill_seconds", recovery.prefill_seconds},
                               {"cycle_exclusions", recovery.cycle_exclusions}};
-    record["timings_seconds"] = Json{{"prepare", outcome.metrics.prepare_seconds},
-                                     {"prepare_cpu", outcome.metrics.prepare_cpu_seconds},
-                                     {"media_wait", outcome.metrics.media_wait_seconds},
-                                     {"media_fetch", outcome.metrics.media_fetch_seconds},
-                                     {"queued", outcome.metrics.queued_seconds},
-                                     {"copy_hold", outcome.metrics.copy_hold_seconds},
-                                     {"ttft", outcome.metrics.ttft_seconds},
-                                     {"vision", outcome.metrics.vision_seconds},
-                                     {"prefill", outcome.metrics.prefill_seconds},
-                                     {"decode", outcome.metrics.decode_seconds},
-                                     {"total", outcome.metrics.total_seconds},
-                                     {"recovery_prepare", recovery.prepare_seconds},
-                                     {"recovery_prefill", recovery.prefill_seconds},
-                                     {"kv_ram_save", outcome.metrics.kv_ram_save_seconds},
-                                     {"kv_ram_load", outcome.metrics.kv_ram_load_seconds},
-                                     {"kv_disk_save", outcome.metrics.kv_disk_save_seconds},
-                                     {"kv_disk_load", outcome.metrics.kv_disk_load_seconds},
-                                     {"kv_disk_h2d", outcome.metrics.kv_disk_h2d_seconds},
-                                     {"http_tail", outcome.metrics.http_tail_seconds}};
-    record["speculative"]     = speculative_json(outcome.metrics);
+    record["timings_seconds"] =
+        Json{{"prepare", outcome.metrics.prepare_seconds},
+             {"prepare_cpu", outcome.metrics.prepare_cpu_seconds},
+             {"media_wait", outcome.metrics.media_wait_seconds},
+             {"media_fetch", outcome.metrics.media_fetch_seconds},
+             {"queued", outcome.metrics.queued_seconds},
+             {"queue_prefill_owner", outcome.metrics.queue_wait.prefill_owner},
+             {"queue_no_free_lane", outcome.metrics.queue_wait.no_free_lane},
+             {"queue_kv_admission", outcome.metrics.queue_wait.kv_admission},
+             {"queue_other", outcome.metrics.queue_wait.other},
+             {"copy_hold", outcome.metrics.copy_hold_seconds},
+             {"admission_setup", outcome.metrics.admission_setup_seconds},
+             {"resident_prefix_setup", outcome.metrics.resident_prefix_setup_seconds},
+             {"first_token_setup", outcome.metrics.first_token_setup_seconds},
+             {"ttft", outcome.metrics.ttft_seconds},
+             {"vision", outcome.metrics.vision_seconds},
+             {"prefill", outcome.metrics.prefill_seconds},
+             {"decode", outcome.metrics.decode_seconds},
+             {"total", outcome.metrics.total_seconds},
+             {"recovery_prepare", recovery.prepare_seconds},
+             {"recovery_prefill", recovery.prefill_seconds},
+             {"kv_ram_save", outcome.metrics.kv_ram_save_seconds},
+             {"kv_ram_load", outcome.metrics.kv_ram_load_seconds},
+             {"kv_disk_save", outcome.metrics.kv_disk_save_seconds},
+             {"kv_disk_load", outcome.metrics.kv_disk_load_seconds},
+             {"kv_disk_h2d", outcome.metrics.kv_disk_h2d_seconds},
+             {"http_tail", outcome.metrics.http_tail_seconds}};
+    record["speculative"] = speculative_json(outcome.metrics);
     return record.dump();
 }
 
@@ -865,6 +909,10 @@ const char* recovery_event_kind_name(ninfer::RecoveryEventKind kind) {
         return "finished";
     case ninfer::RecoveryEventKind::Exhausted:
         return "exhausted";
+    case ninfer::RecoveryEventKind::LoopCut:
+        return "loop_cut";
+    case ninfer::RecoveryEventKind::LoopKept:
+        return "loop_kept";
     }
     return "unknown";
 }
@@ -884,6 +932,12 @@ std::string format_recovery_event_json(const std::string& server_instance_id,
     record["discarded_content_tokens"]   = event.discarded_content_tokens;
     record["generated_tokens"]           = event.generated_tokens;
     record["remaining_tokens"]           = event.remaining_tokens;
+    if (event.loop) {
+        record["loop"] = Json{{"position", event.loop->position},
+                              {"period", event.loop->period},
+                              {"repeated", event.loop->repeated},
+                              {"kept_tokens", event.loop->kept_tokens}};
+    }
     if (event.sampling) { record["sampling"] = sampler_json(*event.sampling); }
     if (event.enable_thinking.has_value()) { record["enable_thinking"] = *event.enable_thinking; }
     return record.dump();
@@ -899,6 +953,29 @@ std::string format_request_error_json(const std::string& server_instance_id,
     if (reasoning_limit && reasoning_limit->budget_tokens != 0) {
         record["reasoning_limit"] = reasoning_limit_json(*reasoning_limit);
     }
+    return record.dump();
+}
+
+std::string format_prefill_step_json(const std::string& server_instance_id,
+                                     const ninfer::PrefillStepObservation& step) {
+    Json record          = event_base(server_instance_id, step.timestamp_unix_ms, "prefill_step");
+    record["request_id"] = step.request_id;
+    record["lane"]       = step.lane;
+    record["tokens"]     = step.tokens;
+    record["context_tokens"]       = step.context_tokens;
+    record["prefill_chunk_tokens"] = step.chunk_tokens;
+    record["decode_overlap"]       = step.decode_overlap;
+    record["pending_requests"]     = step.pending_requests;
+    const auto histogram           = [](const std::array<std::uint32_t, 6>& buckets) {
+        return Json{{"lt_512", buckets[0]},        {"512_to_2047", buckets[1]},
+                    {"2048_to_4095", buckets[2]},  {"4096_to_8191", buckets[3]},
+                    {"8192_to_16383", buckets[4]}, {"ge_16384", buckets[5]}};
+    };
+    record["pending_prompt_tokens"]       = histogram(step.pending_prompt_buckets);
+    record["pending_known_suffix_tokens"] = histogram(step.pending_known_suffix_buckets);
+    record["timings_seconds"]             = Json{{"wall", step.wall_seconds},
+                                                 {"route_id_wait", step.route_id_wait_seconds},
+                                                 {"helper_join", step.helper_join_seconds}};
     return record.dump();
 }
 
@@ -968,11 +1045,17 @@ std::string format_throughput_json(const std::string& server_instance_id,
         }
         record["scheduler"]["kv_disk_drop_reasons"] = std::move(reasons);
     }
-    record["timings_seconds"] = Json{{"kv_ram_save", report.kv_ram_save_seconds},
-                                     {"kv_ram_load", report.kv_ram_load_seconds},
-                                     {"kv_disk_save", report.kv_disk_save_seconds},
-                                     {"kv_disk_load", report.kv_disk_load_seconds},
-                                     {"kv_disk_h2d", report.kv_disk_h2d_seconds}};
+    record["prefill_chunk_tokens"]         = report.prefill_chunk_tokens;
+    record["prefill_step_records_dropped"] = report.scheduler.prefill_step_records_dropped;
+    record["timings_seconds"] =
+        Json{{"decode_round_p50", report.latency.decode_round_median_seconds},
+             {"decode_round_p99", report.latency.decode_round_p99_seconds},
+             {"committed_token_gap_p99", report.latency.committed_token_gap_p99_seconds},
+             {"kv_ram_save", report.kv_ram_save_seconds},
+             {"kv_ram_load", report.kv_ram_load_seconds},
+             {"kv_disk_save", report.kv_disk_save_seconds},
+             {"kv_disk_load", report.kv_disk_load_seconds},
+             {"kv_disk_h2d", report.kv_disk_h2d_seconds}};
     if (report.routed_experts) {
         const ninfer::RoutedExpertStats& experts = *report.routed_experts;
         const auto lookups                       = [](const ninfer::RoutedExpertLookups& in) {
@@ -987,6 +1070,8 @@ std::string format_throughput_json(const std::string& server_instance_id,
                                         {"file_reads", experts.file_reads},
                                         {"file_read_seconds", experts.file_read_seconds},
                                         {"copy_slots", experts.copy_slots}};
+        record["routed_experts"]["helper_queue_evictions"] =
+            helper_queue_evictions_json(experts.helper_queue_evictions);
     }
     record["decode_batch"] = Json{{"rounds", report.decode_rounds},
                                   {"row_rounds", report.decode_row_rounds},
@@ -1097,6 +1182,17 @@ void JsonlRequestLog::write_throughput(const ThroughputReport& report) {
     append(format_throughput_json(server_instance_id_, unix_time_ms(), report));
 }
 
+void JsonlRequestLog::write_prefill_steps(std::span<const ninfer::PrefillStepObservation> steps) {
+    if (!enabled() || steps.empty()) { return; }
+    // Formatting runs on the reporter. Publish the whole batch with one log lock and flush.
+    std::string batch;
+    for (const auto& step : steps) {
+        if (!batch.empty()) { batch += '\n'; }
+        batch += format_prefill_step_json(server_instance_id_, step);
+    }
+    append(batch);
+}
+
 void JsonlRequestLog::append(const std::string& record) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (failed_) { return; }
@@ -1106,6 +1202,17 @@ void JsonlRequestLog::append(const std::string& record) {
         failed_ = true;
         write_console_log(ConsoleLogLevel::Error, "request JSONL logging failed for " + path_);
     }
+}
+
+nlohmann::ordered_json helper_queue_evictions_json(const HelperQueueEvictionStats& helpers) {
+    auto result = Json::array();
+    for (std::size_t h = 0; h < helpers.size(); ++h) {
+        if (const auto& counts = helpers[h]) {
+            result.push_back(
+                {{"helper", h}, {"userptr", counts->userptr}, {"other", counts->other}});
+        }
+    }
+    return result;
 }
 
 } // namespace ninfer::serve

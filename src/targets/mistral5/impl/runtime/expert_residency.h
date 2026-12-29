@@ -24,6 +24,7 @@
 
 #include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/model_view.h"
+#include "targets/mistral5/impl/runtime/routed_expert_store.h"
 #include "core/cuda_handles.h"
 
 #include "artifact/reader.h"
@@ -61,26 +62,7 @@ struct ExpertResidencyStats {
     double file_seconds            = 0.0;
 };
 
-// One MoE call's operands for moe_experts: the expert table and, when the call promotes records,
-// the deferral that names their VRAM slots and the event that completes their copies.
-struct PreparedExperts {
-    Tensor table;
-    ops::MoeExpertsDeferral deferral;
-    bool deferred = false;
-
-    [[nodiscard]] const ops::MoeExpertsDeferral* deferral_or_null() const noexcept {
-        return deferred ? &deferral : nullptr;
-    }
-};
-
-// What an MoE call is: decode traffic (decode, verification and draft rounds, at most
-// kMaxLanes * kVerifyWidth tokens), whose routed host records are promoted into spare VRAM slots
-// and whose lookups update recency and the lookup counts; or prefill traffic (prompt chunks and
-// scoring), which reads host records (or their copies) in place or stages them temporarily in
-// spare slots. Prefill leaves the decode recency and lookup counts untouched.
-enum class ExpertTraffic : std::uint8_t { Decode, Prefill };
-
-class ExpertResidency {
+class ExpertResidency final : public RoutedExpertStore {
 public:
     static constexpr std::int32_t kExperts = Geometry::moe.experts;
     static constexpr std::int64_t kRecords = std::int64_t{Geometry::routed_layers} * kExperts;
@@ -106,7 +88,8 @@ public:
      * kSpareSlots < vram_slots and kExperts <= host_slots (so a call's routed records outside
      * VRAM fit the pool at once); throws std::invalid_argument otherwise.
      *
-     * `copy_slots` are device addresses of kRecordBytes each (KvExtents::slot_addresses), all
+     * Extent x of the KV pool holds copy slots [x, x + 1) * slots_per_extent. `copy_slots` are
+     * device addresses of kRecordBytes each (KvExtents::slot_addresses), all
      * held by the residency at construction; they must stay valid for its lifetime. Their memory
      * may have pending writes on any stream, which construction joins with a device
      * synchronization before warming them with copies of the highest-ranked host records that a
@@ -115,17 +98,17 @@ public:
      * CUDA failures. Returns after every placed record and copy is in place.
      */
     ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots, std::int32_t host_slots,
-                    MtpExecution mtp, std::span<std::byte* const> copy_slots);
-    ~ExpertResidency();
-
-    ExpertResidency(const ExpertResidency&)            = delete;
-    ExpertResidency& operator=(const ExpertResidency&) = delete;
+                    MtpExecution mtp, std::span<std::byte* const> copy_slots,
+                    std::int32_t slots_per_extent);
+    ~ExpertResidency() override;
 
     /**
      * Makes every expert in `expert_ids` (the routed ids of one MoE layer's pass, k per column, in
      * [0,E), any order) readable for routed layer `layer` (a trunk MoE block, or
      * Geometry::mtp_routed_layer for the MTP head) and returns its moe_experts operands; `traffic`
-     * selects durable promotions or temporary staging as described by ExpertTraffic.
+     * selects durable promotions, which decode traffic makes for up to kDecodePromotions routed
+     * host records and which update recency and the lookup counts, or temporary staging, which
+     * leaves both untouched.
      * Records read from the file land in the host pool before this returns; promotions and the
      * evictions they cause are enqueued on the residency's own streams. A kernel on `stream`
      * copies the expert table and deferral slots from pinned staging, since a DMA would queue
@@ -142,7 +125,7 @@ public:
      */
     [[nodiscard]] PreparedExperts prepare(std::int32_t layer,
                                           std::span<const std::int32_t> expert_ids,
-                                          ExpertTraffic traffic, cudaStream_t stream);
+                                          ExpertTraffic traffic, cudaStream_t stream) override;
 
     [[nodiscard]] std::int32_t vram_slots() const noexcept { return vram_slots_; }
 
@@ -176,6 +159,9 @@ public:
      * std::invalid_argument for a range outside the slots or a slot already held.
      */
     void return_copy_slots(std::int32_t first, std::int32_t count);
+
+    void reclaim(std::span<const std::int32_t> extents, cudaStream_t compute) override;
+    void return_extents(std::span<const std::int32_t> extents, cudaStream_t compute) override;
 
     [[nodiscard]] const ExpertResidencyStats& stats() const noexcept { return stats_; }
 
@@ -252,10 +238,6 @@ private:
     // remains. Throws std::logic_error when `routed` excludes every entry.
     template <class Routed>
     [[nodiscard]] Destination take_destination(Routed&& routed);
-    // Reads `records` (global indices) from the file into the matching `destinations`, each a
-    // device or pinned host address of kRecordBytes; returns after every copy has completed.
-    void read_records(std::span<const std::int64_t> records,
-                      std::span<std::byte* const> destinations);
     // Moves `record` from the file into a host slot, dropping the host pool's least recently used
     // record that the current call does not route.
     void load_from_file(std::int64_t record, std::span<const bool> routed_in_call,
@@ -265,8 +247,9 @@ private:
     artifact::FileRange records_;
     CudaStream promotion_stream_; // host-to-device promotions
     CudaStream eviction_stream_;  // device-to-host evictions
-    std::int32_t vram_slots_ = 0;
-    std::int32_t host_slots_ = 0;
+    std::int32_t vram_slots_       = 0;
+    std::int32_t host_slots_       = 0;
+    std::int32_t slots_per_extent_ = 0;
     DeviceBuffer vram_records_;
     PinnedHostBuffer host_records_;
     std::vector<Location> location_;       // per record

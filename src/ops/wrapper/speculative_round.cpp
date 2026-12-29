@@ -67,8 +67,11 @@ std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32
         max_batch < min_batch || max_drafts == std::numeric_limits<std::int32_t>::max()) {
         throw std::invalid_argument("speculative accept workspace: invalid draft interval");
     }
+    // Acceptance over more columns than the multi-block route holds takes no workspace.
     const std::size_t row_bytes =
-        sampling_workspace_capacity_bytes(token_domain, min_drafts + 1, max_drafts + 1);
+        min_drafts >= kSamplerMaxColumns
+            ? 0
+            : sampling_workspace_capacity_bytes(token_domain, min_drafts + 1, max_drafts + 1);
     if (row_bytes != 0 &&
         static_cast<std::size_t>(max_batch) > std::numeric_limits<std::size_t>::max() / row_bytes) {
         throw std::overflow_error("speculative accept workspace capacity overflows size_t");

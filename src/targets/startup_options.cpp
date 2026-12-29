@@ -2,6 +2,7 @@
 
 #include "core/expert_helper_pci.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -41,7 +42,7 @@ std::uint32_t resolve_kv_idle_timeout(std::optional<std::uint32_t> requested, st
 
 std::int64_t resolve_kv_idle_headroom(std::optional<std::uint32_t> headroom,
                                       std::optional<std::uint32_t> timeout, std::size_t ram_bytes,
-                                      std::string_view model_id) {
+                                      std::string_view model_id, bool has_expert_helpers) {
     const bool enabled = resolve_kv_idle_timeout(timeout, ram_bytes, model_id) != 0;
     if (headroom && !paged_program(model_id)) {
         throw std::invalid_argument(
@@ -52,27 +53,75 @@ std::int64_t resolve_kv_idle_headroom(std::optional<std::uint32_t> headroom,
     if (headroom && !enabled) {
         throw std::invalid_argument("--kv-idle-headroom requires an enabled --kv-idle-timeout");
     }
-    return headroom.value_or(kDefaultKvIdleHeadroomTokens);
+    const bool measured_demand = model_id == "mistral5-nano" && has_expert_helpers;
+    return headroom.value_or(measured_demand ? 0U : kDefaultKvIdleHeadroomTokens);
 }
 
-void validate_expert_helper_build(const std::optional<std::string>& pci) {
-    if (!pci) { return; }
-    static_cast<void>(normalize_helper_pci(*pci));
+KvIdleRule resolve_kv_idle_rule(const EngineOptions& options, std::string_view model_id) {
+    KvIdleRule rule;
+    rule.text_seconds =
+        resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes, model_id);
+    const auto require_owner = [&](const std::optional<std::uint32_t>& value, const char* option) {
+        if (!value) { return; }
+        if (!paged_program(model_id)) {
+            throw std::invalid_argument(std::string(option) +
+                                        " applies only to qwen3.8-flash-next, qwen4-35b-a3b and "
+                                        "mistral5-nano, not '" +
+                                        std::string(model_id) + "'");
+        }
+        if (rule.text_seconds == 0) {
+            throw std::invalid_argument(std::string(option) +
+                                        " requires an enabled --kv-idle-timeout");
+        }
+    };
+    require_owner(options.kv_expert_floor, "--kv-expert-floor");
+    require_owner(options.kv_idle_tool_timeout, "--kv-idle-timeout-tool");
+    require_owner(options.kv_idle_floor_timeout, "--kv-idle-floor-timeout");
+    if (rule.text_seconds == 0) { return rule; }
+    if (options.kv_idle_tool_timeout == 0U) {
+        throw std::invalid_argument("--kv-idle-timeout-tool must be positive");
+    }
+    if (options.kv_idle_floor_timeout == 0U) {
+        throw std::invalid_argument("--kv-idle-floor-timeout must be positive");
+    }
+    const bool helper = model_id == "mistral5-nano" && !options.expert_helper_pci.empty();
+    rule.tool_seconds = options.kv_idle_tool_timeout.value_or(
+        helper ? std::max(rule.text_seconds, kKvIdleToolSeconds) : rule.text_seconds);
+    const std::uint32_t shorter = std::min(rule.text_seconds, rule.tool_seconds);
+    rule.below_floor_seconds =
+        options.kv_idle_floor_timeout.value_or(std::min(shorter, kKvIdleBelowFloorSeconds));
+    if (rule.below_floor_seconds > shorter) {
+        throw std::invalid_argument("--kv-idle-floor-timeout exceeds --kv-idle-timeout or "
+                                    "--kv-idle-timeout-tool");
+    }
+    rule.floor_tokens =
+        options.kv_expert_floor.value_or(helper ? kMistral5NanoExpertFloorTokens : 0U);
+    return rule;
+}
+
+std::vector<std::string> resolve_expert_helper_pci(std::span<const std::string> pci) {
+    if (pci.empty()) { return {}; }
+    std::vector<std::string> normalized;
+    for (const std::string& address : pci) { append_expert_helper_pci(normalized, address); }
 #ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
     throw std::invalid_argument(
         "expert helper requires a build with NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
+#else
+    return normalized;
 #endif
 }
 
-void validate_expert_helper_option(const std::optional<std::string>& pci,
-                                   std::string_view model_id) {
-    if (!pci) { return; }
-    if (model_id != "qwen3.8-flash-next") {
+void validate_expert_helper_option(std::span<const std::string> pci, std::string_view model_id) {
+    if (pci.empty()) { return; }
+    if (model_id != "qwen3.8-flash-next" && model_id != "mistral5-nano") {
         throw std::invalid_argument(
-            "--expert-helper-pci applies only to qwen3.8-flash-next, not '" +
+            "--expert-helper-pci applies only to qwen3.8-flash-next and mistral5-nano, not '" +
             std::string(model_id) + "'");
     }
-    validate_expert_helper_build(pci);
+    if (model_id == "qwen3.8-flash-next" && pci.size() != 1) {
+        throw std::invalid_argument("--expert-helper-pci accepts only one address for Flash-Next");
+    }
+    (void)resolve_expert_helper_pci(pci);
 }
 
 void validate_expert_ram_capacity_option(const std::optional<std::uint64_t>& bytes,
@@ -84,8 +133,52 @@ void validate_expert_ram_capacity_option(const std::optional<std::uint64_t>& byt
 }
 
 void validate_identity_options(const EngineOptions& options, std::string_view model_id) {
+    if (options.expert_helper_dispatch &&
+        (model_id != "mistral5-nano" || options.expert_helper_pci.size() != 2)) {
+        throw std::invalid_argument(
+            "--expert-helper-dispatch applies only to mistral5-nano with exactly two helpers");
+    }
+    if (options.routed_prepare) {
+        if (model_id != "mistral5-nano") {
+            throw std::invalid_argument("--routed-prepare applies only to mistral5-nano");
+        }
+        if (*options.routed_prepare == RoutedPrepare::Published &&
+            options.expert_helper_pci.empty()) {
+            throw std::invalid_argument("--routed-prepare published: no expert-helper backend");
+        }
+    }
+    if (options.expert_helper_return) {
+        if (model_id != "mistral5-nano" || options.expert_helper_pci.size() != 2) {
+            throw std::invalid_argument(
+                "--expert-helper-return applies only to mistral5-nano with exactly two helpers");
+        }
+        const auto width = options.expert_helper_return->concurrent_min_width;
+        if (width && (*width == 0 || *width > ExpertHelperReturn::kMaxWidth)) {
+            throw std::invalid_argument("--expert-helper-return requires a width from 1 to 48");
+        }
+    }
     validate_expert_helper_option(options.expert_helper_pci, model_id);
     validate_expert_ram_capacity_option(options.expert_ram_capacity_bytes, model_id);
+    const bool counts  = !options.expert_counts_path.empty();
+    const bool history = !options.expert_counts_history_path.empty();
+    if ((counts || history) && (model_id != "mistral5-nano" || options.expert_helper_pci.empty())) {
+        throw std::invalid_argument(
+            std::string(counts ? "--expert-counts" : "--expert-counts-history") +
+            " applies only to mistral5-nano with --expert-helper-pci");
+    }
+    if (counts && options.expert_counts_path == options.expert_counts_history_path) {
+        throw std::invalid_argument("--expert-counts and --expert-counts-history need two files");
+    }
+    if (options.expert_mirror_any &&
+        (model_id != "mistral5-nano" || options.expert_helper_pci.empty())) {
+        throw std::invalid_argument(
+            "--expert-mirrors any applies only to mistral5-nano with --expert-helper-pci");
+    }
+    if (options.output_head != OutputHead::Bf16 &&
+        (model_id != "mistral5-nano" || options.speculative.backend != SpeculativeBackend::Mtp)) {
+        throw std::invalid_argument(
+            "--output-head mxfp8-rescore applies only to mistral5-nano with --spec mtp");
+    }
     if ((options.expert_residency.mode != ExpertResidency::Static ||
          options.expert_residency.tuned()) &&
         model_id != "qwen3.8-flash-next") {
@@ -126,7 +219,14 @@ void validate_identity_options(const EngineOptions& options, std::string_view mo
     if (options.speculative.forced_draft_tokens && !options.speculative.adaptive_draft) {
         throw std::invalid_argument("--qualify-draft-tokens requires --adaptive-draft");
     }
+    if (!options.kv_idle_log_path.empty() && !paged_program(model_id)) {
+        throw std::invalid_argument("--kv-idle-log applies only to qwen3.8-flash-next, "
+                                    "qwen4-35b-a3b and mistral5-nano, not '" +
+                                    std::string(model_id) + "'");
+    }
+    (void)resolve_kv_idle_rule(options, model_id);
     (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
-                                   options.kv_ram_capacity_bytes, model_id);
+                                   options.kv_ram_capacity_bytes, model_id,
+                                   !options.expert_helper_pci.empty());
 }
 } // namespace ninfer::targets

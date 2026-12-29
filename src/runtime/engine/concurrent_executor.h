@@ -4,14 +4,18 @@
 
 #include "ninfer/types.h"
 #include "runtime/contract/types.h"
+#include "runtime/engine/idle_lane_policy.h"
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/kv_pressure_policy.h"
+#include "runtime/engine/prefill_control.h"
 #include "runtime/engine/request_memory.h"
+#include "runtime/engine/serving_latency.h"
 #include "runtime/generation/generation_budget.h"
 #include "targets/qwen3_6/export/ninfer/targets/qwen3_6/frontend.h"
 #include "targets/qwen3_6/export/ninfer/targets/qwen3_6/generation_recovery.h"
 #include "targets/qwen3_6/export/ninfer/targets/qwen3_6/prepared_prompt.h"
 #include "runtime/contract/reasoning_recovery.h"
+#include "runtime/contract/short_loop.h"
 
 #include <cuda_runtime.h>
 
@@ -77,6 +81,9 @@ public:
     using Plan     = typename Package::RequestPlan;
     using Clock    = std::chrono::steady_clock;
 
+    // An Instance without device work (Instance::kHostOnly) runs on a host without a CUDA device.
+    static constexpr bool kHostOnlyInstance = requires { requires Instance::kHostOnly; };
+
     ConcurrentExecutor(Instance& instance, const EngineOptions& options,
                        ReasoningLimitAction reasoning_limit_action = ReasoningLimitAction::Close)
         : instance_(instance), max_concurrency_(options.max_concurrency),
@@ -90,7 +97,14 @@ public:
           shared_prefill_(options.mixed_forward != 0),
           mixed_forward_rounds_(options.mixed_forward_rounds),
           mixed_forward_min_tokens_(options.mixed_forward_min_tokens),
+          overlaps_prefill_(shared_prefill_ && program_overlaps_prefill(*instance.program)),
+          shared_min_tokens_(shared_min_tokens(options)),
           chunked_execution_(instance.program->chunked_execution_enabled()),
+          observe_serving_(kSupportsServingPrefillControl<Package> && options.observe_serving),
+          observe_prefill_steps_(observe_serving_ && options.observe_prefill_steps),
+          startup_prefill_chunk_(options.prefill_chunk),
+          prefill_observations_(
+              observe_prefill_steps_ ? std::make_unique<PrefillObservationBuffer>() : nullptr),
           kv_pressure_(options.max_concurrency, max_outstanding_) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0 ||
@@ -107,21 +121,24 @@ public:
         // request so a non-zero --device never falls back to the thread-default device 0.
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
-        worker_                   = std::thread([this, device = options.device,
-                                                 startup = std::move(startup)]() mutable {
-            try {
-                const cudaError_t bound = cudaSetDevice(device);
-                if (bound != cudaSuccess) {
-                    throw std::runtime_error(std::string("Engine worker cudaSetDevice failed: ") +
-                                             cudaGetErrorString(bound));
+        worker_ =
+            std::thread([this, device = options.device, startup = std::move(startup)]() mutable {
+                try {
+                    if constexpr (!kHostOnlyInstance) {
+                        const cudaError_t bound = cudaSetDevice(device);
+                        if (bound != cudaSuccess) {
+                            throw std::runtime_error(
+                                std::string("Engine worker cudaSetDevice failed: ") +
+                                cudaGetErrorString(bound));
+                        }
+                    }
+                    startup.set_value();
+                } catch (...) {
+                    startup.set_exception(std::current_exception());
+                    return;
                 }
-                startup.set_value();
-            } catch (...) {
-                startup.set_exception(std::current_exception());
-                return;
-            }
-            worker_loop();
-        });
+                worker_loop();
+            });
         try {
             started.get();
         } catch (...) {
@@ -225,6 +242,8 @@ public:
                                                 prompt_summary, prepare_seconds, std::move(options),
                                                 delivery, pending_deadline, submitted,
                                                 std::move(host_input), generation_recovery_);
+            request->guard_loops = request->guard_repeated_reasoning &&
+                                   instance_.loaded->frontend.can_continue_generation();
             if (request->options.output.thinking_token_budget &&
                 reasoning_limit_action_ == ReasoningLimitAction::Retry) {
                 request->recovery_context = request->output.generation_recovery_context();
@@ -264,11 +283,50 @@ public:
             }
             request->queue_order = next_queue_order_++;
             pending_.push_back(request);
+            start_queue_accounting(*request);
+            note_pending_prompt(*request, PendingChange::Enter);
             published_waiting_requests_.store(static_cast<std::uint32_t>(pending_.size()),
                                               std::memory_order_relaxed);
         }
         signal_control();
         return Submission(*this, std::move(request));
+    }
+
+    [[nodiscard]] PrefillChunkUpdate set_prefill_chunk(std::uint32_t tokens) {
+        if constexpr (kSupportsServingPrefillControl<Package>) {
+            return instance_.program->set_prefill_chunk(tokens);
+        }
+        return PrefillChunkUpdate::Unsupported;
+    }
+
+    [[nodiscard]] std::uint32_t effective_prefill_chunk() const noexcept {
+        if constexpr (kSupportsServingPrefillControl<Package>) {
+            return instance_.program->effective_prefill_chunk();
+        }
+        return startup_prefill_chunk_;
+    }
+
+    [[nodiscard]] std::vector<PrefillStepObservation> take_prefill_steps() {
+        const auto read    = prefill_observations_read_.load(std::memory_order_relaxed);
+        const auto written = prefill_observations_written_.load(std::memory_order_acquire);
+        if (read == written) { return {}; }
+        std::vector<PrefillStepObservation> observations;
+        observations.reserve(written - read);
+        for (auto pos = read; pos != written; ++pos) {
+            observations.push_back((*prefill_observations_)[pos % kPrefillObservationCapacity]);
+        }
+        prefill_observations_read_.store(written, std::memory_order_release);
+        return observations;
+    }
+
+    [[nodiscard]] ServingLatency take_serving_latency() noexcept {
+        if (!observe_serving_) { return {}; }
+        using Histogram   = ServingLatencyHistogram;
+        using Percentile  = Histogram::Percentile;
+        const auto rounds = decode_round_latency_.take();
+        return {Histogram::estimate_seconds(rounds, Percentile::Median),
+                Histogram::estimate_seconds(rounds, Percentile::P99),
+                Histogram::estimate_seconds(committed_gap_latency_.take(), Percentile::P99)};
     }
 
     [[nodiscard]] MemorySummary memory_summary() const {
@@ -346,6 +404,8 @@ public:
             copy_kv_disk_stats(out, latest_disk_stats_);
         }
         out.waiting_requests = published_waiting_requests_.load(std::memory_order_relaxed);
+        out.prefill_step_records_dropped =
+            prefill_step_records_dropped_.load(std::memory_order_relaxed);
         out.computed_prefill_tokens =
             published_computed_prefill_tokens_.load(std::memory_order_relaxed);
         out.committed_decode_tokens =
@@ -567,6 +627,32 @@ private:
         }
     }
 
+    // Cuts that let the reasoning continue. A further loop closes the reasoning instead, or runs on
+    // if its unit is data (Frontend::is_data_unit).
+    static constexpr std::uint32_t kMaximumReasoningLoopCuts = 3;
+    // Repeated tokens before a data unit in reasoning is a loop: zero tables, dumps, padding and
+    // rulers repeat legitimately.
+    static constexpr std::uint32_t kReasoningDataRepeated = 512;
+    static_assert(kReasoningDataRepeated >= ShortLoopGuard::kReasoningRepeated);
+    static constexpr std::string_view kDataLoopCause = "reasoning_data_loop";
+    // A continuation without a checkpoint at its prompt's end (a disposable turn, or disabled
+    // prefix reuse) prefills the prompt again, up to this length.
+    static constexpr std::size_t kMaximumColdContinuationTokens = 16384;
+
+    // A queued loop cut, in token indices of the attempt.
+    struct LoopCut {
+        std::string_view cause;
+        bool tool_redraw     = false;
+        bool short_loop      = false;
+        bool data            = false;
+        bool close_reasoning = false;
+        // The attempt's tokens before this index stay.
+        std::size_t keep = 0;
+        // Excluded from the continuation's first sample.
+        std::optional<TokenId> excluded;
+        std::optional<ShortLoopEvidence> evidence;
+    };
+
     struct Request {
         Request(std::uint64_t request_identity, targets::qwen3_6::PreparedPrompt input,
                 targets::qwen3_6::OutputSession output_session, PromptSummary summary,
@@ -577,8 +663,7 @@ private:
               output(std::move(output_session)), prompt_summary(summary),
               resident_prompt_tokens(summary.prompt_tokens), prepare_seconds(frontend_seconds),
               options(std::move(request_options)), delivery(output_delivery), deadline(limit),
-              submitted(submit_time), pending_since(submit_time),
-              stop_suppression_active(!output.model_stop_tokens_allowed()) {
+              submitted(submit_time), stop_suppression_active(!output.model_stop_tokens_allowed()) {
             if (generation_recovery && !options.output.raw) {
                 recovery_context         = output.generation_recovery_context();
                 guard_repeated_reasoning = true;
@@ -601,10 +686,17 @@ private:
         Clock::time_point deadline;
         bool cache_fallback = false;
         Clock::time_point submitted;
-        double queued_seconds    = 0;
+        double queued_seconds = 0;
+        QueueWaitSeconds queue_wait;
+        std::array<Clock::duration, 3> queue_clock_at_entry{};
+        std::uint32_t prefill_steps          = 0;
+        double admission_setup_seconds       = 0.0;
+        double resident_prefix_setup_seconds = 0.0;
+        double first_token_setup_seconds     = 0.0;
+        Clock::time_point last_token_commit{};
         double copy_hold_seconds = 0;
         std::optional<Clock::time_point> copy_hold_started;
-        Clock::time_point pending_since;
+        Clock::time_point pending_since{};
         std::optional<Clock::time_point> first_token;
         std::optional<GenerationBudget> budget;
         std::optional<BeginSummary> begin;
@@ -635,6 +727,24 @@ private:
         std::size_t recovery_reasoning_begin  = 0;
         RepeatedChannelSpan reasoning_cycle;
         RepeatedChannelSpan content_cycle;
+        // Loops are cut and the attempt continues before them (Frontend::continue_generation).
+        // Such a frontend has no clean retries, so an attempt spans the whole request.
+        bool guard_loops = false;
+        ShortLoopGuard short_loops;
+        // Until the continuation is funded, the lane keeps its whole settled attempt.
+        std::optional<LoopCut> loop_cut;
+        // The reasoning loop cuts whose unit was data.
+        std::uint32_t data_loop_cuts = 0;
+        // Settled reasoning not yet published because it repeats (ShortLoopGuard::holds_reasoning),
+        // and the attempt token at which it begins. append_output() releases it first.
+        targets::qwen3_6::PublishedOutput held_reasoning;
+        std::optional<std::size_t> hold_begin;
+        // The attempt's tokens: the ones a cut moved into the prompt after resident_prompt_tokens,
+        // then `generated` from segment_begin on.
+        std::vector<TokenId> continued_tokens;
+        std::size_t segment_begin = 0;
+        // Where the attempt's own reasoning text begins in `reasoning`.
+        std::size_t attempt_reasoning_begin     = 0;
         bool guard_repeated_reasoning           = false;
         bool guard_repeated_content             = false;
         std::uint32_t previous_reasoning_tokens = 0;
@@ -734,6 +844,7 @@ private:
         std::shared_ptr<Request> request;
         std::uint32_t lane = 0;
         Plan plan;
+        Clock::time_point admitted = Clock::now();
         std::optional<std::uint32_t> fork_source;
         std::uint64_t fork_source_version = 0;
         bool ram_hit                      = false;
@@ -854,6 +965,12 @@ private:
     void append_output(const std::shared_ptr<Request>& request,
                        targets::qwen3_6::PublishedOutput output, bool notify = true,
                        bool release_replacement = false) {
+        if (request->hold_begin) {
+            auto held = std::exchange(request->held_reasoning, {});
+            request->hold_begin.reset();
+            for (auto& delta : output) { held.push_back(std::move(delta)); }
+            output = std::move(held);
+        }
         if (request->nonthinking_recovery && request->recovery.attempts != 0 &&
             !release_replacement) {
             targets::qwen3_6::PublishedOutput visible;
@@ -953,7 +1070,7 @@ private:
         if (request->lane) {
             const std::uint32_t lane = *request->lane;
             if (suspended_prefill_lane_ == lane) { suspended_prefill_lane_.reset(); }
-            if (slots_[lane] == request) { remove_completed_slot(lane); }
+            if (slots_[lane] == request) { set_slot(lane, nullptr); }
         }
         publish_runtime_stats();
     }
@@ -1015,19 +1132,32 @@ private:
         request->withheld_replacement.clear();
     }
 
+    [[nodiscard]] static RecoveryEvent
+    make_recovery_event(const Request& request, RecoveryEventKind kind, std::string_view cause) {
+        const auto& stats = request.recovery;
+        return RecoveryEvent{.kind                       = kind,
+                             .cause                      = std::string(cause),
+                             .attempts                   = stats.attempts,
+                             .cycle_exclusions           = request.cycle_exclusions,
+                             .discarded_tool_calls       = stats.discarded_tool_calls,
+                             .discarded_reasoning_tokens = stats.discarded_reasoning_tokens,
+                             .framing_repairs            = stats.framing_repairs,
+                             .discarded_content_tokens   = stats.discarded_content_tokens,
+                             .generated_tokens           = request.generated.size(),
+                             .remaining_tokens = request.budget ? request.budget->remaining() : 0,
+                             .sampling         = std::nullopt,
+                             .enable_thinking  = std::nullopt,
+                             .loop             = std::nullopt};
+    }
+
+    // Whether the lane runs a retry or a loop continuation rather than the admitted prompt.
+    [[nodiscard]] static bool replaced_prompt(const Request& request) noexcept {
+        return request.recovery.attempts != 0 || request.recovery.loop_cuts() != 0;
+    }
+
     void publish_recovery(const std::shared_ptr<Request>& request, RecoveryEventKind kind,
                           std::string_view cause) {
-        RecoveryEvent event{.kind                 = kind,
-                            .cause                = std::string(cause),
-                            .attempts             = request->recovery.attempts,
-                            .cycle_exclusions     = request->cycle_exclusions,
-                            .discarded_tool_calls = request->recovery.discarded_tool_calls,
-                            .discarded_reasoning_tokens =
-                                request->recovery.discarded_reasoning_tokens,
-                            .framing_repairs          = request->recovery.framing_repairs,
-                            .discarded_content_tokens = request->recovery.discarded_content_tokens,
-                            .generated_tokens         = request->generated.size(),
-                            .remaining_tokens = request->budget ? request->budget->remaining() : 0};
+        auto event = make_recovery_event(*request, kind, cause);
         if (kind == RecoveryEventKind::RetryStarted) {
             event.sampling        = request->recovery_sampling;
             event.enable_thinking = request->output.in_reasoning();
@@ -1072,6 +1202,20 @@ private:
         if (request->lane && calls.empty() &&
             (reason == FinishReason::StopToken || reason == FinishReason::StopString)) {
             instance_.program->mark_turn_closed(*request->lane);
+        }
+        if constexpr (requires {
+                          instance_.program->set_reply_ending(std::uint32_t{}, ReplyEnding::Text);
+                      }) {
+            if (request->lane) {
+                const bool stopped =
+                    reason == FinishReason::StopToken || reason == FinishReason::StopString;
+                const ReplyEnding ending = reason == FinishReason::Cancelled
+                                               ? ReplyEnding::Cancelled
+                                           : !stopped      ? ReplyEnding::Limit
+                                           : calls.empty() ? ReplyEnding::Text
+                                                           : ReplyEnding::ToolCall;
+                instance_.program->set_reply_ending(*request->lane, ending);
+            }
         }
         result.reasoning_limit               = request->output.reasoning_limit_stats();
         result.reasoning_limit.forced_tokens = request->forced_reasoning_tokens;
@@ -1118,7 +1262,7 @@ private:
             result.timings.prepare_seconds = request->prepare_seconds;
             result.speculative             = request->suspended_speculative;
         }
-        if (request->recovery.attempts != 0) {
+        if (replaced_prompt(*request)) {
             result.timings.prefill_seconds       = request->initial_timings.prefill_seconds;
             result.timings.vision_seconds        = request->initial_timings.vision_seconds;
             result.timings.prefill_tail_tok_s    = request->initial_timings.prefill_tail_tok_s;
@@ -1137,6 +1281,12 @@ private:
         end_copy_hold(request);
         result.timings.queued_seconds    = request->queued_seconds;
         result.timings.copy_hold_seconds = request->copy_hold_seconds;
+        result.timings.queue_wait        = request->queue_wait;
+        if (!observe_serving_) { result.timings.queue_wait.other = request->queued_seconds; }
+        result.timings.prefill_steps                 = request->prefill_steps;
+        result.timings.admission_setup_seconds       = request->admission_setup_seconds;
+        result.timings.resident_prefix_setup_seconds = request->resident_prefix_setup_seconds;
+        result.timings.first_token_setup_seconds     = request->first_token_setup_seconds;
         retire_request(request);
         {
             std::lock_guard lock(request->mutex);
@@ -1167,7 +1317,7 @@ private:
         instance_.program->abort_lane(lane);
         if (prefill_lane_ && *prefill_lane_ == lane) {
             instance_.request_memory.deactivate();
-            prefill_lane_.reset();
+            set_prefill_owner(std::nullopt);
         }
         request->recovery_pending = false;
         complete_error(request, std::make_exception_ptr(RequestError(
@@ -1203,7 +1353,7 @@ private:
         instance_.program->abort_lane(lane);
         if (prefill_lane_ && *prefill_lane_ == lane) {
             instance_.request_memory.deactivate();
-            prefill_lane_.reset();
+            set_prefill_owner(std::nullopt);
         }
     }
 
@@ -1211,12 +1361,13 @@ private:
                                                            std::uint32_t lane, Plan plan) {
         const RequestPlanSummary summary = plan.summary();
         instance_.request_memory.activate(summary.transient_bytes, summary.transient_alignment);
-        prefill_lane_                 = lane;
-        decode_rounds_since_prefill_  = 0;
-        const auto prefill_started    = Clock::now();
-        const PrefillStepResult first = instance_.program->start_prefill_lane(
-            lane, std::move(request->prompt), std::move(plan), instance_.request_memory.region(),
-            prefill_pace(summary.prompt_tokens - summary.reusable_prompt_tokens), &request->output);
+        set_prefill_owner(lane);
+        decode_rounds_since_prefill_ = 0;
+        const auto prefill_started   = Clock::now();
+        note_request_times(*request, lane, prefill_started);
+        const PrefillStepResult first = start_prefill_lane(
+            *request, lane, std::move(plan), instance_.request_memory.region(),
+            prefill_pace(summary.prompt_tokens - summary.reusable_prompt_tokens));
         request->recovery.prefill_seconds +=
             std::chrono::duration<double>(Clock::now() - prefill_started).count();
         return first;
@@ -1325,28 +1476,11 @@ private:
         return request.done;
     }
 
-    // One retry from its committed lane. The lane, prompt, and output session are mutated
-    // in stages, so any exception leaves cleanup to the caller's per-request boundary.
-    void start_recovery_attempt(const std::shared_ptr<Request>& request, std::uint32_t lane) {
-        const auto attempt                  = request->recovery.attempts + 1;
-        auto execution                      = request->options.execution;
-        execution.requested_output_tokens   = request->budget->remaining();
-        execution.reservation_window_tokens = 8192;
-        // Keep the request's reuse setting. capture stays off so a retry does not
-        // pin its frontier as a turn rollback.
-        execution.capture_context_checkpoint = false;
-        execution.suppressed_token_count     = 0;
-        if (request->nonthinking_recovery && !request->reasoning_limit_recovery) {
-            execution.sampling = targets::qwen3_6::replay_recovery_sampling(execution.sampling);
-        }
-
-        const bool reuse_enabled = execution.allow_prefix_reuse && !execution.force_cold_prefill;
-        bool lane_retained =
-            !chunked_execution_ && reuse_enabled && instance_.program->retain_reusable_lane(lane);
-        invalidate_lane_plans(lane);
-        release_planning_state(request);
-
-        const auto started = Clock::now();
+    // The clean retry's prompt: the lane's resident prompt, or the rebuilt original when the lane
+    // no longer holds it, followed by the recovery feedback.
+    [[nodiscard]] std::optional<targets::qwen3_6::PreparedPrompt>
+    splice_recovery(const std::shared_ptr<Request>& request, std::uint32_t lane,
+                    std::uint32_t attempt) {
         std::vector<TokenId> prefix;
         std::uint32_t ignored_frontier = 0;
         const bool copied              = instance_.program->copy_reusable_prompt(
@@ -1375,9 +1509,338 @@ private:
             : request->recovery_cause == "repeated_content"
                 ? targets::qwen3_6::GenerationRecoveryNotice::RepeatedContent
                 : targets::qwen3_6::GenerationRecoveryNotice::RepeatedReasoning);
-        auto spliced = instance_.loaded->frontend.splice_recovery_prompt(
+        return instance_.loaded->frontend.splice_recovery_prompt(
             std::move(prefix), request->recovery_context->input(), insert,
             request->recovery_context, !request->nonthinking_recovery);
+    }
+
+    [[nodiscard]] static std::size_t attempt_tokens(const Request& request) noexcept {
+        return request.continued_tokens.size() + request.generated.size() - request.segment_begin;
+    }
+
+    [[nodiscard]] static TokenId attempt_token(const Request& request, std::size_t index) {
+        const auto continued = request.continued_tokens.size();
+        return index < continued ? request.continued_tokens[index]
+                                 : request.generated.at(request.segment_begin + index - continued);
+    }
+
+    void publish_loop(const std::shared_ptr<Request>& request, RecoveryEventKind kind,
+                      const LoopCut& cut) {
+        auto event = make_recovery_event(*request, kind, cut.cause);
+        event.loop = cut.evidence;
+        {
+            std::lock_guard lock(request->mutex);
+            request->recovery_events.push_back(std::move(event));
+        }
+        request->cv.notify_one();
+    }
+
+    [[nodiscard]] static LoopCut short_loop_cut(const ShortLoop& loop, std::size_t keep) {
+        return LoopCut{.cause       = loop.kind == ShortLoopKind::Reasoning
+                                          ? std::string_view{"reasoning_loop"}
+                                          : std::string_view{"tool_argument_loop"},
+                       .tool_redraw = loop.kind == ShortLoopKind::ToolArguments,
+                       .short_loop  = true,
+                       .keep        = keep,
+                       .excluded    = std::nullopt,
+                       .evidence    = ShortLoopEvidence{.position    = loop.cycle.begin + 1,
+                                                        .period      = loop.cycle.period,
+                                                        .repeated    = loop.cycle.repeated,
+                                                        .kept_tokens = keep}};
+    }
+
+    // Lets a proved short loop run on: its text is published and its tail is not reported again.
+    void leave_short_loop(const std::shared_ptr<Request>& request, bool data = false) {
+        auto cut = short_loop_cut(request->short_loops.found().value(), attempt_tokens(*request));
+        if (data) { cut.cause = kDataLoopCause; }
+        append_output(request, {});
+        request->short_loops.dismiss();
+        publish_loop(request, RecoveryEventKind::LoopKept, cut);
+    }
+
+    void queue_loop_cut(const std::shared_ptr<Request>& request, LoopCut cut) {
+        request->loop_cut         = cut;
+        request->decode_ready     = false;
+        request->recovery_pending = true;
+        recovery_queue_.push_back(request);
+        signal_control();
+    }
+
+    // Queues a continuation for a short loop proved in a settled, nonterminal round. A looping tool
+    // call is drawn again once: legitimate repetitive data repeats in the second draw and stands.
+    [[nodiscard]] bool cut_short_loop(const std::shared_ptr<Request>& request,
+                                      targets::qwen3_6::PublishedOutput& published,
+                                      FinishReason reason, std::size_t round_tokens) {
+        const auto loop = request->short_loops.found();
+        if (!loop || reason != FinishReason::None) { return false; }
+        const auto& stats = request->recovery;
+        if (loop->kind == ShortLoopKind::ToolArguments) {
+            // The discarded call stays charged, so the budget must hold it once more. At
+            // temperature 0 the second draw would be the same.
+            if (stats.tool_loop_redraws != 0 ||
+                request->options.execution.sampling.temperature <= 0.0F ||
+                request->budget->remaining() < attempt_tokens(*request) - loop->keep) {
+                leave_short_loop(request);
+                return false;
+            }
+            append_output(request, std::exchange(published, {}));
+            queue_loop_cut(request, short_loop_cut(*loop, loop->keep));
+            return true;
+        }
+        std::array<TokenId, ShortLoopGuard::kReasoningPeriod> unit{};
+        for (std::uint32_t i = 0; i < loop->cycle.period; ++i) {
+            unit.at(i) = attempt_token(*request, loop->cycle.begin + i);
+        }
+        const bool data = instance_.loaded->frontend.is_data_unit(
+            std::span<const TokenId>(unit).first(loop->cycle.period));
+        if (data && loop->cycle.repeated < kReasoningDataRepeated) {
+            request->short_loops.defer();
+            return false;
+        }
+        const std::uint32_t cuts =
+            data ? request->data_loop_cuts : stats.reasoning_loop_cuts - request->data_loop_cuts;
+        // Reasoning that ended with the loop needs no cut, and reasoning that a loop already closed
+        // and the model opened again is not cut a second time. Data alone never closes it.
+        if (!request->output.in_reasoning() || stats.reasoning_loop_closes != 0 ||
+            (data && cuts >= kMaximumReasoningLoopCuts)) {
+            leave_short_loop(request, data);
+            return false;
+        }
+        hold_reasoning(*request, published, round_tokens);
+        // Published reasoning stays even where it already repeats.
+        auto cut            = short_loop_cut(*loop, std::max(loop->keep, *request->hold_begin));
+        cut.data            = data;
+        cut.close_reasoning = cuts >= kMaximumReasoningLoopCuts;
+        if (data) { cut.cause = kDataLoopCause; }
+        if (cut.close_reasoning) {
+            cut.cause = "reasoning_loop_closed";
+        } else {
+            cut.excluded = attempt_token(*request, cut.keep - loop->cycle.period);
+        }
+        queue_loop_cut(request, cut);
+        return true;
+    }
+
+    // Ends reasoning that repeats a long passage, once per request: the continuation keeps the
+    // reasoning before the second copy, closes it, and answers. The reasoning already streamed
+    // stays visible. Returns false when the ordinary failure applies.
+    [[nodiscard]] bool close_repeated_reasoning(const std::shared_ptr<Request>& request,
+                                                FinishReason reason) {
+        if (!request->guard_loops || reason != FinishReason::None ||
+            request->recovery.reasoning_loop_closes != 0) {
+            return false;
+        }
+        discard_held_reasoning(*request);
+        queue_loop_cut(request, LoopCut{.cause           = "repeated_reasoning_closed",
+                                        .close_reasoning = true,
+                                        .keep            = request->reasoning_cycle.second_copy(),
+                                        .excluded        = std::nullopt,
+                                        .evidence        = std::nullopt});
+        return true;
+    }
+
+    static void hold_reasoning(Request& request, targets::qwen3_6::PublishedOutput& published,
+                               std::size_t round_tokens) {
+        if (!request.hold_begin) { request.hold_begin = attempt_tokens(request) - round_tokens; }
+        for (auto& delta : published) { request.held_reasoning.push_back(std::move(delta)); }
+        published.clear();
+    }
+
+    static void discard_held_reasoning(Request& request) noexcept {
+        request.held_reasoning.clear();
+        request.hold_begin.reset();
+    }
+
+    // Withholds repeating reasoning, so that a later cut removes it before a client sees it.
+    [[nodiscard]] static bool hold_repeating_reasoning(Request& request,
+                                                       targets::qwen3_6::PublishedOutput& published,
+                                                       std::size_t round_tokens) {
+        if (!request.guard_loops || !request.short_loops.holds_reasoning() ||
+            std::ranges::any_of(published, [](const auto& delta) {
+                return delta.channel != OutputChannel::Reasoning;
+            })) {
+            return false;
+        }
+        hold_reasoning(request, published, round_tokens);
+        return true;
+    }
+
+    // Rebuilds the attempt from the tokens before the loop; nullopt when it cannot resume there.
+    [[nodiscard]] std::optional<targets::qwen3_6::Frontend::Continuation>
+    prepare_loop_continuation(Request& request, std::uint32_t lane) {
+        const auto started  = Clock::now();
+        const LoopCut& cut  = request.loop_cut.value();
+        const auto& options = request.options.execution;
+        std::vector<TokenId> prompt;
+        std::uint32_t checkpoint = 0;
+        if (!instance_.program->copy_reusable_prompt(lane, request.resident_prompt_tokens, prompt,
+                                                     checkpoint)) {
+            return std::nullopt;
+        }
+        const bool resumes =
+            options.allow_prefix_reuse && !options.force_cold_prefill && checkpoint != 0;
+        if (!resumes && prompt.size() + cut.keep > kMaximumColdContinuationTokens) {
+            return std::nullopt;
+        }
+        std::vector<TokenId> kept;
+        kept.reserve(cut.keep + 1);
+        for (std::size_t i = 0; i < cut.keep; ++i) { kept.push_back(attempt_token(request, i)); }
+        auto continuation = instance_.loaded->frontend.continue_generation(
+            std::move(prompt), std::move(kept), request.output, cut.close_reasoning,
+            request.options.stop, request.options.output, generation_recovery_,
+            reasoning_limit_action_);
+        request.recovery.prepare_seconds +=
+            std::chrono::duration<double>(Clock::now() - started).count();
+        return continuation;
+    }
+
+    // The queued cut has no continuation: the lane still holds its settled attempt, which decodes
+    // on through a short loop and fails for a long one, as without a cut.
+    void abandon_loop_cut(const std::shared_ptr<Request>& request) {
+        const LoopCut cut         = std::exchange(request->loop_cut, std::nullopt).value();
+        request->recovery_pending = false;
+        // The cut may have waited for memory before it became impossible.
+        request->recovery_waiting_resources = false;
+        request->retained_reclaim_pending   = false;
+        request->growth_blocked             = false;
+        if (growth_priority_ == request->id) { growth_priority_ = 0; }
+        if (!cut.short_loop) {
+            recovery_exhausted(request, "the reasoning before the loop cannot be resumed",
+                               "repeated_reasoning");
+            return;
+        }
+        leave_short_loop(request, cut.data);
+        request->decode_ready = true;
+    }
+
+    // Replaces the looping attempt by its funded continuation. Every generated token stays charged
+    // to the output budget, so the continuation fits the admitted completion envelope.
+    void commit_loop_cut(const std::shared_ptr<Request>& request,
+                         targets::qwen3_6::Frontend::Continuation continuation,
+                         targets::qwen3_6::PreparedPrompt prompt,
+                         targets::qwen3_6::OutputSession session,
+                         const ResolvedExecutionOptions& execution,
+                         const RequestPlanSummary& plan) {
+        const LoopCut cut = std::exchange(request->loop_cut, std::nullopt).value();
+        const std::uint32_t dropped =
+            request->output.reasoning_tokens() - session.reasoning_tokens();
+        auto& stats = request->recovery;
+        stats.discarded_reasoning_tokens += dropped;
+        request->previous_reasoning_tokens += dropped;
+        ++(cut.tool_redraw       ? stats.tool_loop_redraws
+           : cut.close_reasoning ? stats.reasoning_loop_closes
+                                 : stats.reasoning_loop_cuts);
+        request->data_loop_cuts += cut.data ? 1U : 0U;
+        request->recovery_cause = cut.cause;
+
+        if (!cut.tool_redraw) {
+            // The part of the withheld text that the kept tokens publish, with its scores.
+            const auto published = request->reasoning.size() - request->attempt_reasoning_begin;
+            OutputDelta visible{.channel = OutputChannel::Reasoning, .text = {}};
+            if (continuation.reasoning.size() > published) {
+                visible.text = continuation.reasoning.substr(published);
+            }
+            for (const auto& held : request->held_reasoning) {
+                if (held.channel != OutputChannel::Reasoning) { continue; }
+                const auto scores =
+                    std::min(held.logprobs.size(),
+                             cut.keep - request->hold_begin.value() - visible.logprobs.size());
+                visible.logprobs.insert(visible.logprobs.end(), held.logprobs.begin(),
+                                        held.logprobs.begin() +
+                                            static_cast<std::ptrdiff_t>(scores));
+            }
+            discard_held_reasoning(*request);
+            targets::qwen3_6::PublishedOutput output;
+            if (!visible.text.empty() || !visible.logprobs.empty()) {
+                output.push_back(std::move(visible));
+            }
+            append_output(request, std::move(output));
+            // A long loop was already streamed, so the visible reasoning can exceed the attempt's.
+            request->attempt_reasoning_begin =
+                request->reasoning.size() -
+                std::min(request->reasoning.size(), continuation.reasoning.size());
+        }
+
+        request->segment_begin    = request->generated.size();
+        request->continued_tokens = std::move(continuation.kept);
+        request->short_loops      = ShortLoopGuard(request->continued_tokens.size());
+        request->reasoning_cycle  = RepeatedChannelSpan(request->continued_tokens.size());
+        request->prompt           = std::move(prompt);
+        request->output           = std::move(session);
+        request->recovery_pending = false;
+        // The exclusion binds the continuation's first sample; settling it restores the ordinary
+        // suppression. A later cut must not return to the random numbers used so far.
+        auto& active                  = request->options.execution;
+        active.suppressed_token_ids   = execution.suppressed_token_ids;
+        active.suppressed_token_count = execution.suppressed_token_count;
+        active.sampling.seed          = execution.sampling.seed;
+        // The rest of the request needs at most the work of a fresh one with its allowance.
+        request->remaining_service_work =
+            std::max(request->remaining_service_work, plan.service_work_quanta);
+        publish_loop(request, RecoveryEventKind::LoopCut, cut);
+    }
+
+    // Starts a fresh attempt from a clean retry's prompt.
+    void start_replacement(const std::shared_ptr<Request>& request,
+                           targets::qwen3_6::PreparedPrompt prompt,
+                           targets::qwen3_6::OutputSession session, std::uint32_t attempt,
+                           const ResolvedSamplingParameters& sampling) {
+        const std::uint32_t prompt_tokens = prompt.summary().prompt_tokens;
+        request->previous_reasoning_tokens += request->output.reasoning_tokens();
+        request->prompt                 = std::move(prompt);
+        request->output                 = std::move(session);
+        request->resident_prompt_tokens = prompt_tokens;
+        request->recovery.attempts      = attempt;
+        request->recovery_sampling      = sampling;
+        request->recovery_pending       = false;
+        publish_recovery(request, RecoveryEventKind::RetryStarted, request->recovery_cause);
+        // The failed attempt may end mid-word. Keep it visible, but do not
+        // concatenate the new attempt onto that unfinished word in SSE/JSON.
+        if (!request->reasoning.empty()) {
+            targets::qwen3_6::PublishedOutput separator;
+            separator.push_back(OutputDelta{OutputChannel::Reasoning, "\n\n"});
+            append_output(request, std::move(separator));
+        }
+        request->recovery_reasoning_begin = request->reasoning.size();
+        request->reasoning_cycle          = {};
+        request->content_cycle            = {};
+        request->guard_repeated_content   = generation_recovery_;
+    }
+
+    // One retry or loop continuation from its committed lane. The lane, prompt, and output session
+    // are mutated in stages, so any exception leaves cleanup to the caller's per-request boundary.
+    void start_recovery_attempt(const std::shared_ptr<Request>& request, std::uint32_t lane) {
+        const auto attempt                  = request->recovery.attempts + 1;
+        auto execution                      = request->options.execution;
+        execution.requested_output_tokens   = request->budget->remaining();
+        execution.reservation_window_tokens = 8192;
+        // Keep the request's reuse setting. capture stays off so a retry does not
+        // pin its frontier as a turn rollback.
+        execution.capture_context_checkpoint = false;
+        execution.suppressed_token_count     = 0;
+        if (request->nonthinking_recovery && !request->reasoning_limit_recovery) {
+            execution.sampling = targets::qwen3_6::replay_recovery_sampling(execution.sampling);
+        }
+
+        const bool cutting = request->loop_cut.has_value();
+        std::optional<targets::qwen3_6::Frontend::Continuation> continuation;
+        if (cutting) {
+            continuation = prepare_loop_continuation(*request, lane);
+            if (!continuation) {
+                abandon_loop_cut(request);
+                return;
+            }
+        }
+
+        const bool reuse_enabled = execution.allow_prefix_reuse && !execution.force_cold_prefill;
+        bool lane_retained =
+            !chunked_execution_ && reuse_enabled && instance_.program->retain_reusable_lane(lane);
+        invalidate_lane_plans(lane);
+        release_planning_state(request);
+
+        const auto started = Clock::now();
+        auto spliced       = cutting ? std::optional(std::move(continuation->prompt))
+                                     : splice_recovery(request, lane, attempt);
         request->recovery.prepare_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
 
@@ -1412,10 +1875,20 @@ private:
             return;
         }
 
-        auto session = instance_.loaded->frontend.make_output_session(
-            *spliced, request->options.stop, request->options.output, generation_recovery_,
-            &request->output, reasoning_limit_action_);
+        auto session = cutting
+                           ? std::move(continuation->session)
+                           : instance_.loaded->frontend.make_output_session(
+                                 *spliced, request->options.stop, request->options.output,
+                                 generation_recovery_, &request->output, reasoning_limit_action_);
         configure_output_suppression(session, execution, !session.model_stop_tokens_allowed());
+        if (cutting) {
+            if (request->loop_cut->excluded) {
+                suppress_token(execution, *request->loop_cut->excluded);
+            }
+            // Sampling is keyed by seed and position, and the continuation samples again at
+            // positions where the loop was drawn.
+            ++execution.sampling.seed;
+        }
         auto base = instance_.program->plan_request_base(*spliced, execution);
         if (chunked_execution_) {
             const auto& summary = base.summary();
@@ -1513,30 +1986,18 @@ private:
         }
 
         const auto previous = instance_.program->generation_timings_lane(lane);
-        if (request->recovery.attempts == 0) { request->initial_timings = previous; }
+        if (!replaced_prompt(*request)) { request->initial_timings = previous; }
         request->previous_decode_seconds += previous.decode_seconds;
         add_speculative(request->previous_speculative,
                         instance_.program->speculative_stats_lane(lane));
-        request->previous_reasoning_tokens += request->output.reasoning_tokens();
-        request->prompt                 = std::move(*spliced);
-        request->output                 = std::move(session);
-        request->resident_prompt_tokens = spliced_tokens;
-        request->recovery.attempts      = attempt;
-        request->recovery_sampling      = execution.sampling;
-        request->recovery_pending       = false;
-        publish_recovery(request, RecoveryEventKind::RetryStarted, request->recovery_cause);
-        // The failed attempt may end mid-word. Keep it visible, but do not
-        // concatenate the new attempt onto that unfinished word in SSE/JSON.
-        if (!request->reasoning.empty()) {
-            targets::qwen3_6::PublishedOutput separator;
-            separator.push_back(OutputDelta{OutputChannel::Reasoning, "\n\n"});
-            append_output(request, std::move(separator));
+        if (cutting) {
+            commit_loop_cut(request, std::move(*continuation), std::move(*spliced),
+                            std::move(session), execution, base.summary());
+        } else {
+            start_replacement(request, std::move(*spliced), std::move(session), attempt,
+                              execution.sampling);
         }
-        request->recovery_reasoning_begin = request->reasoning.size();
-        request->reasoning_cycle          = {};
-        request->content_cycle            = {};
-        request->guard_repeated_content   = generation_recovery_;
-        request->stop_suppression_active  = !request->output.model_stop_tokens_allowed();
+        request->stop_suppression_active = !request->output.model_stop_tokens_allowed();
 
         using Route = targets::qwen3_6::RecoveryPrefillRoute;
         switch (decision.route) {
@@ -1581,6 +2042,13 @@ private:
                                                     request->options.stop))) {
             return false;
         }
+        if (request->guard_loops && reason == FinishReason::None &&
+            !request->output.in_reasoning()) {
+            // The model left the loop by itself in the round that proved it.
+            request->reasoning_cycle = RepeatedChannelSpan(attempt_tokens(*request));
+            return false;
+        }
+        if (close_repeated_reasoning(request, reason)) { return true; }
         return recover_unpublished_attempt(request, published, "repeated_reasoning");
     }
 
@@ -1681,6 +2149,9 @@ private:
         }
         if (request->guard_repeated_reasoning) {
             request->reasoning_cycle.observe(tokens, channels, OutputChannel::Reasoning);
+        }
+        if (request->guard_loops) {
+            request->short_loops.observe(tokens, channels, request->output.preview_in_tool_block());
         }
         if (!request->guard_repeated_content) { return; }
         if (!request->output.preview_free_text_content()) {
@@ -1808,6 +2279,7 @@ private:
         request->generated.push_back(token);
         instance_.program->resolve_prefill_lane(lane, decision.finished());
         request->budget->commit(1);
+        if (observe_serving_) { observe_token_commit(*request, 1, Clock::now()); }
         ChannelLogprobs token_logprobs =
             collect_token_logprobs(*request, round.logprobs, 0, tokens);
         observe_repetition(request, tokens);
@@ -1831,23 +2303,26 @@ private:
 
     void invalidate_lane_plans(std::uint32_t lane) noexcept { ++lane_plan_versions_[lane]; }
 
+    static void suppress_token(ResolvedExecutionOptions& execution, TokenId token) {
+        auto& count = execution.suppressed_token_count;
+        if (count == execution.suppressed_token_ids.size()) {
+            throw std::logic_error("output policy exceeds sampling exclusion capacity");
+        }
+        execution.suppressed_token_ids[count++] = token;
+    }
+
     void configure_output_suppression(const targets::qwen3_6::OutputSession& output,
                                       ResolvedExecutionOptions& execution,
                                       bool suppress_model_stops) const {
         execution.suppressed_token_count = 0;
-        const auto append                = [&](TokenId token) {
-            auto& count = execution.suppressed_token_count;
-            if (count == execution.suppressed_token_ids.size()) {
-                throw std::logic_error("output policy exceeds sampling exclusion capacity");
-            }
-            execution.suppressed_token_ids[count++] = token;
-        };
         if (suppress_model_stops) {
             for (const TokenId token : instance_.loaded->frontend.default_stop_policy().token_ids) {
-                append(token);
+                suppress_token(execution, token);
             }
         }
-        if (const auto token = output.suppressed_reasoning_end_token()) { append(*token); }
+        if (const auto token = output.suppressed_reasoning_end_token()) {
+            suppress_token(execution, *token);
+        }
     }
 
     void enable_stop_suppression(const std::shared_ptr<Request>& request, std::uint32_t lane) {
@@ -1881,9 +2356,15 @@ private:
             lane, generation_recovery_ && request->output.in_reasoning());
     }
 
-    void remove_completed_slot(std::uint32_t lane) {
-        slots_[lane].reset();
+    void set_slot(std::uint32_t lane, const std::shared_ptr<Request>& request) {
+        slots_[lane] = request;
+        refresh_queue_occupancy_gate();
         invalidate_lane_plans(lane);
+    }
+
+    void set_prefill_owner(std::optional<std::uint32_t> lane) {
+        prefill_lane_ = lane;
+        refresh_queue_occupancy_gate();
     }
 
     void consume_service_work(const std::shared_ptr<Request>& request, std::uint64_t work) {
@@ -1911,6 +2392,9 @@ private:
             const auto& request = slots_[lane];
             if (request == nullptr || !cancelled_at_boundary[lane]) { continue; }
             if (live_transfer_ && live_transfer_->request == request) { continue; }
+            // Waiting for the step here would stall the rounds beside it; its end cancels the
+            // owner (resolve_prefill_step).
+            if (prefill_step_open_ && prefill_lane_ == lane) { continue; }
             if (copy_hold_ && copy_hold_->lane == lane && !build_round_membership().empty()) {
                 // Draining here would wait for the hold's in-flight disk reads and copies
                 // while other lanes decode; the worker loop finishes it once they settle.
@@ -1924,10 +2408,15 @@ private:
         }
     }
 
+    [[nodiscard]] static bool has_settled_decode(const Request& request) noexcept {
+        // A queued loop cut pauses decode without retiring the active Program lane.
+        return request.decode_ready || request.loop_cut.has_value();
+    }
+
     void cancel_lane(std::uint32_t lane) {
         const std::shared_ptr<Request> request = slots_[lane];
         if (copy_hold_ && copy_hold_->lane == lane) { drain_copy_hold_before_abort(); }
-        if (request->decode_ready) {
+        if (has_settled_decode(*request)) {
             if (!instance_.program->retain_reusable_lane(lane)) {
                 instance_.program->abort_lane(lane);
             }
@@ -1936,7 +2425,7 @@ private:
         }
         if (prefill_lane_ && *prefill_lane_ == lane) {
             instance_.request_memory.deactivate();
-            prefill_lane_.reset();
+            set_prefill_owner(std::nullopt);
         }
         complete_cancelled(request);
     }
@@ -1953,7 +2442,7 @@ private:
                 continue;
             }
             detail::run_secondary_cleanup([&] {
-                if (request->decode_ready) {
+                if (has_settled_decode(*request)) {
                     (void)instance_.program->retain_reusable_lane(lane);
                 } else {
                     (void)instance_.program->revert_cancelled_prefill_lane(lane);
@@ -2004,9 +2493,23 @@ private:
         return have_pending;
     }
 
+    // The shortest remaining suffix that shares the device with decode rounds.
+    [[nodiscard]] std::uint32_t shared_min_tokens(const EngineOptions& options) const {
+        return overlaps_prefill_
+                   ? options.prefill_overlap_min_tokens.value_or(options.mixed_forward_min_tokens)
+                   : options.mixed_forward_min_tokens;
+    }
+
+    [[nodiscard]] static bool program_overlaps_prefill(const Program& program) noexcept {
+        if constexpr (requires { program.overlaps_prefill(); }) {
+            return program.overlaps_prefill();
+        }
+        return false;
+    }
+
     // Small remaining suffixes finish without ordinary decode yields or mixed-forward staging.
     [[nodiscard]] PrefillPace prefill_pace(std::uint32_t remaining_tokens) const noexcept {
-        if (!shared_prefill_ || remaining_tokens < mixed_forward_min_tokens_) {
+        if (!shared_prefill_ || remaining_tokens < shared_min_tokens_) {
             return PrefillPace::Exclusive;
         }
         for (const auto& request : slots_) {
@@ -2147,6 +2650,25 @@ private:
         return reclaim_capture_versions_[lane] == lane_plan_versions_[lane] + 1;
     }
 
+    // Releases the retained lane `victim` for the request that takes `lane`.
+    void release_retained_lane(std::uint32_t victim, std::uint32_t lane) {
+        if constexpr (requires { instance_.program->evict_retained_lane(victim, lane); }) {
+            instance_.program->evict_retained_lane(victim, lane);
+        } else {
+            instance_.program->evict_retained_lane(victim);
+        }
+    }
+
+    // Tells a Program that logs its idle chats when the request it starts next in `lane` came.
+    void note_request_times(const Request& request, std::uint32_t lane,
+                            Clock::time_point admitted) {
+        if constexpr (requires {
+                          instance_.program->note_request_times(lane, admitted, admitted);
+                      }) {
+            instance_.program->note_request_times(lane, request.submitted, admitted);
+        }
+    }
+
     // Funds `resources` on `lane` (its own reservation counts, and with `vacate` its retained
     // continuation too) by releasing only as many free retained lanes as it needs, cheapest
     // first (Program::retained_lane_precedes). Each victim is saved to the host tiers before its
@@ -2220,7 +2742,7 @@ private:
             instance_.program->wait_kv_ram_copies();
         }
         for (const std::uint32_t victim : std::span(victims).first(count)) {
-            instance_.program->evict_retained_lane(victim);
+            release_retained_lane(victim, lane);
             invalidate_lane_plans(victim);
         }
         return RetainedReclaim::Fits;
@@ -2501,8 +3023,7 @@ private:
             ++cumulative_stats_.kv_live_resumes;
         } else {
             instance_.program->finish_suspend(transfer.lane, request->id);
-            slots_[transfer.lane].reset();
-            invalidate_lane_plans(transfer.lane);
+            set_slot(transfer.lane, nullptr);
             request->lane.reset();
             ++request->suspension_count;
             ++cumulative_stats_.kv_live_suspensions;
@@ -2598,8 +3119,7 @@ private:
             }
             suspended_.erase(position);
             request->lane = lane;
-            slots_[lane]  = request;
-            invalidate_lane_plans(lane);
+            set_slot(lane, request);
             live_transfer_.emplace(LiveTransfer{request, lane, true, window});
             return true;
         }
@@ -2607,9 +3127,10 @@ private:
     }
 
     AdmissionProgress try_admit_windowed() {
-        if (growth_priority_ != 0) return AdmissionProgress::None;
-        const auto admitted = pressure_snapshot();
-        if (!kv_pressure_.allows_ingress(admitted)) return AdmissionProgress::None;
+        if (growth_priority_ != 0 || !kv_pressure_.allows_ingress(pressure_snapshot())) {
+            note_kv_admission_gate();
+            return AdmissionProgress::None;
+        }
         const auto queued = pending_snapshot();
         if (!queued.empty() && window_head_id_ != queued.front()->id) {
             window_head_id_     = queued.front()->id;
@@ -2708,6 +3229,7 @@ private:
                 return AdmissionProgress::ControlProgress;
             }
         }
+        if (!queued.empty()) { note_kv_admission_gate(); }
         return AdmissionProgress::None;
     }
 
@@ -2872,19 +3394,29 @@ private:
     [[nodiscard]] bool resolve_prefill_step(const std::shared_ptr<Request>& request,
                                             const PrefillStepResult& step,
                                             bool cancel_at_boundary) {
+        if (step.in_progress && !prefill_step_open_) { prefill_step_started_ = Clock::now(); }
+        const bool ran_alone = !prefill_step_open_;
+        prefill_step_open_   = step.in_progress;
+        request->admission_setup_seconds += step.admission_setup_seconds;
+        request->resident_prefix_setup_seconds += step.resident_prefix_setup_seconds;
+        request->first_token_setup_seconds += step.first_token_setup_seconds;
+        // A cancellation waits for the step's end, as it does for a step that runs alone.
+        if (step.in_progress) { return false; }
         cumulative_stats_.computed_prefill_tokens += step.processed_prompt_tokens;
-        if (request->recovery.attempts != 0) {
+        if (replaced_prompt(*request)) {
             request->recovery.prefill_tokens += step.processed_prompt_tokens;
         }
         publish_hot_runtime_counters();
-        consume_service_work(request, 1);
+        consume_service_work(request, step.service_work);
+        if (step.processed_prompt_tokens != 0) { ++request->prefill_steps; }
+        finish_prefill_observation(step);
         if (step.host_input_consumed || step.complete) { request->host_input.reset(); }
         if (cancel_at_boundary) {
             if (!request->lane) { throw std::logic_error("cancelled prefill has no request lane"); }
             const std::uint32_t lane = *request->lane;
             if (prefill_lane_ && lane == *prefill_lane_) {
                 instance_.request_memory.deactivate();
-                prefill_lane_.reset();
+                set_prefill_owner(std::nullopt);
             }
             if (step.complete) {
                 instance_.program->resolve_prefill_lane(lane, true);
@@ -2903,9 +3435,9 @@ private:
         if (!request->lane) { throw std::logic_error("completed prefill has no request lane"); }
         if (prefill_lane_ && *request->lane == *prefill_lane_) {
             instance_.request_memory.deactivate();
-            prefill_lane_.reset();
+            set_prefill_owner(std::nullopt);
         }
-        if (request->recovery.attempts == 0) {
+        if (!replaced_prompt(*request)) {
             request->begin = step.summary;
         } else {
             ++request->recovery.prefill_samples;
@@ -2916,29 +3448,39 @@ private:
             throw std::logic_error("prefill did not license exactly one token");
         }
         if (!resolve_round(request, step.round, false)) { request->decode_ready = true; }
+        round_due_ = round_due_ || (ran_alone && overlaps_prefill_);
         return true;
     }
 
-    void run_prefill_step() {
+    // Runs the owner's next step; with one open beside the rounds, a Shared pace looks whether it
+    // has finished and an Exclusive one waits for it.
+    void run_prefill_step(PrefillPace pace) {
         if (!prefill_lane_) { throw std::logic_error("no request owns staged prefill"); }
         const std::uint32_t lane = *prefill_lane_;
         const auto request       = slots_[lane];
         if (request == nullptr || request->decode_ready) {
             throw std::logic_error("staged prefill lane has invalid request state");
         }
-        const auto started = Clock::now();
+        const auto started = prefill_step_open_ ? prefill_step_started_ : Clock::now();
         PrefillStepResult step;
         try {
-            step = instance_.program->advance_prefill_lane(
-                lane, prefill_pace(instance_.program->prefill_remaining_tokens(lane)));
+            if constexpr (kSupportsServingPrefillControl<Package>) {
+                const auto latch = prefill_step_open_ ? PrefillStepLatch{}
+                                                      : prepare_prefill_observation(*request, lane);
+                step             = instance_.program->advance_prefill_lane(lane, pace, latch);
+            } else {
+                step = instance_.program->advance_prefill_lane(lane, pace);
+            }
         } catch (...) {
             // A request-local failure (e.g. an output constraint with no eligible first token)
             // ends this request alone; anything else fails the Engine.
+            prefill_step_open_ = false;
+            prefill_observation_.reset();
             if (!fail_admitted_request(request, lane, std::current_exception())) { throw; }
             publish_runtime_stats();
             return;
         }
-        if (request->recovery.attempts != 0) {
+        if (!step.in_progress && replaced_prompt(*request)) {
             request->recovery.prefill_seconds +=
                 std::chrono::duration<double>(Clock::now() - started).count();
         }
@@ -2946,16 +3488,181 @@ private:
         if (resolve_prefill_step(request, step, cancel_at_boundary)) { publish_runtime_stats(); }
     }
 
+    [[nodiscard]] PrefillPace owner_pace() const {
+        return prefill_pace(instance_.program->prefill_remaining_tokens(prefill_lane_.value()));
+    }
+
     [[nodiscard]] std::vector<std::shared_ptr<Request>> pending_snapshot() const {
         std::lock_guard lock(queue_mutex_);
         return {pending_.begin(), pending_.end()};
     }
 
+    enum class QueueGate : std::uint8_t { PrefillOwner, NoFreeLane, KvAdmission, Other };
+
+    // The executor owns the gate; ingress takes its clock baseline under the queue mutex. All
+    // waiting requests share the scheduler's gate without being visited on decode boundaries.
+    void set_queue_gate(QueueGate gate) {
+        if (!observe_serving_ || gate == queue_gate_) { return; }
+        std::lock_guard lock(queue_mutex_);
+        const auto now    = Clock::now();
+        queue_clocks_     = queue_clocks(now);
+        queue_gate_since_ = now;
+        queue_gate_       = gate;
+    }
+
+    // Update at occupancy changes, not only in the admission loop: a stable decode epoch can
+    // dispatch again without visiting that loop, including after a request retires.
+    void refresh_queue_occupancy_gate() {
+        if (!observe_serving_) { return; }
+        if (prefill_lane_) {
+            set_queue_gate(QueueGate::PrefillOwner);
+        } else if (std::all_of(slots_.begin(), slots_.begin() + max_concurrency_,
+                               [](const auto& slot) { return slot != nullptr; })) {
+            set_queue_gate(QueueGate::NoFreeLane);
+        } else if (queue_gate_ != QueueGate::KvAdmission) {
+            set_queue_gate(QueueGate::Other);
+        }
+    }
+
+    void note_kv_admission_gate() {
+        if (queue_gate_ == QueueGate::Other) { set_queue_gate(QueueGate::KvAdmission); }
+    }
+
+    [[nodiscard]] std::array<Clock::duration, 3>
+    queue_clocks(Clock::time_point now) const noexcept {
+        auto clocks = queue_clocks_;
+        if (queue_gate_ != QueueGate::Other) {
+            clocks[static_cast<std::size_t>(queue_gate_)] += now - queue_gate_since_;
+        }
+        return clocks;
+    }
+
+    // Called under queue_mutex_ immediately after a successful FIFO insertion.
+    void start_queue_accounting(Request& request) const noexcept {
+        request.pending_since = Clock::now();
+        if (observe_serving_) {
+            request.queue_clock_at_entry = queue_clocks(request.pending_since);
+        }
+    }
+
     void account_left_pending(const std::shared_ptr<Request>& request,
                               Clock::time_point now) noexcept {
-        request->queued_seconds +=
-            std::chrono::duration<double>(now - request->pending_since).count();
+        const double waited = std::chrono::duration<double>(now - request->pending_since).count();
+        request->queued_seconds += waited;
         request->pending_since = now;
+        note_pending_prompt(*request, PendingChange::Leave);
+        if (observe_serving_) {
+            const auto clocks  = queue_clocks(now);
+            const auto elapsed = [&](QueueGate gate) {
+                const auto i = static_cast<std::size_t>(gate);
+                return std::chrono::duration<double>(clocks[i] - request->queue_clock_at_entry[i])
+                    .count();
+            };
+            const double prefill = elapsed(QueueGate::PrefillOwner);
+            const double lane    = elapsed(QueueGate::NoFreeLane);
+            const double kv      = elapsed(QueueGate::KvAdmission);
+            request->queue_wait.prefill_owner += prefill;
+            request->queue_wait.no_free_lane += lane;
+            request->queue_wait.kv_admission += kv;
+            request->queue_wait.other += std::max(0.0, waited - prefill - lane - kv);
+        }
+    }
+
+    [[nodiscard]] static std::size_t prompt_bucket(const Request& request) noexcept {
+        const auto tokens = request.prompt_summary.prompt_tokens;
+        if (tokens < 512U) { return 0; }
+        if (tokens < 2048U) { return 1; }
+        if (tokens < 4096U) { return 2; }
+        if (tokens < 8192U) { return 3; }
+        if (tokens < 16384U) { return 4; }
+        return 5;
+    }
+
+    enum class PendingChange : std::uint8_t { Enter, Leave };
+
+    void note_pending_prompt(const Request& request, PendingChange change) noexcept {
+        if (!observe_prefill_steps_) { return; }
+        const auto bucket = prompt_bucket(request);
+        const auto adjust = [change](std::uint32_t& count) {
+            if (change == PendingChange::Enter) {
+                ++count;
+            } else {
+                --count;
+            }
+        };
+        adjust(pending_prompt_buckets_[bucket]);
+        if (!request.options.execution.allow_prefix_reuse ||
+            request.options.execution.force_cold_prefill) {
+            adjust(pending_known_suffix_buckets_[bucket]);
+        }
+    }
+
+    [[nodiscard]] PrefillStepLatch prepare_prefill_observation(const Request& request,
+                                                               std::uint32_t lane) {
+        prefill_observation_.reset();
+        if (!observe_prefill_steps_ || request.options.observation_id == 0) { return {}; }
+        prefill_observation_.emplace();
+        prefill_observation_->lane       = lane;
+        prefill_observation_->request_id = request.options.observation_id;
+        return {this, [](void* context) {
+                    return static_cast<ConcurrentExecutor*>(context)->latch_prefill_dispatch();
+                }};
+    }
+
+    [[nodiscard]] std::uint32_t latch_prefill_dispatch() {
+        std::lock_guard lock(queue_mutex_);
+        const auto width  = instance_.program->effective_prefill_chunk();
+        auto& observation = *prefill_observation_;
+        observation.timestamp_unix_ms =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::system_clock::now().time_since_epoch())
+                                           .count());
+        observation.pending_requests             = static_cast<std::uint32_t>(pending_.size());
+        observation.pending_prompt_buckets       = pending_prompt_buckets_;
+        observation.pending_known_suffix_buckets = pending_known_suffix_buckets_;
+        return width;
+    }
+
+    [[nodiscard]] PrefillStepResult start_prefill_lane(Request& request, std::uint32_t lane,
+                                                       Plan&& plan, TransientRegion transient,
+                                                       PrefillPace pace) {
+        if constexpr (kSupportsServingPrefillControl<Package>) {
+            const auto latch = prepare_prefill_observation(request, lane);
+            return instance_.program->start_prefill_lane(lane, std::move(request.prompt),
+                                                         std::move(plan), transient, pace,
+                                                         &request.output, latch);
+        } else {
+            return instance_.program->start_prefill_lane(
+                lane, std::move(request.prompt), std::move(plan), transient, pace, &request.output);
+        }
+    }
+
+    void finish_prefill_observation(const PrefillStepResult& step) {
+        auto observation = std::exchange(prefill_observation_, std::nullopt);
+        if (!observation || step.processed_prompt_tokens == 0) { return; }
+        observation->tokens                = step.processed_prompt_tokens;
+        observation->context_tokens        = step.context_tokens;
+        observation->chunk_tokens          = step.chunk_tokens;
+        observation->wall_seconds          = step.wall_seconds;
+        observation->route_id_wait_seconds = step.route_id_wait_seconds;
+        observation->helper_join_seconds   = step.helper_join_seconds;
+        const auto written = prefill_observations_written_.load(std::memory_order_relaxed);
+        const auto read    = prefill_observations_read_.load(std::memory_order_acquire);
+        if (written - read == kPrefillObservationCapacity) {
+            prefill_step_records_dropped_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        (*prefill_observations_)[written % kPrefillObservationCapacity] = *observation;
+        prefill_observations_written_.store(written + 1, std::memory_order_release);
+    }
+
+    void observe_token_commit(Request& request, std::uint32_t tokens,
+                              Clock::time_point now) noexcept {
+        if (request.last_token_commit != Clock::time_point{}) {
+            committed_gap_latency_.observe(now - request.last_token_commit);
+        }
+        if (tokens > 1) { committed_gap_latency_.observe(Clock::duration{}, tokens - 1); }
+        request.last_token_commit = now;
     }
 
     void begin_copy_hold(const std::shared_ptr<Request>& request) noexcept {
@@ -3352,7 +4059,7 @@ private:
         detail::run_secondary_cleanup([&] {
             for (const std::uint32_t victim :
                  std::span(hold.victim_lanes).first(hold.victim_count)) {
-                instance_.program->evict_retained_lane(victim);
+                release_retained_lane(victim, hold.lane);
                 invalidate_lane_plans(victim);
             }
         });
@@ -3378,12 +4085,9 @@ private:
         instance_.program->abort_lane(lane);
         if (prefill_lane_ && *prefill_lane_ == lane) {
             instance_.request_memory.deactivate();
-            prefill_lane_.reset();
+            set_prefill_owner(std::nullopt);
         }
-        if (slots_[lane] == request) {
-            slots_[lane].reset();
-            invalidate_lane_plans(lane);
-        }
+        if (slots_[lane] == request) { set_slot(lane, nullptr); }
         request->decode_ready     = false;
         request->recovery_pending = false;
         complete_error(request, error);
@@ -3492,7 +4196,9 @@ private:
                                      return queued->queue_order < order;
                                  });
             pending_.insert(position, request);
-            request->pending_since = Clock::now();
+            start_queue_accounting(*request);
+            if (!hold.replan_restore) { request->options.execution.force_cold_prefill = true; }
+            note_pending_prompt(*request, PendingChange::Enter);
             published_waiting_requests_.store(static_cast<std::uint32_t>(pending_.size()),
                                               std::memory_order_relaxed);
         } catch (...) {
@@ -3507,8 +4213,7 @@ private:
             instance_.program->abort_lane(lane);
         }
         copy_hold_.reset();
-        slots_[lane].reset();
-        invalidate_lane_plans(lane);
+        set_slot(lane, nullptr);
         release_planning_state(request);
         request->lane.reset();
         request->budget.reset();
@@ -3523,7 +4228,6 @@ private:
         if (!replan) {
             request->cache_fallback = true;
             ++cumulative_stats_.kv_cache_fallbacks;
-            request->options.execution.force_cold_prefill = true;
         }
         publish_runtime_stats();
         return AdmissionProgress::ControlProgress;
@@ -3555,7 +4259,7 @@ private:
                 }
                 for (const std::uint32_t victim :
                      std::span(hold.victim_lanes).first(hold.victim_count)) {
-                    instance_.program->evict_retained_lane(victim);
+                    release_retained_lane(victim, lane);
                     invalidate_lane_plans(victim);
                 }
                 hold.victims_evicted = true;
@@ -3583,7 +4287,12 @@ private:
                     throw std::logic_error(
                         "resident fork source changed while transfer admission was held");
                 }
+                const auto fork_started = observe_serving_ ? Clock::now() : Clock::time_point{};
                 instance_.program->fork_retained_lane(lane, *hold.fork_source, hold.plan);
+                if (observe_serving_) {
+                    request->resident_prefix_setup_seconds +=
+                        std::chrono::duration<double>(Clock::now() - fork_started).count();
+                }
                 hold.restored = true;
             }
             if (hold.ram_hit && !hold.restored) {
@@ -3626,7 +4335,7 @@ private:
                 const RequestPlanSummary summary = hold.plan.summary();
                 instance_.request_memory.activate(summary.transient_bytes,
                                                   summary.transient_alignment);
-                prefill_lane_                = lane;
+                set_prefill_owner(lane);
                 decode_rounds_since_prefill_ = 0;
                 transient                    = instance_.request_memory.region();
             }
@@ -3635,9 +4344,9 @@ private:
                                                       hold.plan.summary().reusable_prompt_tokens);
             hold.prefill_attempted     = true;
             const auto prefill_started = Clock::now();
-            const PrefillStepResult first = instance_.program->start_prefill_lane(
-                lane, std::move(request->prompt), std::move(hold.plan), transient, pace,
-                &request->output);
+            note_request_times(*request, lane, hold.admitted);
+            const PrefillStepResult first =
+                start_prefill_lane(*request, lane, std::move(hold.plan), transient, pace);
             if (hold.recovery_base) {
                 request->recovery.prefill_seconds +=
                     std::chrono::duration<double>(Clock::now() - prefill_started).count();
@@ -3710,6 +4419,7 @@ private:
             return AdmissionProgress::ControlProgress;
         }
 
+        if (queue_gate_ == QueueGate::KvAdmission) { set_queue_gate(QueueGate::Other); }
         const std::uint32_t lane = choice.lane;
         bool ram_hit             = choice.ram_entry_id != 0;
         const bool disk_hit      = choice.disk_entry_id != 0;
@@ -3918,6 +4628,7 @@ private:
                 rollback_ram_captures();
                 return AdmissionProgress::None;
             }
+            const auto setup_started = observe_serving_ ? Clock::now() : Clock::time_point{};
             release_planning_state(request);
 
             const RequestPlanSummary summary = selected_plan.summary();
@@ -3942,8 +4653,7 @@ private:
             request->remaining_service_work = summary.service_work_quanta;
             request->backfill_epoch         = backfill_epoch;
             request->backfill_class         = backfill_class;
-            slots_[lane]                    = request;
-            invalidate_lane_plans(lane);
+            set_slot(lane, request);
 
             copy_hold_.emplace(CopyHold{
                 .request     = request,
@@ -3962,6 +4672,10 @@ private:
                 .victim_count  = victim_count,
                 .needs_prefill = needs_prefill,
             });
+            if (observe_serving_) {
+                request->admission_setup_seconds +=
+                    std::chrono::duration<double>(Clock::now() - setup_started).count();
+            }
             begin_copy_hold(request);
             ram_claimed  = false;
             disk_claimed = false;
@@ -3978,10 +4692,9 @@ private:
                 instance_.program->abort_lane(lane);
                 if (prefill_lane_ && *prefill_lane_ == lane) {
                     instance_.request_memory.deactivate();
-                    prefill_lane_.reset();
+                    set_prefill_owner(std::nullopt);
                 }
-                slots_[lane].reset();
-                invalidate_lane_plans(lane);
+                set_slot(lane, nullptr);
             } else if (erase_pending(request)) {
                 clear_protection_if_head(request);
             }
@@ -4051,6 +4764,7 @@ private:
                 return admit_planned_request(head, *head_lane, BackfillClass::None, 0);
             }
 
+            note_kv_admission_gate();
             const ActiveAdmissionSet active = active_admission_set();
             if (active.size == 0) {
                 throw std::logic_error("exclusive-feasible request cannot enter an idle Engine");
@@ -4208,9 +4922,10 @@ private:
                         }
                     }
                 }
-                suspended_decode_rounds_since_prefill_ = decode_rounds_since_prefill_;
-                suspended_prefill_lane_                = prefill_lane_;
-                prefill_lane_.reset();
+                suspended_decode_rounds_since_prefill_ =
+                    std::exchange(decode_rounds_since_prefill_, 0U);
+                suspended_prefill_lane_ = prefill_lane_;
+                set_prefill_owner(std::nullopt);
                 instance_.request_memory.deactivate();
                 prefill_interruptible_ = false;
                 (void)admit_planned_request(request, *selected, BackfillClass::None, 0);
@@ -4240,9 +4955,10 @@ private:
             throw std::logic_error("suspended prefill lost its occupying request");
         }
         instance_.program->resume_prefill_lane(lane);
-        prefill_lane_ = lane;
+        set_prefill_owner(lane);
         suspended_prefill_lane_.reset();
-        decode_rounds_since_prefill_    = suspended_decode_rounds_since_prefill_;
+        // Rounds beside the interrupting request's step count for the owner, too.
+        decode_rounds_since_prefill_ += suspended_decode_rounds_since_prefill_;
         prefill_interruptible_          = !suspended_prefill_must_advance_;
         suspended_prefill_must_advance_ = false;
         publish_runtime_stats();
@@ -4284,7 +5000,7 @@ private:
             ++live.size;
         }
         if (live.empty()) {
-            if (owner) { run_prefill_step(); }
+            if (owner) { run_prefill_step(owner_pace()); }
             return;
         }
 
@@ -4292,6 +5008,7 @@ private:
         std::optional<PrefillStepResult> owner_step;
         BatchedGeneratedRound round;
         const auto started = Clock::now();
+        if (prefill_observation_) { prefill_observation_->decode_overlap = true; }
         if (owner) {
             MixedGeneratedRound mixed =
                 instance_.program->decode_batch_with_prefill(lanes, live.budget_span(), *owner);
@@ -4409,8 +5126,13 @@ private:
                 cumulative_stats_.committed_decode_tokens += accepted[row];
             }
         }
+        const auto committed_at = observe_serving_ ? Clock::now() : Clock::time_point{};
+        if (observe_serving_ && !resolved.empty()) {
+            decode_round_latency_.observe(committed_at - started);
+        }
         publish_hot_runtime_counters();
 
+        const auto work_scale = observe_serving_ ? prefill_work_scale(startup_prefill_chunk_) : 1;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             if (failed[row]) { continue; }
             const std::uint32_t lane = lanes[row];
@@ -4427,7 +5149,10 @@ private:
                 request->generated.insert(request->generated.end(), row_tokens.begin(),
                                           row_tokens.end());
                 request->budget->commit(accepted[row]);
-                consume_service_work(request, accepted[row]);
+                if (observe_serving_) {
+                    observe_token_commit(*request, accepted[row], committed_at);
+                }
+                consume_service_work(request, accepted[row] * work_scale);
                 token_logprobs =
                     collect_token_logprobs(*request, round.logprobs, first_slot, row_tokens);
             }
@@ -4443,10 +5168,16 @@ private:
             if (!request->first_token && accepted[row] != 0) {
                 request->first_token = Clock::now();
             }
+            if (request->guard_loops && !cancelled[row] &&
+                cut_short_loop(request, published, finish_reasons[row], accepted[row])) {
+                continue;
+            }
             if (recover_reasoning_limit(request, published, finish_reasons[row])) { continue; }
             if (filter_reasoning_replay(request, published, finish_reasons[row])) { continue; }
             if (recover_persistent_reasoning(request, published, finish_reasons[row])) { continue; }
-            append_output(request, std::move(published), terminal[row] == 0);
+            if (terminal[row] || !hold_repeating_reasoning(*request, published, accepted[row])) {
+                append_output(request, std::move(published), terminal[row] == 0);
+            }
             if (terminal[row]) {
                 finish_generation(request, finish_reasons[row]);
             } else {
@@ -4468,11 +5199,14 @@ private:
                 std::rethrow_exception(round.row_errors[row]);
             }
         }
+        if constexpr (requires { instance_.program->report_decode_publication(); }) {
+            if (!resolved.empty()) { instance_.program->report_decode_publication(); }
+        }
         if (failed != std::array<std::uint8_t, kMaximumConcurrency>{}) { publish_runtime_stats(); }
 
         if (owner_step) {
             const auto request = slots_[*owner];
-            if (request->recovery.attempts != 0) {
+            if (replaced_prompt(*request)) {
                 request->recovery.prefill_seconds +=
                     std::chrono::duration<double>(Clock::now() - started).count();
             }
@@ -4531,7 +5265,7 @@ private:
         pressure_victims_.clear();
         if (prefill_lane_) {
             instance_.request_memory.deactivate();
-            prefill_lane_.reset();
+            set_prefill_owner(std::nullopt);
         }
         suspended_prefill_lane_.reset();
         protection_.reset();
@@ -4567,10 +5301,21 @@ private:
                         }
                         maintenance_deadline = instance_.program->idle_lane_deadline();
                     }
-                    bool pending = false;
+                    bool pending        = false;
+                    std::size_t waiting = 0;
                     {
                         std::scoped_lock lock(queue_mutex_);
-                        pending = !pending_.empty() || stopping_;
+                        waiting = pending_.size();
+                        pending = waiting != 0 || stopping_;
+                    }
+                    if constexpr (requires { instance_.program->service_idle_log(waiting); }) {
+                        const auto wake = instance_.program->service_idle_log(waiting);
+                        if (wake && (!maintenance_deadline || *wake < *maintenance_deadline)) {
+                            maintenance_deadline = wake;
+                        }
+                    }
+                    if constexpr (requires { instance_.program->allow_slow_expert_refill(true); }) {
+                        instance_.program->allow_slow_expert_refill(!copy_hold_ && !live_transfer_);
                     }
                     const auto refill_poll = instance_.program->service_expert_refill(
                         !pending && !prefill_lane_ && !suspended_prefill_lane_ && !copy_hold_ &&
@@ -4701,8 +5446,12 @@ private:
                 for (const auto& request : slots_) {
                     if (request != nullptr) { ++active_slots; }
                 }
+                if (!have_pending && queue_gate_ == QueueGate::KvAdmission) {
+                    set_queue_gate(QueueGate::Other);
+                }
                 decode_admission_burst.observe_membership(max_concurrency_, active_slots,
                                                           membership.size);
+                if (std::exchange(round_due_, false)) { decode_admission_burst.require_decode(); }
 
                 const auto run_membership_decode = [&] {
                     run_decode_round(membership);
@@ -4741,6 +5490,18 @@ private:
                     continue;
                 }
 
+                if (prefill_lane_ && prefill_step_open_) {
+                    // The owner's step runs beside the rounds. Everything that changes owners or
+                    // admits a request waits for its end, which the round after it notices.
+                    run_prefill_step(membership.empty() ? PrefillPace::Exclusive
+                                                        : PrefillPace::Shared);
+                    if (prefill_step_open_) {
+                        run_membership_decode();
+                        ++decode_rounds_since_prefill_;
+                    }
+                    continue;
+                }
+
                 if (prefill_lane_) {
                     if (have_pending &&
                         (membership.empty() || decode_admission_burst.allows_admission())) {
@@ -4752,10 +5513,9 @@ private:
                     }
                     // A Shared-pace owner advances once per mixed_forward_rounds decode rounds:
                     // inside the last of them when the Program can mix its step into the round,
-                    // otherwise as a separate step after them.
-                    if (prefill_pace(instance_.program->prefill_remaining_tokens(*prefill_lane_)) ==
-                            PrefillPace::Shared &&
-                        !membership.empty()) {
+                    // otherwise as a separate step after them. Rounds beside a step count, too.
+                    const PrefillPace pace = owner_pace();
+                    if (pace == PrefillPace::Shared && !membership.empty()) {
                         const auto& owner = slots_[*prefill_lane_];
                         if (owner == nullptr || owner->decode_ready) {
                             throw std::logic_error("staged prefill lane has invalid request state");
@@ -4775,8 +5535,8 @@ private:
                             continue;
                         }
                     }
-                    run_prefill_step();
                     decode_rounds_since_prefill_ = 0;
+                    run_prefill_step(pace);
                     continue;
                 }
 
@@ -4785,6 +5545,7 @@ private:
                 }
 
                 if (live_transfer_) {
+                    if (have_pending) { note_kv_admission_gate(); }
                     if (!membership.empty()) {
                         run_membership_decode();
                     } else {
@@ -4833,12 +5594,20 @@ private:
     const bool shared_prefill_;
     const std::uint32_t mixed_forward_rounds_;
     const std::uint32_t mixed_forward_min_tokens_;
+    const bool overlaps_prefill_; // and paces it
+    const std::uint32_t shared_min_tokens_;
 
     mutable std::mutex execution_mutex_;
     mutable std::mutex queue_mutex_;
     mutable std::mutex stats_mutex_;
     std::condition_variable queue_cv_;
     std::deque<std::shared_ptr<Request>> pending_;
+    // Read under queue_mutex_; only the execution worker changes the current gate.
+    QueueGate queue_gate_ = QueueGate::Other;
+    Clock::time_point queue_gate_since_{};
+    std::array<Clock::duration, 3> queue_clocks_{};
+    std::array<std::uint32_t, 6> pending_prompt_buckets_{};
+    std::array<std::uint32_t, 6> pending_known_suffix_buckets_{};
     std::deque<std::shared_ptr<Request>> recovery_queue_;
     std::size_t outstanding_        = 0;
     std::uint64_t next_request_id_  = 1;
@@ -4851,7 +5620,15 @@ private:
     bool prefill_interruptible_                          = false;
     bool suspended_prefill_must_advance_                 = false;
     std::uint32_t suspended_decode_rounds_since_prefill_ = 0;
-    // Decode rounds run since the prefill owner's last step.
+    // The owner's step runs beside decode rounds (PrefillStepResult::in_progress). Meaningful while
+    // prefill_lane_ is set: every result of an owner's step sets it.
+    bool prefill_step_open_ = false;
+    // A Program that overlaps runs a decode after every prompt whose last step ran alone, before
+    // another request is admitted: the others waited for that step, and the first token may be a
+    // marker that shows its client nothing. Set by such a step, taken by the worker's next pass.
+    bool round_due_ = false;
+    Clock::time_point prefill_step_started_{};
+    // Decode rounds since the prefill owner's last step ended, or began if rounds ran beside it.
     std::uint32_t decode_rounds_since_prefill_ = 0;
     std::optional<CopyHold> copy_hold_;
 
@@ -4863,6 +5640,21 @@ private:
     };
 
     const bool chunked_execution_;
+    const bool observe_serving_;
+    const bool observe_prefill_steps_;
+    const std::uint32_t startup_prefill_chunk_;
+    std::optional<PrefillStepObservation> prefill_observation_;
+    // The worker publishes completed slots; only the serving reporter returns them for reuse.
+    // A slow sink drops new records instead of holding up inference.
+    static constexpr std::size_t kPrefillObservationCapacity = 4096;
+    using PrefillObservationBuffer =
+        std::array<PrefillStepObservation, kPrefillObservationCapacity>;
+    const std::unique_ptr<PrefillObservationBuffer> prefill_observations_;
+    std::atomic<std::uint64_t> prefill_observations_read_{0};
+    std::atomic<std::uint64_t> prefill_observations_written_{0};
+    std::atomic<std::uint64_t> prefill_step_records_dropped_{0};
+    ServingLatencyHistogram decode_round_latency_;
+    ServingLatencyHistogram committed_gap_latency_;
     static constexpr std::uint32_t kResumeMarginTokens = 8192;
     KvPressurePolicy kv_pressure_;
     std::vector<std::shared_ptr<Request>> completion_cohort_;

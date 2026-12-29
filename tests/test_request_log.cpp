@@ -55,6 +55,8 @@ int main() {
              {ninfer::RecoveryEventKind::RetryPrefillComplete, "retry_prefill_complete"},
              {ninfer::RecoveryEventKind::ReplayDiscarded, "replay_discarded"},
              {ninfer::RecoveryEventKind::Finished, "finished"},
+             {ninfer::RecoveryEventKind::LoopCut, "loop_cut"},
+             {ninfer::RecoveryEventKind::LoopKept, "loop_kept"},
              {ninfer::RecoveryEventKind::Exhausted, "exhausted"}}) {
         recovery_event.kind                 = kind;
         recovery_event.cause                = "duplicate_tool_call";
@@ -65,6 +67,21 @@ int main() {
                               record.find("discarded_tool_calls=1") != std::string::npos,
                           "recovery log stage or duplicate-call accounting missing");
     }
+
+    ninfer::RecoveryEvent loop_event{.kind = ninfer::RecoveryEventKind::LoopCut};
+    loop_event.cause = "reasoning_loop";
+    loop_event.loop  = ninfer::ShortLoopEvidence{
+        .position = 183, .period = 2, .repeated = 128, .kept_tokens = 190};
+    const auto loop_json = nlohmann::json::parse(
+        ninfer::serve::format_recovery_event_json("server", 1, 105, loop_event));
+    failures += check(
+        format_recovery_event(105, loop_event)
+                .ends_with(" loop_position=183 loop_period=2 loop_repeated=128 kept=190") &&
+            loop_json.at("kind") == "loop_cut" &&
+            loop_json.at("loop") ==
+                nlohmann::json{
+                    {"position", 183}, {"period", 2}, {"repeated", 128}, {"kept_tokens", 190}},
+        "a cut loop's position is missing from a recovery log");
 
     bool protected_artifact_rejected = false;
     try {
@@ -159,7 +176,7 @@ int main() {
                       "server record artifact type mismatch");
     failures += check(server.at("schema_version") == kRequestLogSchemaVersion,
                       "server record schema mismatch");
-    failures += check(kRequestLogSchemaVersion == 24, "request-log schema is not version 24");
+    failures += check(kRequestLogSchemaVersion == 28, "request-log schema is not version 28");
     failures += check(server.at("event") == "server_start", "server event mismatch");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
@@ -314,12 +331,16 @@ int main() {
     failures += check(server.at("server").at("default_thinking_token_budget") == 16384,
                       "startup log lost server default reasoning cap");
     GenerationRequest inherited;
+    inherited.max_tokens = 4096;
     ServeOptions capped_server;
     capped_server.default_thinking_token_budget = 16384;
     const auto effective = resolve_request_semantics(inherited, capped_server, {});
     PreparedRequest capped_prepared;
-    capped_prepared.enable_thinking       = effective.enable_thinking;
-    capped_prepared.thinking_token_budget = effective.thinking_token_budget;
+    capped_prepared.enable_thinking         = effective.enable_thinking;
+    capped_prepared.thinking_token_budget   = effective.thinking_token_budget;
+    capped_prepared.hide_reasoning          = true;
+    capped_prepared.output_token_allowance  = 1026;
+    capped_prepared.schema_strict_defaulted = true;
     const auto capped_context =
         make_request_log_context(8, "openai_chat_completions", inherited, capped_prepared, 0.0);
     const auto inherited_log =
@@ -327,6 +348,15 @@ int main() {
     failures += check(inherited_log.at("request").at("thinking_token_budget") == 16384 &&
                           inherited_log.at("request").at("enable_thinking") == true,
                       "request log did not retain the effective inherited reasoning cap");
+    failures += check(inherited_log.at("request").at("thinking_off_replaced") == true &&
+                          inherited_log.at("request").at("output_token_allowance") == 1026 &&
+                          inherited_log.at("request").at("requested_output_tokens") == 4096 &&
+                          started.at("request").at("thinking_off_replaced") == false,
+                      "request log does not separate the client's output limit from the allowance");
+    failures += check(inherited_log.at("request").at("json_schema_strict_defaulted") == true &&
+                          started.at("request").at("json_schema_strict_defaulted") == false &&
+                          server.at("server").at("default_json_schema_strict") == false,
+                      "request log does not say that a schema became strict by default");
     failures += check(started.at("request").at("thinking_token_budget").is_null(),
                       "unlimited reasoning cap missing from resolved request diagnostics");
     failures += check(started.at("request").at("enable_thinking") == false,
@@ -488,15 +518,21 @@ int main() {
         Json::parse(format_request_done_json("serve-test", 3003, context, outcome));
     failures += check(vram_hit.at("result").at("reuse_source") == "vram_resident",
                       "vram_resident reuse_source missing");
-    outcome.metrics.kv_ram_save_seconds       = 0.008;
-    outcome.metrics.kv_ram_load_seconds       = 0.014;
-    outcome.metrics.queued_seconds            = 0.2;
-    outcome.metrics.copy_hold_seconds         = 0.05;
-    outcome.metrics.prepare_cpu_seconds       = 0.01;
-    outcome.metrics.media_wait_seconds        = 0.02;
-    outcome.metrics.media_fetch_seconds       = 0.03;
-    outcome.metrics.http_tail_seconds         = 0.004;
-    outcome.metrics.recovery.cycle_exclusions = 4;
+    outcome.metrics.kv_ram_save_seconds = 0.008;
+    outcome.metrics.kv_ram_load_seconds = 0.014;
+    outcome.metrics.queued_seconds      = 0.2;
+    outcome.metrics.queue_wait          = {
+        .prefill_owner = 0.08, .no_free_lane = 0.05, .kv_admission = 0.03, .other = 0.04};
+    outcome.metrics.prefill_steps                 = 3;
+    outcome.metrics.admission_setup_seconds       = 0.002;
+    outcome.metrics.resident_prefix_setup_seconds = 0.003;
+    outcome.metrics.first_token_setup_seconds     = 0.004;
+    outcome.metrics.copy_hold_seconds             = 0.05;
+    outcome.metrics.prepare_cpu_seconds           = 0.01;
+    outcome.metrics.media_wait_seconds            = 0.02;
+    outcome.metrics.media_fetch_seconds           = 0.03;
+    outcome.metrics.http_tail_seconds             = 0.004;
+    outcome.metrics.recovery.cycle_exclusions     = 4;
     const Json ram_done =
         Json::parse(format_request_done_json("serve-test", 3004, context, outcome));
     failures += check(!ram_done.at("result").contains("kv_ram_capacity_bytes") &&
@@ -505,6 +541,14 @@ int main() {
                           ram_done.at("timings_seconds").at("kv_ram_save") == 0.008 &&
                           ram_done.at("timings_seconds").at("kv_ram_load") == 0.014 &&
                           ram_done.at("timings_seconds").at("queued") == 0.2 &&
+                          ram_done.at("timings_seconds").at("queue_prefill_owner") == 0.08 &&
+                          ram_done.at("timings_seconds").at("queue_no_free_lane") == 0.05 &&
+                          ram_done.at("timings_seconds").at("queue_kv_admission") == 0.03 &&
+                          ram_done.at("timings_seconds").at("queue_other") == 0.04 &&
+                          ram_done.at("timings_seconds").at("admission_setup") == 0.002 &&
+                          ram_done.at("timings_seconds").at("resident_prefix_setup") == 0.003 &&
+                          ram_done.at("timings_seconds").at("first_token_setup") == 0.004 &&
+                          ram_done.at("result").at("prefill_steps") == 3 &&
                           ram_done.at("timings_seconds").at("copy_hold") == 0.05 &&
                           ram_done.at("timings_seconds").at("prepare_cpu") == 0.01 &&
                           ram_done.at("timings_seconds").at("media_wait") == 0.02 &&
@@ -717,17 +761,70 @@ int main() {
     failures += check(format_request_start(context).find("submitted") != std::string::npos,
                       "human request log mislabels a submitted request");
 
+    const auto step = nlohmann::json::parse(
+        format_prefill_step_json("server", {.request_id                   = 7,
+                                            .timestamp_unix_ms            = 1,
+                                            .lane                         = 2,
+                                            .tokens                       = 4096,
+                                            .context_tokens               = 8192,
+                                            .chunk_tokens                 = 4096,
+                                            .pending_requests             = 4,
+                                            .pending_prompt_buckets       = {1, 0, 2, 0, 0, 1},
+                                            .pending_known_suffix_buckets = {0, 0, 2, 0, 0, 0},
+                                            .decode_overlap               = true,
+                                            .wall_seconds                 = 0.125,
+                                            .route_id_wait_seconds        = 0.0625,
+                                            .helper_join_seconds          = 0.03125}));
+    failures +=
+        check(step.at("event") == "prefill_step" && step.at("schema_version") == 28 &&
+                  step.at("timestamp_unix_ms") == 1 && step.at("request_id") == 7 &&
+                  step.at("lane") == 2 && step.at("tokens") == 4096 &&
+                  step.at("context_tokens") == 8192 && step.at("prefill_chunk_tokens") == 4096 &&
+                  step.at("pending_requests") == 4 && step.at("decode_overlap") == true &&
+                  step.at("pending_prompt_tokens") == nlohmann::json{{"lt_512", 1},
+                                                                     {"512_to_2047", 0},
+                                                                     {"2048_to_4095", 2},
+                                                                     {"4096_to_8191", 0},
+                                                                     {"8192_to_16383", 0},
+                                                                     {"ge_16384", 1}} &&
+                  step.at("pending_known_suffix_tokens") == nlohmann::json{{"lt_512", 0},
+                                                                           {"512_to_2047", 0},
+                                                                           {"2048_to_4095", 2},
+                                                                           {"4096_to_8191", 0},
+                                                                           {"8192_to_16383", 0},
+                                                                           {"ge_16384", 0}} &&
+                  step.at("timings_seconds") == nlohmann::json{{"wall", 0.125},
+                                                               {"route_id_wait", 0.0625},
+                                                               {"helper_join", 0.03125}},
+              "prefill step schema lost dispatch, pending prompt or timing data");
+
     ThroughputReport throughput;
-    throughput.interval_seconds                = 2.0;
-    throughput.computed_prefill_tokens         = 100;
-    throughput.committed_decode_tokens         = 40;
-    throughput.decode_rounds                   = 10;
-    throughput.decode_row_rounds               = 18;
-    throughput.scheduler.running_requests      = 2;
-    throughput.scheduler.prefilling_requests   = 1;
-    throughput.scheduler.decode_ready_requests = 1;
-    throughput.scheduler.waiting_requests      = 3;
-    const std::string human_throughput         = format_throughput(throughput);
+    throughput.prefill_chunk_tokens                   = 4096;
+    throughput.latency                                = {0.015625, 0.0625, 0.125};
+    throughput.interval_seconds                       = 2.0;
+    throughput.computed_prefill_tokens                = 100;
+    throughput.committed_decode_tokens                = 40;
+    throughput.decode_rounds                          = 10;
+    throughput.decode_row_rounds                      = 18;
+    throughput.scheduler.running_requests             = 2;
+    throughput.scheduler.prefilling_requests          = 1;
+    throughput.scheduler.decode_ready_requests        = 1;
+    throughput.scheduler.waiting_requests             = 3;
+    throughput.scheduler.prefill_step_records_dropped = 7;
+    const auto report = nlohmann::json::parse(format_throughput_json("server", 1, throughput));
+    failures += check(report.at("prefill_chunk_tokens") == 4096 &&
+                          report.at("prefill_step_records_dropped") == 7 &&
+                          report.at("timings_seconds").at("decode_round_p50") == 0.015625 &&
+                          report.at("timings_seconds").at("decode_round_p99") == 0.0625 &&
+                          report.at("timings_seconds").at("committed_token_gap_p99") == 0.125,
+                      "throughput JSON lost effective chunk or latency");
+    const std::string human_throughput = format_throughput(throughput);
+    failures += check(
+        human_throughput.find("prefill_chunk=4096 prefill_step_records_dropped=7 "
+                              "decode_round_p50_ms=15.625 "
+                              "decode_round_p99_ms=62.500 committed_token_gap_p99_ms=125.000") !=
+            std::string::npos,
+        "human throughput report lost effective chunk or latency");
     failures += check(human_throughput.find("prefill=50.0tok/s") != std::string::npos &&
                           human_throughput.find("decode=20.0tok/s") != std::string::npos &&
                           human_throughput.find("avg_decode_batch=1.80") != std::string::npos &&
@@ -857,14 +954,30 @@ int main() {
     };
     const Json expert_json =
         Json::parse(format_throughput_json("serve-test", 5003, expert_throughput));
+    failures += check(
+        format_throughput(expert_throughput)
+                    .find(" experts decode_hit=97.0% promoted=20 mapped=10 file_reads=3") !=
+                std::string::npos &&
+            expert_json.at("routed_experts").at("decode_lookups").at("copy_slot") == 70 &&
+            expert_json.at("routed_experts").at("prefill_lookups").at("mapped") == 6 &&
+            expert_json.at("routed_experts").at("copy_slots") == 816 &&
+            expert_json.at("routed_experts").at("helper_queue_evictions") == Json::array() &&
+            format_throughput(expert_throughput).find("helper_evictions") == std::string::npos,
+        "throughput lost the interval routed-expert lookups");
+    expert_throughput.routed_experts->helper_queue_evictions = {
+        ninfer::HelperQueueEvictions{.userptr = 41, .other = 2},
+        ninfer::HelperQueueEvictions{.userptr = 4, .other = 17}};
+    const Json eviction_json =
+        Json::parse(format_throughput_json("serve-test", 5004, expert_throughput))
+            .at("routed_experts")
+            .at("helper_queue_evictions");
     failures +=
         check(format_throughput(expert_throughput)
-                          .find(" experts decode_hit=97.0% promoted=20 mapped=10 file_reads=3") !=
-                      std::string::npos &&
-                  expert_json.at("routed_experts").at("decode_lookups").at("copy_slot") == 70 &&
-                  expert_json.at("routed_experts").at("prefill_lookups").at("mapped") == 6 &&
-                  expert_json.at("routed_experts").at("copy_slots") == 816,
-              "throughput lost the interval routed-expert lookups");
+                          .find(" file_reads=3 helper_evictions[0] userptr=41 other=2"
+                                " helper_evictions[1] userptr=4 other=17") != std::string::npos &&
+                  eviction_json == Json::array({{{"helper", 0}, {"userptr", 41}, {"other", 2}},
+                                                {{"helper", 1}, {"userptr", 4}, {"other", 17}}}),
+              "throughput lost the helpers' queue evictions");
 
     const std::string console_prefix =
         format_console_log_prefix(std::chrono::system_clock::time_point{}, ConsoleLogLevel::Info);

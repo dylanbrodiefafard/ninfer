@@ -1,7 +1,12 @@
 // Suffix-square detector: exact at p<256, Hamming ≤ 2p/512 otherwise, through p=2048.
 #include "runtime/contract/typical_cycle.h"
 #include "runtime/contract/reasoning_recovery.h"
+#include "runtime/contract/short_loop.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <iostream>
 #include <span>
 #include <utility>
@@ -409,10 +414,162 @@ int closed_class_stay_leave() {
     return failures;
 }
 
+// Feeds one region in rounds of `width` tokens; returns the committed tokens when a loop is found.
+std::size_t short_loop_hit(ninfer::runtime::ShortLoopGuard& guard, std::span<const TokenId> tokens,
+                           std::optional<ninfer::OutputChannel> channel, std::size_t width) {
+    const std::vector<std::optional<ninfer::OutputChannel>> channels(width, channel);
+    for (std::size_t begin = 0; begin < tokens.size(); begin += width) {
+        const auto round = tokens.subspan(begin, std::min(width, tokens.size() - begin));
+        guard.observe(round, std::span(channels).first(round.size()), !channel);
+        if (guard.found()) { return begin + round.size(); }
+    }
+    return 0;
+}
+
+int short_loops() {
+    using ninfer::OutputChannel;
+    using ninfer::runtime::ShortLoop;
+    using ninfer::runtime::ShortLoopGuard;
+    using ninfer::runtime::ShortLoopKind;
+    int failures = 0;
+    std::vector<TokenId> prose;
+    for (TokenId token = 1000; token < 1050; ++token) { prose.push_back(token); }
+    const auto loop_of = [](int period, std::size_t size) {
+        std::vector<TokenId> tokens(size);
+        for (std::size_t i = 0; i < size; ++i) {
+            tokens[i] = static_cast<TokenId>(7 + i % static_cast<std::size_t>(period));
+        }
+        return tokens;
+    };
+    for (const std::size_t width : {1U, 5U, 8U}) {
+        for (int period = 1; period <= 9; ++period) {
+            for (const std::size_t repeated : {127U, 128U}) {
+                auto tokens     = prose;
+                const auto loop = loop_of(period, static_cast<std::size_t>(period) + repeated);
+                tokens.insert(tokens.end(), loop.begin(), loop.end());
+                ShortLoopGuard guard(10);
+                const auto hit = short_loop_hit(guard, tokens, OutputChannel::Reasoning, width);
+                const bool expected = period <= 8 && repeated == 128;
+                failures += check((hit != 0) == expected, "reasoning loop threshold is not exact");
+                if (!expected || hit == 0) { continue; }
+                const auto found = guard.found().value_or(ShortLoop{});
+                failures += check(found.kind == ShortLoopKind::Reasoning &&
+                                      found.cycle.period == static_cast<std::uint32_t>(period) &&
+                                      found.cycle.repeated == 128 &&
+                                      found.cycle.begin ==
+                                          10 + prose.size() + static_cast<std::size_t>(period) &&
+                                      found.keep == found.cycle.begin && guard.holds_reasoning(),
+                                  "reasoning loop evidence is wrong");
+            }
+            for (const std::size_t repeated : {511U, 512U}) {
+                const auto loop = loop_of(period, static_cast<std::size_t>(period) + repeated);
+                auto tokens     = prose;
+                tokens.insert(tokens.end(), loop.begin(), loop.end());
+                ShortLoopGuard guard;
+                const auto hit      = short_loop_hit(guard, tokens, std::nullopt, width);
+                const bool expected = period <= 4 && repeated == 512;
+                failures += check((hit != 0) == expected, "argument loop threshold is not exact");
+                if (!expected || hit == 0) { continue; }
+                const auto found = guard.found().value_or(ShortLoop{});
+                failures += check(found.kind == ShortLoopKind::ToolArguments &&
+                                      found.keep == width && !guard.holds_reasoning(),
+                                  "an argument loop keeps the tokens through its block opener");
+                guard.dismiss();
+                failures += check(short_loop_hit(guard, loop, std::nullopt, width) == 0,
+                                  "a dismissed argument loop is not reported again");
+            }
+        }
+    }
+    // Counting, answer text and a gap between regions are not evidence.
+    std::vector<TokenId> counting;
+    for (TokenId number = 0; number < 600; ++number) {
+        counting.push_back(20 + number);
+        counting.push_back(5);
+    }
+    ShortLoopGuard literal;
+    failures += check(short_loop_hit(literal, counting, OutputChannel::Reasoning, 1) == 0,
+                      "counting is not a loop");
+    ShortLoopGuard answer;
+    const auto word = loop_of(1, 4000);
+    failures += check(short_loop_hit(answer, word, OutputChannel::Content, 4) == 0,
+                      "short loops in answer text are not cut");
+    ShortLoopGuard split;
+    const auto half = std::span(word).first(100);
+    failures += check(short_loop_hit(split, half, OutputChannel::Reasoning, 1) == 0 &&
+                          split.holds_reasoning() &&
+                          short_loop_hit(split, prose, OutputChannel::Content, 1) == 0 &&
+                          !split.holds_reasoning() &&
+                          short_loop_hit(split, half, OutputChannel::Reasoning, 1) == 0,
+                      "a channel gap must break the evidence and release held reasoning");
+    return failures;
+}
+
+// A deferred loop is reported again as it grows. A dismissed one is not, but the next loop in the
+// same reasoning is.
+int deferred_and_dismissed_loops() {
+    using ninfer::OutputChannel;
+    int failures = 0;
+    ninfer::runtime::ShortLoopGuard guard;
+    const std::vector<TokenId> zeros(600, 3), words(200, 4);
+    std::size_t reports = 0;
+    std::uint32_t last  = 0;
+    for (const TokenId token : zeros) {
+        const std::optional<OutputChannel> channel = OutputChannel::Reasoning;
+        guard.observe(std::span(&token, 1), std::span(&channel, 1), false);
+        if (!guard.found()) { continue; }
+        ++reports;
+        last = guard.found()->cycle.repeated;
+        if (last < 512) {
+            guard.defer();
+        } else {
+            guard.dismiss();
+        }
+    }
+    failures += check(reports == 512 - 128 + 1 && last == 512 && !guard.holds_reasoning(),
+                      "a deferred loop was lost or a dismissed one reported again");
+    failures += check(short_loop_hit(guard, words, OutputChannel::Reasoning, 1) == 129,
+                      "a loop after a dismissed one was not reported");
+    return failures;
+}
+
+// The repeated passage's second copy bounds what a continuation keeps: all of the first copy, and
+// at most one passage more, in token indices of the attempt.
+int long_loop_second_copy() {
+    using ninfer::OutputChannel;
+    int failures = 0;
+    for (const std::size_t kept : {std::size_t{0}, std::size_t{77}}) {
+        for (const std::size_t width : {std::size_t{1}, std::size_t{7}}) {
+            constexpr std::size_t period = 300;
+            std::vector<TokenId> prose(100), passage(period);
+            for (std::size_t i = 0; i < prose.size(); ++i) { prose[i] = static_cast<TokenId>(i); }
+            for (std::size_t i = 0; i < period; ++i) { passage[i] = static_cast<TokenId>(500 + i); }
+            auto tokens     = prose;
+            const auto loop = repeat_block(passage, 20);
+            tokens.insert(tokens.end(), loop.begin(), loop.end());
+            ninfer::runtime::RepeatedChannelSpan span(kept);
+            for (std::size_t at = 0; at < tokens.size() && !span.detected(); at += width) {
+                const auto round =
+                    std::span(tokens).subspan(at, std::min(width, tokens.size() - at));
+                const std::vector<std::optional<OutputChannel>> channels(round.size(),
+                                                                         OutputChannel::Reasoning);
+                span.observe(round, channels, OutputChannel::Reasoning);
+            }
+            const std::size_t loop_begin = kept + prose.size();
+            failures += check(span.detected() && span.second_copy() >= loop_begin + period &&
+                                  span.second_copy() < loop_begin + 2 * period,
+                              "a long loop's second copy is misplaced");
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = 0;
+    failures += short_loops();
+    failures += deferred_and_dismissed_loops();
+    failures += long_loop_second_copy();
     failures += detector_empty_and_short();
     failures += detector_min_period_square();
     failures += detector_below_p_min();

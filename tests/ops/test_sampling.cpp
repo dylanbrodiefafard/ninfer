@@ -556,6 +556,45 @@ int heterogeneous_batch_contract() {
     return failures;
 }
 
+// More rows than one multi-block launch holds: every row samples what it samples alone, for greedy,
+// truncated and p-less rows, and counts its own token once.
+int wide_batch_contract(int token_domain, int batch) {
+    const auto rows = static_cast<std::size_t>(batch);
+    std::vector<float> logits(static_cast<std::size_t>(token_domain) * rows);
+    std::vector<ops::SamplingConfig> configs(rows);
+    std::vector<int> positions(rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (int token = 0; token < token_domain; ++token) {
+            // Five near-equal leaders per row over a flat rest.
+            const bool leads =
+                token >= 3 * static_cast<int>(row) + 7 && token < 3 * static_cast<int>(row) + 12;
+            logits[row * static_cast<std::size_t>(token_domain) + static_cast<std::size_t>(token)] =
+                leads ? 12.0f + 0.0625f * static_cast<float>(token % 4) : -8.0f;
+        }
+        configs[row].temperature = row % 3 == 0 ? 0.0f : 1.0f;
+        configs[row].p_less      = row % 3 == 2 ? 1 : 0;
+        configs[row].seed        = 9000 + row;
+        positions[row]           = 50 + 7 * static_cast<int>(row);
+    }
+    round_to_bf16(logits);
+    const std::vector<std::vector<int>> counts(
+        rows, std::vector<int>(static_cast<std::size_t>(token_domain), 0));
+    const RunResult wide = run_batch(logits, token_domain, token_domain, configs, positions,
+                                     ops::kSamplePurposeDecode, counts);
+    int failures         = wide.integrity_failures;
+    std::vector<int> alone;
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto begin = logits.begin() + static_cast<std::ptrdiff_t>(row) * token_domain;
+        const RunResult one =
+            run_batch(std::vector<float>(begin, begin + token_domain), token_domain, token_domain,
+                      {configs[row]}, {positions[row]}, ops::kSamplePurposeDecode, {counts[row]});
+        failures += one.integrity_failures;
+        failures += verify_exact("sample wide batch token counts", wide.counts[row], one.counts[0]);
+        alone.push_back(one.tokens.at(0));
+    }
+    return failures + verify_exact("sample wide batch tokens", wide.tokens, alone);
+}
+
 int suppressed_token_contract() {
     constexpr int token_domain = 257;
     constexpr int batch        = 3;
@@ -1520,7 +1559,7 @@ int main(int argc, char** argv) {
     failures += masked_p_less_distribution(248077, 248320);
     const std::size_t at_16 = ops::sampling_workspace_capacity_bytes(257, 16, 16);
     if (ops::sampling_workspace_capacity_bytes(256, 1, 16) != 0 || at_16 == 0 ||
-        ops::sampling_workspace_capacity_bytes(257, 17, 17) != 0 ||
+        ops::sampling_workspace_capacity_bytes(257, 17, 17) != at_16 ||
         ops::sampling_workspace_capacity_bytes(257, 1, 17) != at_16) {
         std::cerr << "sampling workspace route boundary contract failed\n";
         ++failures;
@@ -1531,6 +1570,8 @@ int main(int argc, char** argv) {
     failures += greedy_contract();
     failures += deterministic_stochastic_contract();
     failures += heterogeneous_batch_contract();
+    for (const int rows : {17, 24, 33}) { failures += wide_batch_contract(1000, rows); }
+    failures += wide_batch_contract(262144, 24);
     failures += suppressed_token_contract();
     failures += filtered_distribution_contract();
     failures += capped_distribution_contract();

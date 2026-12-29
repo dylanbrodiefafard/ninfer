@@ -693,7 +693,8 @@ Json usage_to_json(const CompletionUsage& usage, const CompletionTimings* timing
           {"ms_per_token", json_decimal3(timings->predicted_per_token_ms)}}}};
     if (timings->recovery.discarded_tool_calls != 0 ||
         timings->recovery.discarded_reasoning_tokens != 0 ||
-        timings->recovery.discarded_content_tokens != 0 || timings->recovery.framing_repairs != 0) {
+        timings->recovery.discarded_content_tokens != 0 || timings->recovery.framing_repairs != 0 ||
+        timings->recovery.loop_cuts() != 0) {
         const auto& recovery = timings->recovery;
         ninfer["recovery"]   = {{"attempts", recovery.attempts},
                                 {"discarded_tool_calls", recovery.discarded_tool_calls},
@@ -704,6 +705,11 @@ Json usage_to_json(const CompletionUsage& usage, const CompletionTimings* timing
                                 {"prefill_samples", recovery.prefill_samples},
                                 {"prepare_ms", json_decimal3(recovery.prepare_seconds * 1000.0)},
                                 {"prefill_ms", json_decimal3(recovery.prefill_seconds * 1000.0)}};
+        if (recovery.loop_cuts() != 0) {
+            ninfer["recovery"]["loops"] = {{"reasoning_cuts", recovery.reasoning_loop_cuts},
+                                           {"reasoning_closes", recovery.reasoning_loop_closes},
+                                           {"tool_redraws", recovery.tool_loop_redraws}};
+        }
     }
     if (timings->kv_ram_save_ms != 0.0 || timings->kv_ram_load_ms != 0.0) {
         ninfer["kv_ram"] = {{"save_ms", json_decimal3(timings->kv_ram_save_ms)},
@@ -730,8 +736,7 @@ Json usage_to_json(const CompletionUsage& usage, const CompletionTimings* timing
 
 } // namespace
 
-std::optional<ninfer::OutputConstraint> parse_output_format(const Json& format, bool nested_schema,
-                                                            std::string_view param) {
+OutputFormat parse_output_format(const Json& format, bool nested_schema, std::string_view param) {
     const auto invalid = [&](const std::string& message) {
         bad_request(message, std::string(param), "invalid_output_constraint");
     };
@@ -741,8 +746,9 @@ std::optional<ninfer::OutputConstraint> parse_output_format(const Json& format, 
     const auto type = format.at("type").get<std::string>();
     if (type == "text" || type == "json_object") {
         if (format.size() != 1) { invalid("output format only accepts type for " + type); }
-        if (type == "text") { return std::nullopt; }
-        return ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonObject, {}};
+        if (type == "text") { return {}; }
+        return {.constraint =
+                    ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonObject, {}}};
     }
     if (type != "json_schema") { invalid("unsupported output format type: " + type); }
     if (nested_schema && (!format.contains("json_schema") ||
@@ -778,11 +784,12 @@ std::optional<ninfer::OutputConstraint> parse_output_format(const Json& format, 
         (!schema.at("schema").is_object() && !schema.at("schema").is_boolean())) {
         invalid("json_schema requires an object or boolean schema");
     }
-    const auto strict = schema.find("strict");
-    return ninfer::OutputConstraint{.kind   = ninfer::OutputConstraintKind::JsonSchema,
-                                    .source = schema.at("schema").dump(),
-                                    .strict = strict != schema.end() && strict->is_boolean() &&
-                                              strict->get<bool>()};
+    const auto strict  = schema.find("strict");
+    const bool omitted = strict == schema.end() || strict->is_null();
+    return {.constraint = ninfer::OutputConstraint{.kind = ninfer::OutputConstraintKind::JsonSchema,
+                                                   .source = schema.at("schema").dump(),
+                                                   .strict = !omitted && strict->get<bool>()},
+            .strict_omitted = omitted};
 }
 
 CompletionTimings make_completion_timings(int prompt_tokens, int completion_tokens,
@@ -981,8 +988,9 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_tool_choice(body, out);
     parse_parallel_tool_calls(body);
     if (body.contains("response_format") && !body.at("response_format").is_null()) {
-        out.output_constraint =
-            parse_output_format(body.at("response_format"), true, "response_format");
+        auto format = parse_output_format(body.at("response_format"), true, "response_format");
+        out.output_constraint     = std::move(format.constraint);
+        out.schema_strict_omitted = format.strict_omitted;
     }
     if (body.contains("structured_outputs") && !body.at("structured_outputs").is_null()) {
         const auto& structured = body.at("structured_outputs");

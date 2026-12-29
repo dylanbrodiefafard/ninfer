@@ -2,6 +2,7 @@
 
 #include "ops/r9700/moe_helper_common.h"
 #include "ops/r9700/moe_helper_experts_grouped.h"
+#include "ops/r9700/moe_mxfp4_decode.h"
 
 #include <hip/hip_runtime.h>
 
@@ -36,9 +37,11 @@ using detail::WmmaF32;
 // grouped route (moe_helper_experts_grouped.hip). One launch serves the whole call. Its work items
 // are (job, row block) pairs, where a job is one expert with every compact-token route entry
 // naming it. A workgroup of four wave32 waves computes one item; each wave computes one *slice*:
-// one 32-row tile of a record plane over 640 consecutive K (five 128-K chunks), for the job's
-// tokens.
+// one 32-row tile of a record plane over consecutive 128-K chunks, for the job's tokens. The
+// prologue, item claims, merges and exit are common to both geometries; FlashNextRoute and
+// NanoRoute give each its items.
 //
+// Flash-Next (H 2560, I 640, gated; slices of five chunks, K = 640):
 //   gate|up item (job, tile r in [0,40)): wave w takes chunks 5w..5w+4 of gate|up tile r (gate
 //     and up rows 16r..16r+15, K = 640w..640w+639); the four K quarters are summed in the
 //     workgroup and the item writes gated = BF16(SiLU(s_g G x) * (s_u U x)) for its 16
@@ -46,14 +49,22 @@ using detail::WmmaF32;
 //   down item (job, group d in [0,20)): wave w takes down tile 4d + w (rows 128d + 32w ..+31)
 //     over the full K = 640 and writes each route's FP32 contribution s_d w_j (D gated).
 //
+// Nano (H 768, I 4096, no gate; see "Nano items"):
+//
+//   up item (job, group u in [0,32)): wave w takes up tile 4u + w (up rows 128u + 32w ..+31) over
+//     the full K = 768 (six chunks) and writes gated = BF16(act(s_u U x)) for its 32 rows.
+//   down item (job, tile d in [0,24)): wave w takes chunks 8w..8w+7 of down tile d (rows 32d ..+31,
+//     K = 1024w..1024w+1023); the four K quarters are summed in the workgroup and the item writes
+//     each route's FP32 contribution s_d w_j (D gated).
+//
 // Items are claimed in order from one counter: every gate|up item (job-major), then every down
 // item (job-major), with the jobs ordered by descending token count, so the items that compute
-// longest start first and the call ends on one-token items. A down item needs its job's 40
+// longest start first and the call ends on one-token items. A down item needs its job's
 // gate|up items complete; since those were claimed earlier by running workgroups, which never wait
 // on later items, the wait cannot deadlock whatever the residency.
 //
-// A slice runs one of two paths, chosen per job by its token count (calls with max_tokens below
-// kWmmaMinTokens run SIMT only; see moe_helper_experts_kernel):
+// A Flash-Next slice runs one of two paths, chosen per job by its token count (calls with
+// max_tokens below kWmmaMinTokens run SIMT only; see moe_helper_experts_kernel):
 //   SIMT (fewer than kWmmaMinTokens tokens): the wave holds all five chunks' record bytes in
 //     registers and, per token, decodes each row and accumulates v_dot2 products against the
 //     token's activations staged in LDS. Decode work scales with the tokens.
@@ -71,10 +82,9 @@ constexpr int kWaves         = 4;
 constexpr int kThreads       = kWaves * kWaveSize;
 constexpr int kRoutes        = kMoeHelperRoutesPerToken;
 constexpr int kSliceChunks   = 5;
-constexpr int kSliceK        = kSliceChunks * 128; // 640
-constexpr int kGateUpTiles   = 40;                 // gate|up items per job
-constexpr int kDownGroups    = 20;                 // down items per job, four tiles each
-constexpr int kItemsPerJob   = kGateUpTiles + kDownGroups;
+constexpr int kSliceK        = kSliceChunks * 128;  // 640
+constexpr int kGateUpTiles   = 40;                  // gate|up items per job
+constexpr int kDownGroups    = 20;                  // down items per job, four tiles each
 constexpr int kStageRowBytes = kSliceK * 2;         // one token's staged BF16 activations
 constexpr int kStageUnits    = kStageRowBytes / 16; // 16-byte units of one staged row
 // Jobs of at least this many tokens take the WMMA path, fewer the SIMT path. Measured on the
@@ -177,11 +187,12 @@ constexpr int kExpertCountShift = 48;
 static_assert(kMoeHelperPersistentMaxTokens <= kExpertCountShift && kMaxRoutes < (1 << 16));
 
 // Device workspace for max_tokens Tm (offsets from the base, 256-byte aligned):
-//   control        U32 [2]: work-item claims, workgroup exits
+//   control        U32 [3]: work-item claims, workgroup exits, and at Nano 1 while a call runs
 //   job_done       U32 [10 Tm]: completed gate|up items per job
-//   merge          U32 [Tm][20]: completed route contributions per (token, down group)
-//   gated          BF16 [10 Tm][640]: gate|up products by sorted position
-//   contributions  FP32 [10 Tm][2560]: route contributions by entry index e
+//   merge          U32 [Tm][Route::kDownItems]: completed route contributions per (token, down
+//                  item index)
+//   gated          BF16 [10 Tm][I]: the down projection's inputs by sorted position
+//   contributions  FP32 [10 Tm][H]: route contributions by entry index e
 struct WorkspaceLayout {
     std::size_t job_done;
     std::size_t merge;
@@ -190,16 +201,21 @@ struct WorkspaceLayout {
     std::size_t bytes;
 };
 
+// The control word MoeHelperExpertsWorkspace::busy() names.
+constexpr std::size_t kBusyWord = 2;
+
 constexpr std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
+template <class Route>
 constexpr WorkspaceLayout workspace_layout(std::int32_t max_tokens) {
     const auto routes = static_cast<std::size_t>(kRoutes) * static_cast<std::size_t>(max_tokens);
     WorkspaceLayout layout{};
     layout.job_done = 256;
     layout.merge    = layout.job_done + align256(routes * 4);
-    layout.gated = layout.merge + align256(static_cast<std::size_t>(max_tokens) * kDownGroups * 4);
-    layout.contributions = layout.gated + align256(routes * kMoeIntermediate * 2);
-    layout.bytes         = layout.contributions + align256(routes * kMoeHidden * 4);
+    layout.gated =
+        layout.merge + align256(static_cast<std::size_t>(max_tokens) * Route::kDownItems * 4);
+    layout.contributions = layout.gated + align256(routes * Route::kGeometry.intermediate * 2);
+    layout.bytes         = layout.contributions + align256(routes * Route::kGeometry.hidden * 4);
     return layout;
 }
 
@@ -346,6 +362,14 @@ __device__ __forceinline__ void natural_order(std::uint32_t (&w)[16]) {
     }
 }
 
+// One 32-K unit under one scale per row (F3G32, MXFP4G32): two WMMA K steps, then the scale, into
+// acc.
+__device__ __forceinline__ void wmma_group32(const WmmaBf16 (&a)[2], const WmmaBf16 (&b)[2],
+                                             float scale, WmmaF32& acc) {
+    const WmmaF32 sum = wmma(a[1], b[1], wmma(a[0], b[0], WmmaF32{}));
+    acc += sum * scale;
+}
+
 // F3G32 chunk: per lane one scale byte (unit k) and three code words per unit.
 struct F3Codec {
     static constexpr int kChunkBytes = static_cast<int>(kMoeF3ChunkBytes);
@@ -404,11 +428,9 @@ struct F3Codec {
         return fmaf(dot_pairs<0, 16>(w, x), scales[0], acc);
     }
 
-    // One 32-K unit (two WMMA K steps under one scale per row) into acc.
     __device__ __forceinline__ static void wmma_unit(const WmmaBf16 (&a)[2], const WmmaBf16 (&b)[2],
                                                      const float (&scales)[2], WmmaF32& acc) {
-        const WmmaF32 sum = wmma(a[1], b[1], wmma(a[0], b[0], WmmaF32{}));
-        acc += sum * scales[0];
+        wmma_group32(a, b, scales[0], acc);
     }
 };
 
@@ -476,6 +498,59 @@ struct Nvfp4Codec {
                                                      const float (&scales)[2], WmmaF32& acc) {
         acc += wmma(a[0], b[0], WmmaF32{}) * scales[0];
         acc += wmma(a[1], b[1], WmmaF32{}) * scales[1];
+    }
+};
+
+// The E2M1 magnitudes at scale 1: MXFP4 weights enter this route's products unscaled.
+constexpr detail::ScaledE2m1Table kUnscaledE2m1 = detail::scaled_e2m1_table(127);
+
+// MXFP4G32 chunk: per lane one UE8M0 scale byte (unit k) and four code words per unit.
+struct Mxfp4Codec {
+    static constexpr int kChunkBytes = static_cast<int>(kMoeMxfp4ChunkBytes);
+
+    struct Raw {
+        std::uint32_t scales;
+        std::uint32_t words[4][4]; // [code word j][unit k]
+    };
+
+    __device__ __forceinline__ static Raw load(RecordBytes chunk, int lane) {
+        const auto unit = static_cast<std::uint32_t>(lane);
+        Raw raw;
+        raw.scales = stream_record<std::uint32_t>(chunk + detail::mxfp4_scales_offset(unit));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const auto value = stream_record<U32x4>(
+                chunk + detail::mxfp4_words_offset(unit, static_cast<std::uint32_t>(j)));
+            raw.words[j][0] = value.x;
+            raw.words[j][1] = value.y;
+            raw.words[j][2] = value.z;
+            raw.words[j][3] = value.w;
+        }
+        return raw;
+    }
+
+    // The words row k decodes from (Slice::multiply).
+    __device__ __forceinline__ static void launder_row(Raw& raw, int k) {
+        if (k == 0) { launder(raw.scales); }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { launder(raw.words[j][k]); }
+    }
+
+    __device__ __forceinline__ static void decode(const Raw& raw, int k, const Lut& /*book*/,
+                                                  std::uint32_t (&w)[16]) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            detail::decode_mxfp4_run(raw.words[j][k], kUnscaledE2m1, w + 4 * j);
+        }
+    }
+
+    __device__ __forceinline__ static float scale(const Raw& raw, int k, int /*half*/) {
+        return __uint_as_float(detail::ue8m0_bits((raw.scales >> (8 * k)) & 0xFFU));
+    }
+
+    __device__ __forceinline__ static void wmma_unit(const WmmaBf16 (&a)[2], const WmmaBf16 (&b)[2],
+                                                     const float (&scales)[2], WmmaF32& acc) {
+        wmma_group32(a, b, scales[0], acc);
     }
 };
 
@@ -588,6 +663,77 @@ struct Slice {
     }
 };
 
+// Issues the loads of a lane's A fragments of chunk q, eight 16-K steps of its lane half's eight K,
+// from its token's slice activations.
+__device__ __forceinline__ void load_fragments(const std::uint16_t* activations, int q, int lane,
+                                               WmmaBf16 (&a)[8]) {
+    int offset = 128 * q + 8 * (lane / 16);
+    launder(offset);
+#pragma unroll
+    for (int step = 0; step < 8; ++step) {
+        a[step] = *reinterpret_cast<const WmmaBf16*>(activations + offset + 16 * step);
+    }
+}
+
+// One 128-K chunk of the WMMA path (multiply_wmma, multiply_wmma_nano): multiplies the lane's A row
+// (load_fragments) with the chunk's rows, into acc[h] for row half h (local rows 16 h .. +15, the
+// lanes' rows k = 2h, 2h+1). Every lane decodes its two rows of a half once into registers in
+// natural K order; then, per 32-K unit c, the eight lanes holding it (lane % 4 == c) write a 16-row
+// tile and the rows' scales to the wave's scratch, and the wave runs that unit's two K steps
+// (Codec::wmma_unit). Wave syncs bracket each tile; laundering pins the decode per half and the
+// accumulators per unit, as in Slice::multiply.
+template <class Codec>
+__device__ __forceinline__ void wmma_chunk(typename Codec::Raw& raw, const WmmaBf16 (&a)[8],
+                                           std::uint8_t* tile, int lane, const Lut (&books)[2],
+                                           WmmaF32 (&acc)[2]) {
+    const int column = lane % 16; // A row (token) and B column (row of the half)
+    const int k_half = lane / 16; // which eight K of each 16-K step
+    const int g      = lane / 4;
+    const int c_lane = lane % 4;
+    auto* scales     = reinterpret_cast<float*>(tile + kTileScaleOffset);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        if (h > 0) { Codec::launder_row(raw, 2 * h); }
+        Codec::launder_row(raw, 2 * h + 1);
+        std::uint32_t w[2][16];
+        float row_scales[2][2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            Codec::decode(raw, 2 * h + r, books[h], w[r]);
+            natural_order(w[r]);
+            row_scales[r][0] = Codec::scale(raw, 2 * h + r, 0);
+            row_scales[r][1] = Codec::scale(raw, 2 * h + r, 1);
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c_lane == c) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int tile_row = g + 8 * r;
+                    auto* destination  = reinterpret_cast<uint4*>(tile + tile_row * kTileRowBytes);
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        destination[v] = make_uint4(w[r][4 * v], w[r][4 * v + 1], w[r][4 * v + 2],
+                                                    w[r][4 * v + 3]);
+                    }
+                    scales[2 * tile_row]     = row_scales[r][0];
+                    scales[2 * tile_row + 1] = row_scales[r][1];
+                }
+            }
+            wave_lds_sync();
+            const WmmaBf16 b[2] = {
+                *reinterpret_cast<const WmmaBf16*>(tile + column * kTileRowBytes + 16 * k_half),
+                *reinterpret_cast<const WmmaBf16*>(tile + column * kTileRowBytes + 32 +
+                                                   16 * k_half)};
+            const float unit_scales[2] = {scales[2 * column], scales[2 * column + 1]};
+            const WmmaBf16 unit_a[2]   = {a[2 * c], a[2 * c + 1]};
+            Codec::wmma_unit(unit_a, b, unit_scales, acc[h]);
+            launder_vector(acc[h]);
+            wave_lds_sync();
+        }
+    }
+}
+
 // WMMA path of one wave's slice (the five chunks from first_chunk): multiplies up to 16 tokens,
 // whose slice activations (640 BF16 each) start at row(t), read from global memory as A
 // fragments; a lane past `tokens` reads the last token and its results are unused. Returns
@@ -595,22 +741,12 @@ struct Slice {
 //
 // The record streams through a two-chunk register ring (chunk q + 1 is requested when chunk q
 // starts), which keeps this path's registers within the SIMT path's: a job of more than 16
-// tokens reads its record once per 16-token block. Per chunk and row half h (local rows
-// 16 h .. +15, the lanes' rows k = 2h, 2h+1), every lane decodes its two rows once into
-// registers in natural K order; then, per 32-K unit c, the eight lanes holding it
-// (lane % 4 == c) write a 16-row tile and the rows' scales to the wave's scratch, and the wave
-// runs that unit's two K steps (Codec::wmma_unit). Wave syncs bracket each tile; laundering pins
-// the decode per half and the accumulators per unit, as in Slice::multiply.
+// tokens reads its record once per 16-token block.
 template <class Codec, class Row>
 __device__ __forceinline__ void multiply_wmma(RecordBytes first_chunk, const Row& row, int tokens,
                                               std::uint8_t* tile, int lane, const Lut (&books)[2],
                                               WmmaF32 (&acc)[2]) {
-    const int column                 = lane % 16; // A row (token) and B column (row of the half)
-    const int k_half                 = lane / 16; // which eight K of each 16-K step
-    const int g                      = lane / 4;
-    const int c_lane                 = lane % 4;
-    const std::uint16_t* activations = row(min(column, tokens - 1));
-    auto* scales                     = reinterpret_cast<float*>(tile + kTileScaleOffset);
+    const std::uint16_t* activations = row(min(lane % 16, tokens - 1));
     typename Codec::Raw ring[2];
     ring[0] = Codec::load(first_chunk, lane);
     acc[0]  = WmmaF32{};
@@ -622,55 +758,9 @@ __device__ __forceinline__ void multiply_wmma(RecordBytes first_chunk, const Row
         if (q + 1 < kSliceChunks) {
             ring[(q + 1) % 2] = Codec::load(first_chunk + (q + 1) * Codec::kChunkBytes, lane);
         }
-        int offset = 128 * q + 8 * k_half;
-        launder(offset);
         WmmaBf16 a[8];
-#pragma unroll
-        for (int step = 0; step < 8; ++step) {
-            a[step] = *reinterpret_cast<const WmmaBf16*>(activations + offset + 16 * step);
-        }
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            if (h > 0) { Codec::launder_row(raw, 2 * h); }
-            Codec::launder_row(raw, 2 * h + 1);
-            std::uint32_t w[2][16];
-            float row_scales[2][2];
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                Codec::decode(raw, 2 * h + r, books[h], w[r]);
-                natural_order(w[r]);
-                row_scales[r][0] = Codec::scale(raw, 2 * h + r, 0);
-                row_scales[r][1] = Codec::scale(raw, 2 * h + r, 1);
-            }
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                if (c_lane == c) {
-#pragma unroll
-                    for (int r = 0; r < 2; ++r) {
-                        const int tile_row = g + 8 * r;
-                        auto* destination =
-                            reinterpret_cast<uint4*>(tile + tile_row * kTileRowBytes);
-#pragma unroll
-                        for (int v = 0; v < 4; ++v) {
-                            destination[v] = make_uint4(w[r][4 * v], w[r][4 * v + 1],
-                                                        w[r][4 * v + 2], w[r][4 * v + 3]);
-                        }
-                        scales[2 * tile_row]     = row_scales[r][0];
-                        scales[2 * tile_row + 1] = row_scales[r][1];
-                    }
-                }
-                wave_lds_sync();
-                const WmmaBf16 b[2] = {
-                    *reinterpret_cast<const WmmaBf16*>(tile + column * kTileRowBytes + 16 * k_half),
-                    *reinterpret_cast<const WmmaBf16*>(tile + column * kTileRowBytes + 32 +
-                                                       16 * k_half)};
-                const float unit_scales[2] = {scales[2 * column], scales[2 * column + 1]};
-                const WmmaBf16 unit_a[2]   = {a[2 * c], a[2 * c + 1]};
-                Codec::wmma_unit(unit_a, b, unit_scales, acc[h]);
-                launder_vector(acc[h]);
-                wave_lds_sync();
-            }
-        }
+        load_fragments(activations, q, lane, a);
+        wmma_chunk<Codec>(raw, a, tile, lane, books, acc);
     }
 }
 
@@ -726,11 +816,67 @@ __device__ __forceinline__ void write_gated(const Params& p, const std::uint8_t*
     lds_barrier();
 }
 
-// One item of either plane. gate|up item (index = tile r): wave w takes chunks 5w..5w+4 of
-// gate|up tile r against its K quarter of each token's x and writes the job's gated rows
-// 16 r .. +15. down item (index = group d): wave w takes down tile 4d + w over the full K against
-// each token's gated row and writes every route's contribution rows 128 d .. +127, then merges
-// each token whose contributions for these rows are now all present.
+// Ends down item `group` of a job, whose contribution rows R group .. +R-1 (R = kHidden / kItems,
+// at most one per thread) the workgroup has written: publishes and counts them per (token, group),
+// then sums the contributions of each token whose rows are now all present, in route-slot order,
+// and stores y's rows. The thread that completes a token's count lists it; the counter is reset by
+// its merge, its last use in the call.
+template <int kHidden, int kItems, bool kBf16Output>
+__device__ __forceinline__ void merge_contributions(const Params& p, std::uint8_t* lds,
+                                                    const JobView& job, int group,
+                                                    int& merge_count) {
+    constexpr int kRows = kHidden / kItems;
+    static_assert(kRows * kItems == kHidden && kRows <= kThreads);
+    const int tid      = static_cast<int>(threadIdx.x);
+    const auto* sorted = reinterpret_cast<const std::uint16_t*>(lds + p.lds.sorted);
+    const auto* mask   = reinterpret_cast<const std::uint16_t*>(lds + p.lds.mask);
+    auto* merges       = reinterpret_cast<std::uint16_t*>(lds + p.lds.merges);
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    lds_barrier();
+    for (int i = tid; i < job.count; i += kThreads) {
+        const int token = sorted[job.begin + i] / kRoutes;
+        const std::uint32_t done =
+            atomic_add_agent(p.merge + token * kItems + group, __ATOMIC_ACQ_REL) + 1U;
+        if (done == static_cast<std::uint32_t>(__builtin_popcount(mask[token]))) {
+            merges[atomicAdd(&merge_count, 1)] = static_cast<std::uint16_t>(token);
+        }
+    }
+    lds_barrier();
+    const int count = merge_count;
+    if (count == 0) { return; }
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    for (int m = 0; m < count; ++m) {
+        const int token = merges[m];
+        const int bits  = mask[token];
+        if constexpr (kRows < kThreads) {
+            if (tid >= kRows) { continue; }
+        }
+        const int column = kRows * group + tid;
+        float sum        = 0.0F;
+        for (int j = 0; j < kRoutes; ++j) {
+            if ((bits >> j) & 1) {
+                sum += p.contributions[static_cast<std::int64_t>(token * kRoutes + j) * kHidden +
+                                       column];
+            }
+        }
+        const auto out = static_cast<std::int64_t>(token) * kHidden + column;
+        if (kBf16Output && p.output_dtype == MoeHelperOutputDtype::Bf16) {
+            static_cast<std::uint16_t*>(p.y)[out] = bf16_round(sum);
+        } else {
+            static_cast<float*>(p.y)[out] = sum;
+        }
+        if (tid == 0) {
+            __hip_atomic_store(p.merge + token * kItems + group, 0U, __ATOMIC_RELAXED,
+                               __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+// One Flash-Next item of either plane. gate|up item (index = tile r): wave w takes chunks 5w..5w+4
+// of gate|up tile r against its K quarter of each token's x and writes the job's gated rows 16 r ..
+// +15. down item (index = group d): wave w takes down tile 4d + w over the full K against each
+// token's gated row and writes every route's contribution rows 128 d .. +127, then merges each
+// token whose contributions for these rows are now all present.
 //
 // Both planes run the same multiply code (one Slice::multiply and one multiply_wmma per codec):
 // the plane only selects the record offset, the books, the activation source and the per-token
@@ -779,8 +925,8 @@ __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, con
             const int tokens = min(kWmmaTokens, job.count - first);
             WmmaF32 acc[2];
             multiply_wmma<Codec>(
-                first_chunk, [&](int t) { return source(first + t); }, tokens, scratch, lane,
-                books, acc);
+                first_chunk, [&](int t) { return source(first + t); }, tokens, scratch, lane, books,
+                acc);
             const int token0 = 8 * (lane / 16);
             if (down) {
                 const int row = 32 * tile + lane % 16;
@@ -850,50 +996,316 @@ __device__ __forceinline__ void run_item(const Params& p, std::uint8_t* lds, con
             }
         }
     }
-    if (!down) { return; }
-
-    // Publish the contributions, then count them per (token, group). The thread that completes a
-    // token's count lists it; the counter is reset by its merge below, its last use in the call.
-    const int group  = index;
-    const auto* mask = reinterpret_cast<const std::uint16_t*>(lds + p.lds.mask);
-    auto* merges     = reinterpret_cast<std::uint16_t*>(lds + p.lds.merges);
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    lds_barrier();
-    for (int i = tid; i < job.count; i += kThreads) {
-        const int token = sorted[job.begin + i] / kRoutes;
-        const std::uint32_t done =
-            atomic_add_agent(p.merge + token * kDownGroups + group, __ATOMIC_ACQ_REL) + 1U;
-        if (done == static_cast<std::uint32_t>(__builtin_popcount(mask[token]))) {
-            merges[atomicAdd(&merge_count, 1)] = static_cast<std::uint16_t>(token);
-        }
-    }
-    lds_barrier();
-    const int count = merge_count;
-    if (count == 0) { return; }
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    for (int m = 0; m < count; ++m) {
-        const int token  = merges[m];
-        const int bits   = mask[token];
-        const int column = 128 * group + tid;
-        float sum        = 0.0F;
-        for (int j = 0; j < kRoutes; ++j) {
-            if ((bits >> j) & 1) {
-                sum += p.contributions[static_cast<std::int64_t>(token * kRoutes + j) * kMoeHidden +
-                                       column];
-            }
-        }
-        const auto out = static_cast<std::int64_t>(token) * kMoeHidden + column;
-        if (p.output_dtype == MoeHelperOutputDtype::Bf16) {
-            static_cast<std::uint16_t*>(p.y)[out] = bf16_round(sum);
-        } else {
-            static_cast<float*>(p.y)[out] = sum;
-        }
-        if (tid == 0) {
-            __hip_atomic_store(p.merge + token * kDownGroups + group, 0U, __ATOMIC_RELAXED,
-                               __HIP_MEMORY_SCOPE_AGENT);
-        }
+    if (down) {
+        merge_contributions<kMoeHidden, kDownGroups, true>(p, lds, job, index, merge_count);
     }
 }
+
+// --- Nano items ----------------------------------------------------------------------------------
+//
+// A Nano record is 3.34 MB against Flash-Next's 2.0 and 2.8, and a decode round names most experts
+// once or twice, so a slice streams its chunks through a register ring instead of holding all of
+// them: one chunk is 68 bytes per lane, and a down slice has eight. The loop is chunk-major: each
+// weight row is decoded once and multiplied with every token of the job.
+//
+// SIMT (one to kNanoSimtTokens tokens). A lane owns rows rho_k = g + 8 k (k < 4) over K offsets
+// 32 c .. +31 of each chunk. It loads those 32 activations of each token directly from global
+// memory (x or the gated row; eight lanes share an address and the lines stay in L0), right behind
+// the chunk's record words, so one wait covers both. v_dot2 products of a unit are summed in FP32
+// and scaled once by the unit's UE8M0 scale; the four lanes c of a quad then hold the K parts of
+// the same rows (quad_sum). No LDS is used up to that point.
+//
+// WMMA (more tokens). Blocks of 16 tokens over a two-chunk record ring (wmma_chunk). Loads return
+// in order, so a chunk's activation fragments are requested before the record of the chunk after
+// it: waiting for them never waits for a record that is not needed yet, and only one chunk's
+// fragments are held.
+
+// Largest token block of the SIMT path. A job of up to this many tokens runs as one block; a longer
+// one takes WMMA, or, in the kernel without WMMA, several SIMT blocks (the record is read once per
+// block). It follows from instruction counts of the gfx1201 code, not from a measurement: a chunk
+// costs a SIMT wave about 320 vector issue cycles with one token and 80 more per further token, and
+// a WMMA wave about 640 for up to 16 (380 vector instructions and 16 WMMAs of 16 cycles). At the
+// memory's rate a SIMD has about 1050 cycles per chunk, so none of them bounds a large call.
+constexpr int kNanoSimtTokens = 2;
+
+// Four 16-byte units of BF16 activations (32 K) to the decode's pair order: dwords (x0,x1) (x2,x3)
+// (x4,x5) (x6,x7) of each unit become (x0,x2) (x4,x6) (x1,x3) (x5,x7), as in stage_store.
+__device__ __forceinline__ void activation_pairs(const U32x4 (&units)[4], std::uint32_t (&x)[16]) {
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        const U32x4 s = units[v];
+        x[4 * v]      = __builtin_amdgcn_perm(s.y, s.x, 0x05040100U);
+        x[4 * v + 1]  = __builtin_amdgcn_perm(s.w, s.z, 0x05040100U);
+        x[4 * v + 2]  = __builtin_amdgcn_perm(s.y, s.x, 0x07060302U);
+        x[4 * v + 3]  = __builtin_amdgcn_perm(s.w, s.z, 0x07060302U);
+    }
+}
+
+// Both multiply functions stream the `chunks` (even, at least four) chunks from first_chunk through
+// a ring of two and refill a slot as soon as its chunk is done. Every round but the last refills
+// unconditionally and the last has its own copy of the code: after a refill the compiler cannot
+// prove, it would wait for all outstanding loads (s_wait_loadcnt 0) and empty the ring. The
+// scheduling barriers keep the loads in chunk order, which those wait counts rely on. Two chunks
+// suffice: with all 896 waves of the card busy they are 3.9 MB in flight, several times what the
+// memory's bandwidth and latency need.
+
+// Multiplies `Tokens` tokens' slice activations, starting at row(t), with one 32-row tile. sums[t]
+// receives the dot product of local row lane / 4 + 8 (lane % 4) with token t.
+template <int Tokens, class Row>
+__device__ __forceinline__ void multiply_simt_nano(RecordBytes first_chunk, int chunks,
+                                                   const Row& row, int lane,
+                                                   float (&sums)[Tokens]) {
+    struct Slot {
+        Mxfp4Codec::Raw raw;
+        U32x4 x[Tokens][4];
+    };
+
+    const int c = lane % 4;
+    const std::uint16_t* activations[Tokens];
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) { activations[t] = row(t) + 32 * c; }
+    Slot ring[2];
+    const auto load = [&](Slot& slot, int q) {
+        __builtin_amdgcn_sched_barrier(0);
+        slot.raw = Mxfp4Codec::load(first_chunk + q * Mxfp4Codec::kChunkBytes, lane);
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const auto* units = reinterpret_cast<const U32x4*>(activations[t] + 128 * q);
+#pragma unroll
+            for (int v = 0; v < 4; ++v) { slot.x[t][v] = units[v]; }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+    };
+    float acc[Tokens][4] = {};
+    const auto multiply  = [&](Slot& slot) {
+        std::uint32_t x[Tokens][16];
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) { activation_pairs(slot.x[t], x[t]); }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            Mxfp4Codec::launder_row(slot.raw, k);
+            std::uint32_t w[16];
+            Mxfp4Codec::decode(slot.raw, k, kE2m1Magnitudes, w);
+            const float scale = Mxfp4Codec::scale(slot.raw, k, 0);
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                acc[t][k] = fmaf(dot_pairs<0, 16>(w, x[t]), scale, acc[t][k]);
+                launder(acc[t][k]);
+            }
+        }
+    };
+    load(ring[0], 0);
+    load(ring[1], 1);
+    int q = 0;
+    do {
+        multiply(ring[0]);
+        load(ring[0], q + 2);
+        multiply(ring[1]);
+        load(ring[1], q + 3);
+        q += 2;
+    } while (q + 2 < chunks);
+    multiply(ring[0]);
+    multiply(ring[1]);
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        float rows[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { rows[k] = quad_sum(acc[t][k]); }
+        sums[t] = c == 0 ? rows[0] : c == 1 ? rows[1] : c == 2 ? rows[2] : rows[3];
+    }
+}
+
+// The WMMA path of a Nano slice: up to 16 tokens; results and token padding as multiply_wmma.
+template <class Row>
+__device__ __forceinline__ void multiply_wmma_nano(RecordBytes first_chunk, int chunks,
+                                                   const Row& row, int tokens, std::uint8_t* tile,
+                                                   int lane, WmmaF32 (&acc)[2]) {
+    const Lut books[2]               = {kE2m1Magnitudes, kE2m1Magnitudes};
+    const std::uint16_t* activations = row(min(lane % 16, tokens - 1));
+    Mxfp4Codec::Raw ring[2];
+    WmmaBf16 a[8];
+    const auto load_chunk = [&](Mxfp4Codec::Raw& raw, int q) {
+        __builtin_amdgcn_sched_barrier(0);
+        raw = Mxfp4Codec::load(first_chunk + q * Mxfp4Codec::kChunkBytes, lane);
+        __builtin_amdgcn_sched_barrier(0);
+    };
+    const auto multiply = [&](Mxfp4Codec::Raw& raw) {
+        Mxfp4Codec::launder_row(raw, 0);
+        wmma_chunk<Mxfp4Codec>(raw, a, tile, lane, books, acc);
+    };
+    acc[0] = WmmaF32{};
+    acc[1] = WmmaF32{};
+    load_chunk(ring[0], 0);
+    load_fragments(activations, 0, lane, a);
+    load_chunk(ring[1], 1);
+    int q = 0;
+    do {
+        multiply(ring[0]);
+        load_fragments(activations, q + 1, lane, a);
+        load_chunk(ring[0], q + 2);
+        multiply(ring[1]);
+        load_fragments(activations, q + 2, lane, a);
+        load_chunk(ring[1], q + 3);
+        q += 2;
+    } while (q + 2 < chunks);
+    multiply(ring[0]);
+    load_fragments(activations, q + 1, lane, a);
+    multiply(ring[1]);
+}
+
+// act(h) = max(0, 16 tanh(h / 16))^2 with the hardware exp2 and reciprocal (one ulp each).
+__device__ __forceinline__ float clamped_relu2(float h) {
+    return detail::clamped_relu2(
+        h, [](float v) { return __builtin_amdgcn_exp2f(v); },
+        [](float v) { return __builtin_amdgcn_rcpf(v); });
+}
+
+struct NanoRoute {
+    static constexpr MoeGeometry kGeometry = kNanoMoe;
+    static constexpr bool kBf16Output      = false;
+    static constexpr int kUpItems          = 32; // four up tiles each
+    static constexpr int kDownItems        = 24; // one down tile each
+    static constexpr int kWmmaMinTokens    = kNanoSimtTokens + 1;
+    static constexpr int kHidden           = kGeometry.hidden;
+    static constexpr int kIntermediate     = kGeometry.intermediate;
+    static constexpr int kUpChunks         = static_cast<int>(kGeometry.gate_up_k_chunks()); // 6
+    static constexpr int kDownTileChunks   = static_cast<int>(kGeometry.down_k_chunks());    // 32
+    static constexpr int kDownChunks       = kDownTileChunks / kWaves;                       // 8
+    static_assert(kUpItems * kWaves == kGeometry.gate_up_tiles() &&
+                  kDownItems == kGeometry.down_tiles() && kUpChunks % 2 == 0 &&
+                  kDownChunks % 2 == 0 && kDownChunks * kWaves == kDownTileChunks &&
+                  kUpChunks >= 4 && kDownChunks >= 4);
+
+    // Writes contribution rows 32 tile .. +31 of the block's `tokens` tokens (from the job's token
+    // `first`) from the four waves' partial sums [token][32 local rows] in their scratch. Barriers
+    // on both sides publish the sums and free the scratch.
+    __device__ __forceinline__ static void
+    write_contributions(const Params& p, const std::uint8_t* lds, const JobView& job, int tile,
+                        int first, int tokens, float down_scale) {
+        const auto* sorted = reinterpret_cast<const std::uint16_t*>(lds + p.lds.sorted);
+        lds_barrier();
+        for (int task = static_cast<int>(threadIdx.x); task < 32 * tokens; task += kThreads) {
+            float sum = 0.0F;
+#pragma unroll
+            for (int w = 0; w < kWaves; ++w) {
+                sum += reinterpret_cast<const float*>(lds + w * kWaveScratchBytes)[task];
+            }
+            const int entry    = sorted[job.begin + first + task / 32];
+            const float weight = p.weights[entry];
+            p.contributions[static_cast<std::int64_t>(entry) * kHidden + 32 * tile + task % 32] =
+                sum * down_scale * weight;
+        }
+        lds_barrier();
+    }
+
+    // One SIMT block of `Tokens` tokens from the job's token `first`.
+    template <int Tokens, class Row, class Finish>
+    __device__ __forceinline__ static void run_simt(RecordBytes first_chunk, int chunks,
+                                                    const Row& row, int first, int lane,
+                                                    const Finish& finish) {
+        float sums[Tokens];
+        multiply_simt_nano<Tokens>(
+            first_chunk, chunks, [&](int t) { return row(first + t); }, lane, sums);
+        const int local_row = lane / 4 + 8 * (lane % 4);
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) { finish(t, local_row, sums[t]); }
+    }
+
+    // One item of either plane (see "Geometry" at the top of the file). Both planes run the same
+    // multiply code: the plane selects the record offset, the chunk count, the activation source
+    // and the epilogue.
+    template <bool kWmma>
+    __device__ __forceinline__ static void run(const Params& p, std::uint8_t* lds,
+                                               const JobView& job, bool down, int index,
+                                               int& merge_count) {
+        const int tid         = static_cast<int>(threadIdx.x);
+        const int lane        = tid % kWaveSize;
+        const int wave        = __builtin_amdgcn_readfirstlane(tid / kWaveSize);
+        const auto* sorted    = reinterpret_cast<const std::uint16_t*>(lds + p.lds.sorted);
+        std::uint8_t* scratch = lds + wave * kWaveScratchBytes;
+        auto* partial         = reinterpret_cast<float*>(scratch);
+        // Read once, as the stores below may alias it as far as the compiler knows: the plane's
+        // matrix scale, uniform and so kept in a scalar register.
+        const float matrix_scale =
+            __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(
+                                          int, p.matrix_scales[3 * job.expert + (down ? 2 : 1)])));
+        const int up_tile = kWaves * index + wave;
+        const int chunks  = down ? kDownChunks : kUpChunks;
+        const int chunk   = down ? static_cast<int>(kGeometry.gate_up_chunks()) +
+                                       kDownTileChunks * index + kDownChunks * wave
+                                 : kUpChunks * up_tile;
+        const RecordBytes first_chunk =
+            job.record + static_cast<std::int64_t>(chunk) * Mxfp4Codec::kChunkBytes;
+        const auto source = [&](int token) {
+            return down ? p.gated + static_cast<std::int64_t>(job.begin + token) * kIntermediate +
+                              128 * kDownChunks * wave
+                        : p.x + static_cast<std::int64_t>(sorted[job.begin + token] / kRoutes) *
+                                    kHidden;
+        };
+        for (int first = 0; first < job.count;) {
+            // Token t of the block and local row: the up row's activation, or the wave's K quarter
+            // of the down row, summed by write_contributions.
+            const auto finish = [&](int t, int row, float sum) {
+                if (down) {
+                    partial[32 * t + row] = sum;
+                } else {
+                    p.gated[static_cast<std::int64_t>(job.begin + first + t) * kIntermediate +
+                            32 * up_tile + row] = bf16_round(clamped_relu2(sum * matrix_scale));
+                }
+            };
+            int tokens = 0;
+            if (kWmma && job.count >= kWmmaMinTokens) {
+                tokens = min(kWmmaTokens, job.count - first);
+                WmmaF32 acc[2];
+                multiply_wmma_nano(
+                    first_chunk, chunks, [&](int t) { return source(first + t); }, tokens, scratch,
+                    lane, acc);
+                const int token0 = 8 * (lane / 16);
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if (token0 + e < tokens) {
+                            finish(token0 + e, 16 * h + lane % 16, acc[h][e]);
+                        }
+                    }
+                }
+            } else {
+                static_assert(kNanoSimtTokens == 2);
+                tokens = min(kNanoSimtTokens, job.count - first);
+                if (tokens == 1) {
+                    run_simt<1>(first_chunk, chunks, source, first, lane, finish);
+                } else {
+                    run_simt<2>(first_chunk, chunks, source, first, lane, finish);
+                }
+            }
+            if (down) { write_contributions(p, lds, job, index, first, tokens, matrix_scale); }
+            first += tokens;
+        }
+        if (down) {
+            merge_contributions<kHidden, kDownItems, kBf16Output>(p, lds, job, index, merge_count);
+        }
+    }
+};
+
+struct FlashNextRoute {
+    static constexpr MoeGeometry kGeometry = kFlashNextMoe;
+    static constexpr bool kBf16Output      = true;
+    static constexpr int kUpItems          = kGateUpTiles;
+    static constexpr int kDownItems        = kDownGroups;
+    static constexpr int kWmmaMinTokens    = ninfer::ops::kWmmaMinTokens;
+
+    template <bool kWmma>
+    __device__ __forceinline__ static void run(const Params& p, std::uint8_t* lds,
+                                               const JobView& job, bool down, int index,
+                                               int& merge_count) {
+        if (job.f3) {
+            run_item<F3Codec, kWmma>(p, lds, job, down, index, merge_count);
+        } else {
+            run_item<Nvfp4Codec, kWmma>(p, lds, job, down, index, merge_count);
+        }
+    }
+};
 
 // --- Kernel ------------------------------------------------------------------------------------
 
@@ -907,19 +1319,23 @@ __device__ __forceinline__ int rank_of(const std::uint32_t* keys, int count, std
 #pragma unroll 4
     for (int i = 0; i < count / 4; ++i) {
         const uint4 q = quads[i];
-        rank += (q.x < key ? 1 : 0) + (q.y < key ? 1 : 0) + (q.z < key ? 1 : 0) +
-                (q.w < key ? 1 : 0);
+        rank +=
+            (q.x < key ? 1 : 0) + (q.y < key ? 1 : 0) + (q.z < key ? 1 : 0) + (q.w < key ? 1 : 0);
     }
     return rank;
 }
 
+template <class Route>
+constexpr int kItemsPerJob = Route::kUpItems + Route::kDownItems;
+
 // Blocks until item `item`, if it is a down item, may read its job's gated rows (thread 0 only).
+template <class Route>
 __device__ __forceinline__ void wait_inputs(const Params& p, int item, int jobs) {
-    const int down = item - kGateUpTiles * jobs;
-    if (down < 0 || item >= kItemsPerJob * jobs) { return; }
-    const std::uint32_t* done = p.job_done + down / kDownGroups;
+    const int down = item - Route::kUpItems * jobs;
+    if (down < 0 || item >= kItemsPerJob<Route> * jobs) { return; }
+    const std::uint32_t* done = p.job_done + down / Route::kDownItems;
     while (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) <
-           static_cast<std::uint32_t>(kGateUpTiles)) {
+           static_cast<std::uint32_t>(Route::kUpItems)) {
         __builtin_amdgcn_s_sleep(1);
     }
 }
@@ -927,9 +1343,9 @@ __device__ __forceinline__ void wait_inputs(const Params& p, int item, int jobs)
 // The decode kernel's code alignment (see moe_helper_experts_kernel), applied to device code only:
 // on the host the attribute would pad the kernel's launch stub.
 #if defined(__HIP_DEVICE_COMPILE__)
-#define NINFER_HELPER_KERNEL_CODE_ALIGN __attribute__((aligned(65536)))
+#    define NINFER_HELPER_KERNEL_CODE_ALIGN __attribute__((aligned(65536)))
 #else
-#define NINFER_HELPER_KERNEL_CODE_ALIGN
+#    define NINFER_HELPER_KERNEL_CODE_ALIGN
 #endif
 
 // Workgroups per workgroup processor (hipDeviceAttributeMultiprocessorCount counts WGPs on gfx12).
@@ -941,6 +1357,9 @@ __device__ __forceinline__ void wait_inputs(const Params& p, int item, int jobs)
 // sets. The grid affects only speed: items are claimed by running workgroups, so any grid
 // completes.
 constexpr int kWorkgroupsPerUnit = 7;
+// Whether calls announce themselves in the workspace's busy word: only Nano prefills beside rounds.
+template <class Route>
+inline constexpr bool kSetsBusy = Route::kGeometry == kNanoMoe;
 // A workgroup holds one wave on each of a WGP's four SIMD32s, so workgroups per WGP equal waves
 // per SIMD (the amdgpu_waves_per_eu value).
 static_assert(kWaves == 4);
@@ -960,7 +1379,7 @@ static_assert(kWaves == 4);
 // barrier).
 //
 // Exit: the last workgroup to count itself on control[1] publishes the completion signal, if any,
-// and resets the counters it and the others advanced (control and job_done; the merge counters
+// and resets the words it and the others changed (control and job_done; the merge counters
 // were reset by their merges), so the next call starts from zero. Signal ordering: the barrier
 // (__syncthreads: workgroup-scope release and acquire around s_barrier) orders every thread's
 // stores of this workgroup, y rows included, before thread 0's agent-scope acq_rel exit count;
@@ -972,23 +1391,24 @@ static_assert(kWaves == 4);
 // scope:SCOPE_SYS, s_wait_storecnt 0, then global_store_b64 scope:SCOPE_SYS: the writeback of
 // the device L2 that mapped y stores may still occupy precedes the flag.
 //
-// kWmma: whether jobs of kWmmaMinTokens or more entries take the WMMA path. A call with
-// max_tokens below kWmmaMinTokens reaches that count only when a token names one expert several
-// times, so its kernel omits the path and every job takes SIMT. Without the WMMA code the SIMT
-// path measured 1.2-1.7 us faster per call with F3 records and 0.7-1.6 us with mixed records at
-// T1..T4 on the R9700 (bench/ops/r9700/moe_helper_experts_bench.hip, decode routing), and equal
-// with NVFP4.
+// kWmma: whether jobs of Route::kWmmaMinTokens or more entries take the WMMA path. A call with
+// max_tokens below that count reaches that count only when a token names one expert several
+// times, so its kernel omits the path and every job takes SIMT. Without the WMMA code the
+// Flash-Next SIMT path measured 1.2-1.7 us faster per call with F3 records and 0.7-1.6 us with
+// mixed records at T1..T4 on the R9700 (bench/ops/r9700/moe_helper_experts_bench.hip, decode
+// routing), and equal with NVFP4.
 //
 // Code placement: each instantiation starts on a 64 KiB boundary of its code object, so the
 // instruction-cache sets its hot loops map to do not depend on what precedes it in the object.
-// The SIMT loops span about 15 KiB (NVFP4) and 12 KiB (F3) of code; at some start addresses lines
-// of the NVFP4 loop miss repeatedly (conflict misses): measured on the R9700 with the same ISA at
-// another offset, 12x the instruction cache misses (SQC_ICACHE_MISSES) and 3-5 us more per
-// NVFP4 call at T1..T16, the idle cycles concentrated on consecutive 128-byte lines of that loop
-// (rocprofv3 thread trace).
-template <bool kWmma>
+// The Flash-Next SIMT loops span about 15 KiB (NVFP4) and 12 KiB (F3) of code; at some start
+// addresses lines of the NVFP4 loop miss repeatedly (conflict misses): measured on the R9700 with
+// the same ISA at another offset, 12x the instruction cache misses (SQC_ICACHE_MISSES) and 3-5 us
+// more per NVFP4 call at T1..T16, the idle cycles concentrated on consecutive 128-byte lines of
+// that loop (rocprofv3 thread trace).
+template <class Route, bool kWmma>
 __global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
-    __attribute__((amdgpu_waves_per_eu(kWorkgroupsPerUnit))) moe_helper_experts_kernel(const Params p) {
+    __attribute__((amdgpu_waves_per_eu(kWorkgroupsPerUnit)))
+    moe_helper_experts_kernel(const Params p) {
     extern __shared__ __attribute__((aligned(16))) std::uint8_t lds[];
     __shared__ int s_item[2];
     __shared__ int s_scan[kWaves];
@@ -996,15 +1416,23 @@ __global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
     __shared__ int s_merges;
     __shared__ int s_last;
 
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int lane = tid % kWaveSize;
-    const int wave = tid / kWaveSize;
+    constexpr int kHidden = Route::kGeometry.hidden;
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int lane        = tid % kWaveSize;
+    const int wave        = tid / kWaveSize;
     // The first claim needs no prologue result; issued here, its latency overlaps the prologue.
     int first_claim = 0;
     // The signal value is loaded at entry too, so the last workgroup's publication issues at once.
     std::uint64_t signal = 0;
     if (tid == 0) {
         first_claim = static_cast<int>(atomic_add_agent(p.control, __ATOMIC_RELAXED));
+        if constexpr (kSetsBusy<Route>) {
+            // Workgroup 0 is dispatched first, so the others wait for places with the flag set.
+            if (blockIdx.x == 0) {
+                __hip_atomic_store(p.control + kBusyWord, 1U, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
         if (p.signal_flag != nullptr) { signal = *p.signal_value; }
     }
     // Thread tid owns route entries e = tid + kThreads k (k < 4, 10 * 48 <= 4 * kThreads). The
@@ -1039,9 +1467,9 @@ __global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
         const int e       = tid + kThreads * k;
         const int expert  = named[k];
         const bool active = e < routes && expert >= 0 && expert < kMoeHelperExperts;
-        own_keys[k]       = active ? (static_cast<std::uint32_t>(expert) << 9) |
-                                   static_cast<std::uint32_t>(e)
-                                   : kInvalidKey;
+        own_keys[k] =
+            active ? (static_cast<std::uint32_t>(expert) << 9) | static_cast<std::uint32_t>(e)
+                   : kInvalidKey;
         if (e < padded) { keys[e] = own_keys[k]; }
         words[tid + kThreads * k] = 0;
     }
@@ -1158,51 +1586,51 @@ __global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
     }
     for (int t = static_cast<int>(blockIdx.x); t < tokens; t += static_cast<int>(gridDim.x)) {
         if (mask[t] != 0) { continue; }
-        const auto base = static_cast<std::int64_t>(t) * kMoeHidden;
-        if (p.output_dtype == MoeHelperOutputDtype::Bf16) {
+        const auto base = static_cast<std::int64_t>(t) * kHidden;
+        if (Route::kBf16Output && p.output_dtype == MoeHelperOutputDtype::Bf16) {
             auto* row = reinterpret_cast<uint4*>(static_cast<std::uint16_t*>(p.y) + base);
-            for (int i = tid; i < kMoeHidden / 8; i += kThreads) {
+            for (int i = tid; i < kHidden / 8; i += kThreads) {
                 row[i] = make_uint4(0U, 0U, 0U, 0U);
             }
         } else {
             auto* row = reinterpret_cast<float4*>(static_cast<float*>(p.y) + base);
-            for (int i = tid; i < kMoeHidden / 4; i += kThreads) {
+            for (int i = tid; i < kHidden / 4; i += kThreads) {
                 row[i] = make_float4(0.F, 0.F, 0.F, 0.F);
             }
         }
     }
 
-    const int items = kItemsPerJob * job_count;
+    const int items = kItemsPerJob<Route> * job_count;
     if (tid == 0) {
-        wait_inputs(p, first_claim, job_count);
+        wait_inputs<Route>(p, first_claim, job_count);
         s_item[0] = first_claim;
     }
     lds_barrier(); // also publishes the job table before any item reads it
     int item = s_item[0];
     for (int iteration = 0; item < items; ++iteration) {
-        if (item >= kGateUpTiles * job_count) { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
+        if (item >= Route::kUpItems * job_count) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        }
         int next = 0;
         if (tid == 0) {
             next     = static_cast<int>(atomic_add_agent(p.control, __ATOMIC_RELAXED));
             s_merges = 0;
         }
-        const bool down    = item >= kGateUpTiles * job_count;
-        const int local    = down ? item - kGateUpTiles * job_count : item;
-        const int per_job  = down ? kDownGroups : kGateUpTiles;
+        const bool down    = item >= Route::kUpItems * job_count;
+        const int local    = down ? item - Route::kUpItems * job_count : item;
+        const int per_job  = down ? Route::kDownItems : Route::kUpItems;
         const JobView view = view_job(jobs, local / per_job);
-        if (view.f3) {
-            run_item<F3Codec, kWmma>(p, lds, view, down, local % per_job, s_merges);
-        } else {
-            run_item<Nvfp4Codec, kWmma>(p, lds, view, down, local % per_job, s_merges);
-        }
+        Route::template run<kWmma>(p, lds, view, down, local % per_job, s_merges);
         if (!down) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             lds_barrier();
-            if (tid == 0) { atomic_add_agent(p.job_done + item / kGateUpTiles, __ATOMIC_RELEASE); }
+            if (tid == 0) {
+                atomic_add_agent(p.job_done + item / Route::kUpItems, __ATOMIC_RELEASE);
+            }
         }
         const int slot = (iteration + 1) & 1;
         if (tid == 0) {
-            wait_inputs(p, next, job_count);
+            wait_inputs<Route>(p, next, job_count);
             s_item[slot] = next;
         }
         lds_barrier();
@@ -1222,6 +1650,11 @@ __global__ void __launch_bounds__(kThreads) NINFER_HELPER_KERNEL_CODE_ALIGN
         if (tid == 0) {
             p.control[0] = 0;
             p.control[1] = 0;
+            // Workgroup 0's store precedes its exit count, so this one is the later.
+            if constexpr (kSetsBusy<Route>) {
+                __hip_atomic_store(p.control + kBusyWord, 0U, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+            }
         }
     }
 }
@@ -1255,15 +1688,30 @@ struct WorkspaceSplit {
     std::size_t bytes;
 };
 
-WorkspaceSplit workspace_split(std::int32_t max_tokens) {
+WorkspaceLayout persistent_layout(const MoeGeometry& geometry, std::int32_t max_tokens) {
+    return geometry == kNanoMoe ? workspace_layout<NanoRoute>(max_tokens)
+                                : workspace_layout<FlashNextRoute>(max_tokens);
+}
+
+WorkspaceSplit workspace_split(const MoeGeometry& geometry, std::int32_t max_tokens) {
     WorkspaceSplit split{};
     split.persistent_tokens = std::min(max_tokens, kMoeHelperPersistentMaxTokens);
-    split.grouped           = workspace_layout(split.persistent_tokens).bytes;
+    split.grouped           = persistent_layout(geometry, split.persistent_tokens).bytes;
     split.bytes             = split.grouped;
     if (max_tokens > kMoeHelperPersistentMaxTokens) {
-        split.bytes += detail::moe_helper_grouped_workspace_bytes(max_tokens);
+        split.bytes += detail::moe_helper_grouped_workspace_bytes(geometry, max_tokens);
     }
     return split;
+}
+
+void check_geometry(const MoeGeometry& geometry) {
+    static_assert(kFlashNextMoe.experts == kMoeHelperExperts &&
+                  kFlashNextMoe.top_k == kMoeHelperRoutesPerToken &&
+                  kNanoMoe.experts == kMoeHelperExperts &&
+                  kNanoMoe.top_k == kMoeHelperRoutesPerToken);
+    if (geometry != kFlashNextMoe && geometry != kNanoMoe) {
+        reject("the helper serves only the kFlashNextMoe and kNanoMoe geometries");
+    }
 }
 
 void check_extent(std::int32_t max_tokens, const char* what) {
@@ -1273,13 +1721,60 @@ void check_extent(std::int32_t max_tokens, const char* what) {
     }
 }
 
+// Launches the persistent route for validated `args` on the region at `base`, laid out for
+// `capacity` tokens (args.max_tokens <= capacity <= kMoeHelperPersistentMaxTokens).
+template <class Route>
+void launch_persistent(const MoeHelperExpertsArgs& args, std::byte* base, std::int32_t capacity,
+                       int device, hipStream_t stream) {
+    const WorkspaceLayout layout = workspace_layout<Route>(capacity);
+    Params params{};
+    params.tokens        = args.tokens;
+    params.x             = args.x;
+    params.experts       = args.routes.experts;
+    params.weights       = args.routes.weights;
+    params.expert_table  = args.bank.expert_table;
+    params.matrix_scales = args.bank.matrix_scales;
+    params.y             = args.y;
+    params.output_dtype  = args.output_dtype;
+    params.signal_flag   = args.completion.flag;
+    params.signal_value  = args.completion.value;
+    params.control       = reinterpret_cast<std::uint32_t*>(base);
+    params.job_done      = reinterpret_cast<std::uint32_t*>(base + layout.job_done);
+    params.merge         = reinterpret_cast<std::uint32_t*>(base + layout.merge);
+    params.gated         = reinterpret_cast<std::uint16_t*>(base + layout.gated);
+    params.contributions = reinterpret_cast<float*>(base + layout.contributions);
+    for (int m = 0; m < 3; ++m) { params.books[m] = make_lut(args.bank.f3_books[m]); }
+    params.max_tokens = args.max_tokens;
+    params.lds        = lds_layout(args.max_tokens);
+
+    int units = 0;
+    hip_check(hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device),
+              "multiprocessor count");
+    // Items are bounded by kItemsPerJob per active route entry; extra workgroups find none and
+    // exit.
+    const int grid =
+        std::min(kWorkgroupsPerUnit * units, kItemsPerJob<Route> * kRoutes * params.max_tokens);
+    // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
+    // runtime's last-error state.
+    void* kernel_args[] = {&params};
+    const void* kernel =
+        params.max_tokens >= Route::kWmmaMinTokens
+            ? reinterpret_cast<const void*>(&moe_helper_experts_kernel<Route, true>)
+            : reinterpret_cast<const void*>(&moe_helper_experts_kernel<Route, false>);
+    hip_check(hipLaunchKernel(kernel, dim3(static_cast<unsigned>(grid)), dim3(kThreads),
+                              kernel_args, static_cast<std::size_t>(params.lds.bytes), stream),
+              "kernel launch");
+}
+
 } // namespace
 
-MoeHelperExpertsWorkspace::MoeHelperExpertsWorkspace(std::int32_t max_tokens)
-    : max_tokens_(max_tokens) {
+MoeHelperExpertsWorkspace::MoeHelperExpertsWorkspace(const MoeGeometry& geometry,
+                                                     std::int32_t max_tokens)
+    : geometry_(geometry), max_tokens_(max_tokens) {
+    check_geometry(geometry);
     check_extent(max_tokens, "workspace max_tokens");
     hip_check(hipGetDevice(&device_), "hipGetDevice");
-    const WorkspaceSplit split = workspace_split(max_tokens);
+    const WorkspaceSplit split = workspace_split(geometry, max_tokens);
     void* base                 = nullptr;
     hip_check(hipMalloc(&base, split.bytes), "workspace hipMalloc");
     base_ = static_cast<std::byte*>(base);
@@ -1295,20 +1790,27 @@ MoeHelperExpertsWorkspace::MoeHelperExpertsWorkspace(std::int32_t max_tokens)
 
 MoeHelperExpertsWorkspace::~MoeHelperExpertsWorkspace() { (void)hipFree(base_); }
 
-std::size_t MoeHelperExpertsWorkspace::device_bytes(std::int32_t max_tokens) {
+const std::uint32_t* MoeHelperExpertsWorkspace::busy() const noexcept {
+    return reinterpret_cast<const std::uint32_t*>(base_) + kBusyWord;
+}
+
+std::size_t MoeHelperExpertsWorkspace::device_bytes(const MoeGeometry& geometry,
+                                                    std::int32_t max_tokens) {
+    check_geometry(geometry);
     check_extent(max_tokens, "workspace max_tokens");
-    return workspace_split(max_tokens).bytes;
+    return workspace_split(geometry, max_tokens).bytes;
 }
 
 void MoeHelperExpertsWorkspace::reset(hipStream_t stream) {
     // control, job_done and merge are contiguous from the base, ending where gated starts.
-    const std::int32_t persistent = workspace_split(max_tokens_).persistent_tokens;
-    hip_check(hipMemsetAsync(base_, 0, workspace_layout(persistent).gated, stream),
+    const std::int32_t persistent = workspace_split(geometry_, max_tokens_).persistent_tokens;
+    hip_check(hipMemsetAsync(base_, 0, persistent_layout(geometry_, persistent).gated, stream),
               "workspace counter reset");
 }
 
 void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorkspace& workspace,
                         hipStream_t stream) {
+    const MoeGeometry& geometry   = workspace.geometry();
     const std::int32_t max_tokens = args.max_tokens;
     check_extent(max_tokens, "max_tokens");
     if (max_tokens > workspace.max_tokens()) {
@@ -1329,9 +1831,8 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
         }
         break;
     case MoeHelperActivationProfile::A8:
-        if (max_tokens <= kMoeHelperPersistentMaxTokens) {
-            reject("A8 requires max_tokens > 48");
-        }
+        if (geometry != kFlashNextMoe) { reject("A8 exists only at the kFlashNextMoe geometry"); }
+        if (max_tokens <= kMoeHelperPersistentMaxTokens) { reject("A8 requires max_tokens > 48"); }
         if (args.x_e4m3.codes == nullptr || args.x_e4m3.scales == nullptr) {
             reject("A8 requires x_e4m3 codes and scales");
         }
@@ -1342,9 +1843,8 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     }
     if (!aligned(args.tokens, 4) || !aligned(args.x, 16) || !aligned(args.x_e4m3.codes, 16) ||
         !aligned(args.x_e4m3.scales, 4) || !aligned(args.routes.experts, 4) ||
-        !aligned(args.routes.weights, 4) ||
-        !aligned(args.bank.expert_table, 8) || !aligned(args.bank.matrix_scales, 4) ||
-        !aligned(args.y, 16)) {
+        !aligned(args.routes.weights, 4) || !aligned(args.bank.expert_table, 8) ||
+        !aligned(args.bank.matrix_scales, 4) || !aligned(args.y, 16)) {
         reject("misaligned operand");
     }
     std::size_t output_bytes = 0;
@@ -1353,6 +1853,7 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
         output_bytes = sizeof(float);
         break;
     case MoeHelperOutputDtype::Bf16:
+        if (geometry == kNanoMoe) { reject("the kNanoMoe geometry returns FP32 partials only"); }
         output_bytes = sizeof(std::uint16_t);
         break;
     default:
@@ -1363,17 +1864,24 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
          !aligned(args.completion.flag, 8) || !aligned(args.completion.value, 8))) {
         reject("a completion signal requires max_tokens <= 48 and an aligned flag and value");
     }
-    const auto rows = static_cast<std::size_t>(max_tokens);
-    const Span y{args.y, rows * kMoeHidden * output_bytes};
+    if (args.yield_while != nullptr &&
+        (geometry != kNanoMoe || max_tokens <= kMoeHelperPersistentMaxTokens ||
+         !aligned(args.yield_while, 4))) {
+        reject("yield_while requires the kNanoMoe geometry, max_tokens > 48 and an aligned word");
+    }
+    const auto rows   = static_cast<std::size_t>(max_tokens);
+    const auto hidden = static_cast<std::size_t>(geometry.hidden);
+    const Span y{args.y, rows * hidden * output_bytes};
     const Span inputs[] = {
         {args.tokens, sizeof(std::int32_t)},
-        a8 ? Span{args.x_e4m3.codes, rows * kMoeHidden}
-           : Span{args.x, rows * kMoeHidden * sizeof(std::uint16_t)},
+        a8 ? Span{args.x_e4m3.codes, rows * hidden}
+           : Span{args.x, rows * hidden * sizeof(std::uint16_t)},
         {a8 ? args.x_e4m3.scales : nullptr, a8 ? rows * sizeof(float) : 0},
         {args.routes.experts, rows * kRoutes * sizeof(std::int32_t)},
         {args.routes.weights, rows * kRoutes * sizeof(float)},
         {args.bank.expert_table, kMoeHelperExperts * sizeof(std::uint64_t)},
         {args.bank.matrix_scales, kMoeHelperExperts * 3 * sizeof(float)},
+        {args.yield_while, args.yield_while != nullptr ? sizeof(std::uint32_t) : 0},
     };
     for (const Span& input : inputs) {
         if (overlaps(y, input)) { reject("y overlaps an input"); }
@@ -1393,49 +1901,20 @@ void moe_helper_experts(const MoeHelperExpertsArgs& args, MoeHelperExpertsWorksp
     hip_check(hipGetDevice(&device), "hipGetDevice");
     if (device != workspace.device()) { reject("workspace belongs to another device"); }
 
-    const WorkspaceSplit split = workspace_split(workspace.max_tokens());
+    const WorkspaceSplit split = workspace_split(geometry, workspace.max_tokens());
     if (max_tokens > kMoeHelperPersistentMaxTokens) {
-        detail::moe_helper_experts_grouped(args, workspace.base() + split.grouped,
+        detail::moe_helper_experts_grouped(args, geometry, workspace.base() + split.grouped,
                                            workspace.max_tokens(), device, stream);
         return;
     }
 
-    const WorkspaceLayout layout = workspace_layout(split.persistent_tokens);
-    std::byte* base              = workspace.base();
-    Params params{};
-    params.tokens        = args.tokens;
-    params.x             = args.x;
-    params.experts       = args.routes.experts;
-    params.weights       = args.routes.weights;
-    params.expert_table  = args.bank.expert_table;
-    params.matrix_scales = args.bank.matrix_scales;
-    params.y             = args.y;
-    params.output_dtype  = args.output_dtype;
-    params.signal_flag   = args.completion.flag;
-    params.signal_value  = args.completion.value;
-    params.control       = reinterpret_cast<std::uint32_t*>(base);
-    params.job_done      = reinterpret_cast<std::uint32_t*>(base + layout.job_done);
-    params.merge         = reinterpret_cast<std::uint32_t*>(base + layout.merge);
-    params.gated         = reinterpret_cast<std::uint16_t*>(base + layout.gated);
-    params.contributions = reinterpret_cast<float*>(base + layout.contributions);
-    for (int m = 0; m < 3; ++m) { params.books[m] = make_lut(args.bank.f3_books[m]); }
-    params.max_tokens = max_tokens;
-    params.lds        = lds_layout(max_tokens);
-
-    int units = 0;
-    hip_check(hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device),
-              "multiprocessor count");
-    // Items are bounded by 60 per active route entry; extra workgroups find none and exit.
-    const int grid = std::min(kWorkgroupsPerUnit * units, kItemsPerJob * kRoutes * max_tokens);
-    // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
-    // runtime's last-error state.
-    void* kernel_args[] = {&params};
-    const void* kernel = max_tokens >= kWmmaMinTokens
-                             ? reinterpret_cast<const void*>(&moe_helper_experts_kernel<true>)
-                             : reinterpret_cast<const void*>(&moe_helper_experts_kernel<false>);
-    hip_check(hipLaunchKernel(kernel, dim3(static_cast<unsigned>(grid)), dim3(kThreads),
-                              kernel_args, static_cast<std::size_t>(params.lds.bytes), stream),
-              "kernel launch");
+    if (geometry == kNanoMoe) {
+        launch_persistent<NanoRoute>(args, workspace.base(), split.persistent_tokens, device,
+                                     stream);
+    } else {
+        launch_persistent<FlashNextRoute>(args, workspace.base(), split.persistent_tokens, device,
+                                          stream);
+    }
 }
 
 } // namespace ninfer::ops
