@@ -477,6 +477,30 @@ the registered strides, and `g`; it must not expand the block table into per-lay
 per-plane device pointer arrays. The allocator may preferentially return contiguous page IDs to improve
 locality, but kernel correctness and launch topology must not depend on that contiguity.
 
+A plane is placed in device memory or in pinned host memory (`PagedKVPlaneSpec::placement`). Placement
+changes neither the page-group ID nor reservation, mapping, withholding or the host image layout: the
+pool owns the one pinned allocation of its host planes, a host plane's base is an address kernels can
+read and write over the bus, and every page transfer picks its copy by placement. A transfer between two
+host addresses (a host plane and a RAM image, or two lanes' pages) runs as a host function of the
+transfer's stream, so it keeps the stream order that fences rely on and does not occupy the calling
+thread. A pool with host planes cannot zero pages.
+
+Only Mistral 5 Nano places planes in host memory: the K|V codes of its sparse-attention (DSA) layers,
+512 of the 645 bytes of a token and layer. Selection scans the index planes of the whole prefix, which
+stay in VRAM with the 4 scale bytes, but a query then reads at most 2,048 K|V rows. Attention takes them
+from device memory in one of two forms (`ops::DsaRows`):
+
+- a decode, verification or draft round reads an `ops::DsaRowCache`: 8,192 rows per lane and layer, the
+  most one round can select (four columns of 2,048), so every selected row always fits.
+  `dsa_row_fetch` copies the selected rows that are absent, replacing the least recently used;
+- a prefill chunk, whose queries together select most of the prefix, reads a window holding one lane's
+  rows of one layer by slot. `State::stage_rows` copies the prefix before the layer's first sub-chunk and
+  each sub-chunk's rows after their append.
+
+A cached row always equals the state's: `dsa_state_append` drops the slots it writes, which covers
+rejected drafts and rewinds, and opening a lane, restoring an image or forking a prefix resets the lane's
+caches. The caches are not part of a continuation image.
+
 ### 5.3 Why K/V and layers remain grouped inside a pool
 
 K, V, code, scale, and full-attention layers within the same pool have the same frontier and lifetime.
@@ -558,7 +582,8 @@ withheld. The borrower therefore restores enough runs before any materialization
 expert cache, which lends whole extents of unreserved QSA pages to its F3 slot pool
 (`KvExpertExtents`, [Flash-Next plan](qwen3.8-flash-next-plan.md#kv-pages-as-expert-cache-slots-2026-11-15)),
 and the Mistral 5 Nano expert residency, which lends whole 408-page extents of unreserved DSA pages
-as copy slots holding copies of host-pool records (`KvExtents`). Nano's taking an
+as copy slots holding copies of host-pool records (`KvExtents`; only the device planes of an extent
+carry slots). Nano's taking an
 extent back drops its copies and makes the compute stream wait for the promotion stream's latest
 copy; a returned slot is written only by a later decode call's promotion, which follows the host's
 wait on that call's routed ids and therefore every earlier compute-stream use of the pages. The
@@ -1538,7 +1563,9 @@ evict it, and must not lower the active concurrency guarantee.
 20. MTP Vision prefill, as well as prefix reuse and ordinary tail rounds under any selected backend, must
     not degrade a sequence into one that lacks that backend's continuation state;
 21. a page is free, mapped, or withheld (§5.5); a withheld page is never mapped, and a page is withheld
-    only while no allocation maps it and no transfer on any stream still reads or writes it as KV.
+    only while no allocation maps it and no transfer on any stream still reads or writes it as KV;
+22. a device copy of a host plane's row is read only while it equals that row: whatever writes the row
+    drops the copy (§5.2).
 
 ---
 

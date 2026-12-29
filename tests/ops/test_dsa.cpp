@@ -11,6 +11,7 @@
 //
 // The state is paged: every lane maps its logical pages to a shuffled set of physical pages, spare
 // pages belong to no lane, and the oracles read a lane's state gathered back into slot order.
+#include "core/arena.h"
 #include "ninfer/ops/dsa.h"
 #include "ops/moe_a8_activation_reference.h"
 #include "ops/op_tester.h"
@@ -21,11 +22,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -181,27 +185,128 @@ std::array<float, kIndexDim> oracle_key_norm(const float* x, const std::vector<f
 
 // --- paged state ---------------------------------------------------------------------------------
 
-// Device planes of a paged DSA state of `lanes` block-table rows of capacity C (a multiple of 64)
+// A row cache of `rows` rows for each of `lanes` lanes of capacity C, every lane reset.
+struct RowCache {
+    RowCache(int capacity_in, int lanes_in, int rows_in)
+        : capacity(capacity_in), lanes(lanes_in), rows(rows_in),
+          codes(cells(rows_in, lanes_in) * kKvRows), scales(cells(rows_in, lanes_in) * 2 * kGroups),
+          map(cells(capacity_in, lanes_in) * sizeof(std::uint16_t)),
+          owners(cells(rows_in, lanes_in) * sizeof(std::int32_t)),
+          stamps(cells(rows_in, lanes_in) * sizeof(std::int32_t)),
+          clocks(cells(lanes_in, 1) * sizeof(std::int32_t)) {
+        auto cache = view();
+        for (int lane = 0; lane < lanes; ++lane) { ops::dsa_row_cache_reset(cache, lane, nullptr); }
+        cuda_synchronize();
+    }
+
+    static std::size_t cells(int a, int b) {
+        return static_cast<std::size_t>(a) * static_cast<std::size_t>(b);
+    }
+
+    ops::DsaRowCache view() {
+        return {.rows   = {.codes  = Tensor(codes.data(), DType::U8, {kKvRows, rows, lanes}),
+                           .scales = Tensor(scales.data(), DType::U8, {2 * kGroups, rows, lanes}),
+                           .map    = Tensor(map.data(), DType::U8, {2, capacity, lanes})},
+                .owners = Tensor(owners.data(), DType::I32, {rows, lanes}),
+                .stamps = Tensor(stamps.data(), DType::I32, {rows, lanes}),
+                .clocks = Tensor(clocks.data(), DType::I32, {lanes})};
+    }
+
+    // Lane `lane`'s slot-to-row map, [C].
+    std::vector<std::uint16_t> lane_map(int lane) const {
+        const auto all   = from_device<std::uint16_t>(map.data(), cells(capacity, lanes));
+        const auto begin = all.begin() + static_cast<std::ptrdiff_t>(lane) * capacity;
+        return {begin, begin + capacity};
+    }
+
+    int verify_guards(const std::string& label) const {
+        int failures = 0;
+        for (const auto* plane : {&codes, &scales, &map, &owners, &stamps, &clocks}) {
+            failures += plane->verify_guards(label + " row cache");
+        }
+        return failures;
+    }
+
+    int capacity;
+    int lanes;
+    int rows;
+    GuardedDeviceBuffer codes, scales, map, owners, stamps, clocks;
+};
+
+// The guarded bytes of one state plane, in the memory ops::dsa_paged_plane_specs places it in.
+class StatePlane {
+public:
+    StatePlane(std::size_t payload_bytes, PagedKVPlacement placement) : bytes_(payload_bytes) {
+        if (placement == PagedKVPlacement::Device) {
+            device_.emplace(payload_bytes);
+            return;
+        }
+        host_ = std::make_unique<PinnedHostBuffer>(payload_bytes + 2 * kGuardBytes);
+        std::memset(host_->data(), kGuard, host_->size());
+    }
+
+    void* data() noexcept { return device_ ? device_->data() : payload(); }
+
+    const void* data() const noexcept { return device_ ? device_->data() : payload(); }
+
+    std::size_t bytes() const noexcept { return bytes_; }
+
+    // The caller has no work on the plane in flight.
+    void fill(std::uint8_t value) {
+        if (device_) {
+            device_->fill(value);
+        } else {
+            std::memset(payload(), value, bytes_);
+        }
+    }
+
+    int verify_guards(const std::string& label) const {
+        if (device_) { return device_->verify_guards(label); }
+        cuda_synchronize();
+        const auto intact = [](const std::uint8_t* guard) {
+            return std::all_of(guard, guard + kGuardBytes,
+                               [](std::uint8_t byte) { return byte == kGuard; });
+        };
+        if (intact(payload() - kGuardBytes) && intact(payload() + bytes_)) { return 0; }
+        std::cerr << label << ": host plane guard was overwritten\n";
+        return 1;
+    }
+
+private:
+    static constexpr std::size_t kGuardBytes = 256;
+    static constexpr std::uint8_t kGuard     = 0xa5;
+
+    std::uint8_t* payload() const noexcept {
+        return static_cast<std::uint8_t*>(host_->data()) + kGuardBytes;
+    }
+
+    std::size_t bytes_;
+    std::optional<GuardedDeviceBuffer> device_;
+    std::unique_ptr<PinnedHostBuffer> host_;
+};
+
+// The planes of a paged DSA state of `lanes` block-table rows of capacity C (a multiple of 64)
 // each, plus kSparePages pages no lane maps. Physical pages are a seeded permutation, so every
 // lane's logical pages are scattered and interleaved with other lanes'. Every byte starts as a
 // sentinel so tests see which bytes an Op wrote.
 struct State {
     static constexpr std::uint8_t kSentinel = 0xcd;
     static constexpr int kSparePages        = 3;
-    static constexpr int kPlanes            = 6;
+    static constexpr int kPlanes            = 4;
     // Lead bytes per token of each plane, in DsaPagedState order.
-    static constexpr std::array<int, kPlanes> kLead{kHeadDim, kHeadDim,  kGroups,
-                                                    kGroups,  kIndexDim, 1};
+    static constexpr std::array<int, kPlanes> kLead{kKvRows, 2 * kGroups, kIndexDim, 1};
 
-    State(int capacity_in, int lanes_in, std::uint32_t seed)
+    State(int capacity_in, int lanes_in, std::uint32_t seed, int cached_rows = 64)
         : capacity(capacity_in), lanes(lanes_in), logical_pages(capacity_in / kPageTokens),
-          pages(lanes_in * logical_pages + kSparePages),
+          pages(lanes_in * logical_pages + kSparePages), cache(capacity_in, lanes_in, cached_rows),
           table(static_cast<std::size_t>(logical_pages) * lanes_in) {
         if (capacity_in % kPageTokens != 0) {
             throw std::invalid_argument("test state capacity must be whole pages");
         }
+        const auto specs = ops::dsa_paged_plane_specs();
         for (int p = 0; p < kPlanes; ++p) {
-            planes.emplace_back(static_cast<std::size_t>(kLead[p]) * kPageTokens * pages);
+            planes.emplace_back(static_cast<std::size_t>(kLead[p]) * kPageTokens * pages,
+                                specs.at(static_cast<std::size_t>(p)).placement);
             planes.back().fill(kSentinel);
         }
         std::vector<std::int32_t> order(static_cast<std::size_t>(pages));
@@ -236,18 +341,13 @@ struct State {
         auto plane = [&](int p) {
             return Tensor(planes[p].data(), DType::U8, {kLead[p], kPageTokens, pages});
         };
-        return {plane(0),
-                plane(1),
-                plane(2),
-                plane(3),
-                plane(4),
-                plane(5),
+        return {plane(0), plane(1), plane(2), plane(3),
                 Tensor(device_table.p, DType::I32, {logical_pages, lanes})};
     }
 
     // Guards, and every byte of the spare pages (which no lane maps) is still the sentinel.
     int verify_guards(const std::string& label) const {
-        int failures = 0;
+        int failures = cache.verify_guards(label);
         for (const auto& plane : planes) {
             failures += plane.verify_guards(label + " state");
             const auto bytes           = from_device<std::uint8_t>(plane.data(), plane.bytes());
@@ -269,7 +369,8 @@ struct State {
     int lanes;
     int logical_pages;
     int pages;
-    std::vector<GuardedDeviceBuffer> planes;
+    std::vector<StatePlane> planes;
+    RowCache cache;
     std::vector<std::int32_t> table; // [lanes][logical_pages]
     std::vector<std::int32_t> spare;
     DeviceBuffer device_table;
@@ -357,8 +458,10 @@ void oracle_append(const TokenInputs& in, int token, int slot, const KeyNorm& no
                 quantize_group(&in.kv[static_cast<std::size_t>(token) * kKvRows +
                                       static_cast<std::size_t>(plane) * kHeadDim +
                                       static_cast<std::size_t>(g) * kGroup]);
-            lane.store(plane, slot, group, g * kGroup);
-            lane.planes[2 + plane][static_cast<std::size_t>(slot) * kGroups + g] = group.scale;
+            lane.store(0, slot, group, plane * kHeadDim + g * kGroup);
+            lane.planes[1][(static_cast<std::size_t>(slot) * 2 + static_cast<std::size_t>(plane)) *
+                               kGroups +
+                           static_cast<std::size_t>(g)] = group.scale;
         }
     }
     std::vector<int> ambiguous;
@@ -367,8 +470,8 @@ void oracle_append(const TokenInputs& in, int token, int slot, const KeyNorm& no
         oracle_key_norm(&in.index_key[static_cast<std::size_t>(token) * kIndexDim], norm.weight,
                         norm.bias, ambiguous, alternate);
     const GroupCodes group = quantize_group(normalized.data());
-    lane.store(4, slot, group, 0);
-    lane.planes[5][static_cast<std::size_t>(slot)] = group.scale;
+    lane.store(2, slot, group, 0);
+    lane.planes[3][static_cast<std::size_t>(slot)] = group.scale;
     auto& alternates = lane.index_alternates[static_cast<std::size_t>(slot)];
     alternates.clear();
     // Every combination of the ambiguous features' two roundings (at most a few per row).
@@ -395,9 +498,10 @@ void append_rows(State& state, const TokenInputs& in, const std::vector<std::int
     const Tensor key(dkey.data(), DType::BF16, {kIndexDim, width, rows});
     const Tensor slots_t(dslots.data(), DType::I32, {width, rows});
     const Tensor lanes_t(dlanes.data(), DType::I32, {rows});
-    auto view = state.view();
+    auto view  = state.view();
+    auto cache = state.cache.view();
     ops::dsa_state_append(kv, key, norm.weight_tensor(), norm.bias_tensor(), slots_t, lanes_t, view,
-                          nullptr);
+                          cache, nullptr);
     cuda_synchronize();
 }
 
@@ -405,18 +509,18 @@ void append_rows(State& state, const TokenInputs& in, const std::vector<std::int
 // ambiguous-rounding alternates.
 int verify_lane(const std::string& label, const State& state, int lane, LaneContents expected) {
     int failures = 0;
-    static const std::array<const char*, State::kPlanes> kNames{
-        "k codes", "v codes", "k scales", "v scales", "index codes", "index scales"};
+    static const std::array<const char*, State::kPlanes> kNames{"kv codes", "kv scales",
+                                                                "index codes", "index scales"};
     std::array<std::vector<std::uint8_t>, State::kPlanes> actual;
     for (int p = 0; p < State::kPlanes; ++p) { actual[p] = state.logical(p, lane); }
     int alternates_taken = 0;
     for (int slot = 0; slot < state.capacity; ++slot) {
         const auto& options = expected.index_alternates[static_cast<std::size_t>(slot)];
-        const auto* codes   = &actual[4][static_cast<std::size_t>(slot) * kIndexDim];
-        const auto scale    = actual[5][static_cast<std::size_t>(slot)];
+        const auto* codes   = &actual[2][static_cast<std::size_t>(slot) * kIndexDim];
+        const auto scale    = actual[3][static_cast<std::size_t>(slot)];
         if (std::equal(codes, codes + kIndexDim,
-                       &expected.planes[4][static_cast<std::size_t>(slot) * kIndexDim]) &&
-            scale == expected.planes[5][static_cast<std::size_t>(slot)]) {
+                       &expected.planes[2][static_cast<std::size_t>(slot) * kIndexDim]) &&
+            scale == expected.planes[3][static_cast<std::size_t>(slot)]) {
             continue;
         }
         for (const GroupCodes& option : options) {
@@ -424,9 +528,9 @@ int verify_lane(const std::string& label, const State& state, int lane, LaneCont
                 scale == option.scale) {
                 // Adopt the alternate so the exact plane comparison below passes.
                 std::copy(codes, codes + kIndexDim,
-                          expected.planes[4].begin() +
+                          expected.planes[2].begin() +
                               static_cast<std::ptrdiff_t>(slot) * kIndexDim);
-                expected.planes[5][static_cast<std::size_t>(slot)] = scale;
+                expected.planes[3][static_cast<std::size_t>(slot)] = scale;
                 ++alternates_taken;
                 break;
             }
@@ -636,8 +740,8 @@ std::vector<double> oracle_scores(const QueryInputs& in, int t, int slot,
 
 // The lane's stored index keys decoded exactly, [C][128].
 std::vector<float> decoded_index_keys(const State& state, int lane) {
-    const auto codes  = state.logical(4, lane);
-    const auto scales = state.logical(5, lane);
+    const auto codes  = state.logical(2, lane);
+    const auto scales = state.logical(3, lane);
     std::vector<float> keys(codes.size());
     for (std::size_t i = 0; i < keys.size(); ++i) {
         keys[i] = static_cast<float>(decode(codes[i], scales[i / kIndexDim]));
@@ -781,16 +885,21 @@ struct AttentionCase {
     float query_scale = 1.0F;
 };
 
+// The form of the rows attention reads: every row of both lanes behind a random slot-to-row map,
+// or a window over lane 0, which serves every query row whatever its lane.
+enum class RowForm : std::uint8_t { Mapped, Window };
+
 // Two fully appended lanes of capacity 2560; row b reads lane b % 2 (row 2 of three, if present,
 // lane 5: outside the table, so zero output). Each query lists `count` distinct random slots in
-// random order.
-int attention_case(const AttentionCase& c) {
+// random order. Every 13th slot of a mapped lane has no row, and attention skips it.
+int attention_case(const AttentionCase& c, RowForm form = RowForm::Mapped) {
     constexpr int kCapacity = 2560;
     const int queries       = static_cast<int>(c.count.size());
     const int width         = queries / c.rows;
     const std::string label = "dsa_selected_attention S=" + std::to_string(c.selected_slots) +
                               " W*B=" + std::to_string(queries) + " q x" +
-                              std::to_string(c.query_scale);
+                              std::to_string(c.query_scale) +
+                              (form == RowForm::Window ? " window" : "");
     const KeyNorm norm(c.seed);
     State state(kCapacity, 2, c.seed + 1);
     for (int lane = 0; lane < 2; ++lane) {
@@ -817,18 +926,46 @@ int attention_case(const AttentionCase& c) {
     round_to_bf16(q);
 
     // Oracle over the lanes' stored rows, decoded exactly.
-    std::array<std::array<std::vector<std::uint8_t>, 4>, 2> stored;
+    std::array<std::array<std::vector<std::uint8_t>, 2>, 2> stored;
     for (int lane = 0; lane < 2; ++lane) {
-        for (int p = 0; p < 4; ++p) { stored[lane][p] = state.logical(p, lane); }
+        for (int p = 0; p < 2; ++p) { stored[lane][p] = state.logical(p, lane); }
     }
-    auto value = [&](int lane, int plane, int slot, int d) {
-        return decode(
-            stored[lane][plane][static_cast<std::size_t>(slot) * kHeadDim + d],
-            stored[lane][2 + plane][static_cast<std::size_t>(slot) * kGroups + d / kGroup]);
+    const auto absent = [&](int slot) { return form == RowForm::Mapped && slot % 13 == 4; };
+    auto value        = [&](int lane, int plane, int slot, int d) {
+        if (absent(slot)) { return 0.0; }
+        // The slot's row holds the key's features, then the value's.
+        const std::size_t half =
+            static_cast<std::size_t>(slot) * 2 + static_cast<std::size_t>(plane);
+        return decode(stored[lane][0][half * kHeadDim + static_cast<std::size_t>(d)],
+                      stored[lane][1][half * kGroups + static_cast<std::size_t>(d / kGroup)]);
     };
+    // The device rows attention reads, [lanes][R][lead], and the map [lanes][C].
+    const int row_lanes = form == RowForm::Mapped ? 2 : 1;
+    std::vector<std::uint8_t> row_codes, row_scales;
+    std::vector<std::uint16_t> row_map;
+    for (int lane = 0; lane < row_lanes; ++lane) {
+        std::vector<int> slot_of(kCapacity);
+        std::iota(slot_of.begin(), slot_of.end(), 0);
+        if (form == RowForm::Mapped) { std::shuffle(slot_of.begin(), slot_of.end(), generator); }
+        std::vector<std::uint16_t> map(kCapacity, 0xFFFF);
+        for (int row = 0; row < kCapacity; ++row) {
+            const int slot = slot_of[static_cast<std::size_t>(row)];
+            if (!absent(slot)) {
+                map[static_cast<std::size_t>(slot)] = static_cast<std::uint16_t>(row);
+            }
+            const auto copy = [&](int plane, int lead, std::vector<std::uint8_t>& to) {
+                const auto from =
+                    stored[lane][plane].begin() + static_cast<std::ptrdiff_t>(slot) * lead;
+                to.insert(to.end(), from, from + lead);
+            };
+            copy(0, kKvRows, row_codes);
+            copy(1, 2 * kGroups, row_scales);
+        }
+        row_map.insert(row_map.end(), map.begin(), map.end());
+    }
     std::vector<double> expected(q.size(), 0.0);
     for (int t = 0; t < queries; ++t) {
-        const int lane  = lanes[static_cast<std::size_t>(t / width)];
+        const int lane  = form == RowForm::Window ? 0 : lanes[static_cast<std::size_t>(t / width)];
         const int count = c.count[static_cast<std::size_t>(t)];
         if (lane >= 2 || count <= 0 || count > c.selected_slots) { continue; }
         const std::int32_t* listed = &ids[static_cast<std::size_t>(t) * c.selected_slots];
@@ -841,9 +978,11 @@ int attention_case(const AttentionCase& c) {
                 for (int d = 0; d < kHeadDim; ++d) {
                     dot += query[d] * value(lane, 0, listed[j], d);
                 }
-                weight[static_cast<std::size_t>(j)] = dot / 16.0;
+                weight[static_cast<std::size_t>(j)] =
+                    absent(listed[j]) ? -std::numeric_limits<double>::infinity() : dot / 16.0;
                 maximum = std::max(maximum, weight[static_cast<std::size_t>(j)]);
             }
+            if (std::isinf(maximum)) { continue; } // no listed slot has a row: zero output
             double total = 0.0;
             for (auto& w : weight) {
                 w = std::exp(w - maximum);
@@ -861,6 +1000,12 @@ int attention_case(const AttentionCase& c) {
     }
 
     const Upload dq(encode_bf16(q)), dids(ids), dcount(c.count), dlanes(lanes);
+    const Upload dcodes(row_codes), dscales(row_scales), dmap(row_map);
+    const ops::DsaRows rows{
+        .codes  = Tensor(dcodes.data(), DType::U8, {kKvRows, kCapacity, row_lanes}),
+        .scales = Tensor(dscales.data(), DType::U8, {2 * kGroups, kCapacity, row_lanes}),
+        .map = form == RowForm::Mapped ? Tensor(dmap.data(), DType::U8, {2, kCapacity, row_lanes})
+                                       : Tensor()};
     GuardedDeviceBuffer out(q.size() * sizeof(std::uint16_t));
     out.fill(0x7f);
     const Tensor q_t(dq.data(), DType::BF16, {kHeadDim, kQueryHeads, width, c.rows});
@@ -870,12 +1015,163 @@ int attention_case(const AttentionCase& c) {
     Tensor out_t(out.data(), DType::BF16, {kHeadDim, kQueryHeads, width, c.rows});
     WorkspaceArena workspace(std::max<std::size_t>(
         ops::dsa_selected_attention_workspace_bytes(queries, c.selected_slots), 256));
-    ops::dsa_selected_attention(q_t, ids_t, count_t, lanes_t, state.view(), out_t, workspace,
-                                nullptr);
+    ops::dsa_selected_attention(q_t, ids_t, count_t, lanes_t, rows, out_t, workspace, nullptr);
     cuda_synchronize();
     int failures = verify_pointwise(label, from_device_bf16(out.data(), expected.size()), expected,
                                     attention_criterion());
     return failures + out.verify_guards(label + " out") + state.verify_guards(label);
+}
+
+// --- dsa_row_fetch -------------------------------------------------------------------------------
+
+// Rounds of W columns over two of three lanes (and one lane outside the table), each listing up to
+// S slots drawn from a window of 2 S slots that moves on by `drift` slots a round, so rounds share
+// slots and evict old rows. Every fourth round first rewrites some slots, cached ones included.
+// After each round the oracle checks, for every lane, that each listed slot has a row with the
+// state's exact bytes, that map and owners agree and no row serves two slots, that a slot cached
+// before the round and still cached kept its row, that a rewritten slot not listed since has none,
+// and that no evicted slot was used more recently than an unused one that stayed.
+struct RowFetchCase {
+    int slots_per_query;
+    int width;
+    int cached_rows;
+    int rounds;
+    int drift;
+    int capacity;
+    std::uint32_t seed;
+};
+
+int row_fetch_case(const RowFetchCase& test) {
+    const auto [slots_per_query, width, cached_rows, rounds, drift, capacity, seed] = test;
+    constexpr int kLanes                                                            = 3;
+    const std::string label = "dsa_row_fetch S=" + std::to_string(slots_per_query) +
+                              " W=" + std::to_string(width) + " R=" + std::to_string(cached_rows);
+    const KeyNorm norm(seed);
+    State state(capacity, kLanes, seed + 1, cached_rows);
+    for (int lane = 0; lane < kLanes; ++lane) {
+        fill_lane(state, lane, capacity, norm, seed + 10U * static_cast<std::uint32_t>(lane + 1));
+    }
+    std::mt19937 generator(seed + 2);
+    // Per lane and slot, the last round that listed it, and the lane's map after its last round.
+    std::vector<std::vector<int>> last_use(kLanes, std::vector<int>(capacity, -1));
+    std::vector<std::vector<std::uint16_t>> before;
+    before.reserve(kLanes);
+    for (int lane = 0; lane < kLanes; ++lane) { before.push_back(state.cache.lane_map(lane)); }
+    WorkspaceArena workspace(ops::dsa_row_fetch_workspace_bytes(slots_per_query, width, 3));
+    int failures      = 0;
+    int evictions     = 0;
+    const auto expect = [&](bool condition, int round, const char* what) {
+        if (condition || failures > 8) { return; }
+        std::cerr << label << " round " << round << ": " << what << '\n';
+        ++failures;
+    };
+    for (int round = 0; round < rounds; ++round) {
+        if (round % 4 == 3) {
+            std::vector<std::int32_t> rewritten(capacity);
+            std::iota(rewritten.begin(), rewritten.end(), 0);
+            std::shuffle(rewritten.begin(), rewritten.end(), generator);
+            rewritten.resize(300);
+            append_rows(state, make_tokens(300, seed + 100U + static_cast<std::uint32_t>(round)),
+                        rewritten, {round % kLanes}, norm);
+            const auto map = state.cache.lane_map(round % kLanes);
+            for (const int slot : rewritten) {
+                expect(map[static_cast<std::size_t>(slot)] == 0xFFFF, round,
+                       "a rewritten slot kept its cached row");
+                before[static_cast<std::size_t>(round % kLanes)][static_cast<std::size_t>(slot)] =
+                    0xFFFF;
+            }
+        }
+        const std::vector<std::int32_t> lanes{round % kLanes, 7, (round + 1) % kLanes};
+        const int window = std::min(capacity, 2 * slots_per_query);
+        std::vector<std::int32_t> ids;
+        std::vector<int> counts;
+        std::vector<std::vector<bool>> listed(kLanes, std::vector<bool>(capacity, false));
+        for (const int lane : lanes) {
+            for (int column = 0; column < width; ++column) {
+                std::vector<std::int32_t> order(static_cast<std::size_t>(window));
+                std::iota(order.begin(), order.end(), round * drift);
+                std::shuffle(order.begin(), order.end(), generator);
+                // Counts outside [0, S] list nothing.
+                const int kind = static_cast<int>(generator() % 8U);
+                const int count =
+                    kind == 0   ? -1
+                    : kind == 1 ? slots_per_query + 1
+                                : static_cast<int>(generator() %
+                                                   (static_cast<unsigned>(slots_per_query) + 1U));
+                counts.push_back(count);
+                for (int i = 0; i < slots_per_query; ++i) {
+                    const int slot = order[static_cast<std::size_t>(i)] % (capacity + 5);
+                    ids.push_back(slot);
+                    if (lane < kLanes && slot < capacity && count <= slots_per_query && i < count) {
+                        listed[static_cast<std::size_t>(lane)][static_cast<std::size_t>(slot)] =
+                            true;
+                    }
+                }
+            }
+        }
+        const Upload dids(ids), dcounts(counts), dlanes(lanes);
+        auto cache = state.cache.view();
+        ops::dsa_row_fetch(Tensor(dids.data(), DType::I32, {slots_per_query, width, 3}),
+                           Tensor(dcounts.data(), DType::I32, {width, 3}),
+                           Tensor(dlanes.data(), DType::I32, {3}), state.view(), cache, workspace,
+                           nullptr);
+        cuda_synchronize();
+        const auto cells = RowCache::cells(cached_rows, kLanes);
+        const auto codes =
+            from_device<std::uint8_t>(state.cache.codes.data(), cells * std::size_t{kKvRows});
+        const auto scales = from_device<std::uint8_t>(state.cache.scales.data(), cells * 4);
+        const auto owners = from_device<std::int32_t>(state.cache.owners.data(), cells);
+        for (int lane = 0; lane < kLanes; ++lane) {
+            const auto at          = static_cast<std::size_t>(lane);
+            const auto map         = state.cache.lane_map(lane);
+            const auto state_codes = state.logical(0, lane);
+            const auto state_scale = state.logical(1, lane);
+            const bool served      = lane == lanes[0] || lane == lanes[2];
+            std::vector<bool> taken(static_cast<std::size_t>(cached_rows), false);
+            int newest_evicted = -1;
+            int oldest_kept    = std::numeric_limits<int>::max();
+            for (int slot = 0; slot < capacity; ++slot) {
+                const auto s   = static_cast<std::size_t>(slot);
+                const int row  = map[s];
+                const bool was = before[at][s] != 0xFFFF;
+                expect(!listed[at][s] || row < cached_rows, round, "a listed slot has no row");
+                if (listed[at][s]) { last_use[at][s] = round; }
+                if (row == 0xFFFF) {
+                    if (was) {
+                        newest_evicted = std::max(newest_evicted, last_use[at][s]);
+                        ++evictions;
+                    }
+                    continue;
+                }
+                if (row >= cached_rows) {
+                    expect(false, round, "the map holds an invalid row");
+                    continue;
+                }
+                expect(!taken[static_cast<std::size_t>(row)], round, "a row serves two slots");
+                taken[static_cast<std::size_t>(row)] = true;
+                expect(was || listed[at][s], round, "an unlisted slot entered the cache");
+                expect(!was || before[at][s] == row, round, "a cached slot changed its row");
+                if (!listed[at][s]) { oldest_kept = std::min(oldest_kept, last_use[at][s]); }
+                const std::size_t physical =
+                    at * static_cast<std::size_t>(cached_rows) + static_cast<std::size_t>(row);
+                expect(owners[physical] == slot, round, "a row's owner differs from the map");
+                expect(
+                    std::equal(state_codes.begin() + static_cast<std::ptrdiff_t>(slot) * kKvRows,
+                               state_codes.begin() +
+                                   static_cast<std::ptrdiff_t>(slot + 1) * kKvRows,
+                               codes.begin() + static_cast<std::ptrdiff_t>(physical * kKvRows)) &&
+                        std::equal(state_scale.begin() + static_cast<std::ptrdiff_t>(slot) * 4,
+                                   state_scale.begin() + static_cast<std::ptrdiff_t>(slot + 1) * 4,
+                                   scales.begin() + static_cast<std::ptrdiff_t>(physical * 4)),
+                    round, "a cached row differs from the state");
+            }
+            expect(newest_evicted <= oldest_kept, round, "a recently used row was evicted first");
+            expect(served || map == before[at], round, "a lane outside the call changed");
+            before[at] = map;
+        }
+    }
+    expect(evictions > 0, rounds, "no round evicted a row");
+    return failures + state.verify_guards(label);
 }
 
 std::vector<int> random_counts(int queries, int lo, int hi, std::uint32_t seed) {
@@ -902,29 +1198,32 @@ int invalid_argument_cases() {
         [&] {
             const Tensor kv(buffer.data(), DType::BF16, {kHeadDim, 1, 1});
             const Tensor key(buffer.data(), DType::BF16, {kIndexDim, 1, 1});
-            auto view = state.view();
+            auto view  = state.view();
+            auto cache = state.cache.view();
             ops::dsa_state_append(kv, key, norm.weight_tensor(), norm.bias_tensor(), slots_t,
-                                  lanes_t, view, nullptr);
+                                  lanes_t, view, cache, nullptr);
         },
         "dsa_state_append accepted a 256-row kv");
     failures += expect_invalid_argument(
         [&] {
             const Tensor kv(buffer.data(), DType::BF16, {kKvRows, 1, 1});
             const Tensor key(state.planes[0].data(), DType::BF16, {kIndexDim, 1, 1});
-            auto view = state.view();
+            auto view  = state.view();
+            auto cache = state.cache.view();
             ops::dsa_state_append(kv, key, norm.weight_tensor(), norm.bias_tensor(), slots_t,
-                                  lanes_t, view, nullptr);
+                                  lanes_t, view, cache, nullptr);
         },
         "dsa_state_append accepted an input inside the state");
     failures += expect_invalid_argument(
         [&] {
-            auto view    = state.view();
-            view.v_codes = view.k_codes;
+            auto view      = state.view();
+            view.kv_scales = view.index_codes.slice(0, 0, 4);
             const Tensor kv(buffer.data(), DType::BF16, {kKvRows, 1, 1});
             const Tensor key(static_cast<std::uint8_t*>(buffer.data()) + 4096, DType::BF16,
                              {kIndexDim, 1, 1});
+            auto cache = state.cache.view();
             ops::dsa_state_append(kv, key, norm.weight_tensor(), norm.bias_tensor(), slots_t,
-                                  lanes_t, view, nullptr);
+                                  lanes_t, view, cache, nullptr);
         },
         "dsa_state_append accepted aliased state planes");
     failures += expect_invalid_argument(
@@ -946,8 +1245,8 @@ int invalid_argument_cases() {
             const Tensor ids(base + 16384, DType::I32, {kTopK + 1, 1, 1});
             const Tensor count(base + 65536, DType::I32, {1, 1});
             Tensor out(base + 131072, DType::BF16, {kHeadDim, kQueryHeads, 1, 1});
-            ops::dsa_selected_attention(q, ids, count, lanes_t, state.view(), out, workspace,
-                                        nullptr);
+            ops::dsa_selected_attention(q, ids, count, lanes_t, state.cache.view().rows, out,
+                                        workspace, nullptr);
         },
         "dsa_selected_attention accepted 2049 selected slots");
     failures += expect_invalid_argument(
@@ -956,11 +1255,20 @@ int invalid_argument_cases() {
             const Tensor q(base, DType::BF16, {kHeadDim, kQueryHeads, 1, 1});
             const Tensor ids(base + 16384, DType::I32, {kTopK, 1, 1});
             const Tensor count(base + 65536, DType::I32, {1, 1});
-            Tensor out(state.planes[0].data(), DType::BF16, {kHeadDim, kQueryHeads, 1, 1});
-            ops::dsa_selected_attention(q, ids, count, lanes_t, state.view(), out, workspace,
-                                        nullptr);
+            Tensor out(state.cache.codes.data(), DType::BF16, {kHeadDim, kQueryHeads, 1, 1});
+            ops::dsa_selected_attention(q, ids, count, lanes_t, state.cache.view().rows, out,
+                                        workspace, nullptr);
         },
-        "dsa_selected_attention accepted an output inside the state");
+        "dsa_selected_attention accepted an output inside the rows");
+    failures += expect_invalid_argument(
+        [&] {
+            auto* base = static_cast<std::uint8_t*>(buffer.data());
+            const Tensor ids(base, DType::I32, {65, 1, 1});
+            const Tensor count(base + 4096, DType::I32, {1, 1});
+            auto cache = state.cache.view();
+            ops::dsa_row_fetch(ids, count, lanes_t, state.view(), cache, workspace, nullptr);
+        },
+        "dsa_row_fetch accepted more slots than the cache holds");
     return failures;
 }
 
@@ -1011,6 +1319,11 @@ int run_full() {
         failures += attention_case({kTopK, counts, 2, 433U});
     }
     failures += attention_case({kTopK, random_counts(16, 1, kTopK, 439U), 2, 443U, 6.0F});
+    failures += attention_case({kTopK, {kTopK, 700, 1, 0}, 2, 449U}, RowForm::Window);
+    // A cache of exactly the slots a round can list, a roomier one, and the widest fetch.
+    failures += row_fetch_case({64, 2, 128, 40, 16, 2560, 601U});
+    failures += row_fetch_case({200, 1, 700, 40, 50, 2560, 607U});
+    failures += row_fetch_case({kTopK, 4, ops::kDsaMaximumFetch, 8, 2 * kTopK, 20480, 613U});
     failures += invalid_argument_cases();
     return failures;
 }
@@ -1023,6 +1336,8 @@ int run_sanitizer() {
     failures += select_case("sanitizer cluster", 9216, 9100, {9099, 8500}, {1}, 503U, 5);
     failures += attention_case({520, {520, 0, 33}, 1, 509U});
     failures += attention_case({64, random_counts(172, 0, 64, 511U), 2, 521U});
+    failures += attention_case({64, {64, 9}, 1, 523U}, RowForm::Window);
+    failures += row_fetch_case({64, 2, 128, 6, 128, 2560, 541U});
     return failures;
 }
 

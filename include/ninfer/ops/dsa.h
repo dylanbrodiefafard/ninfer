@@ -41,37 +41,83 @@ inline constexpr std::int32_t kDsaMaximumPages = std::int32_t{1} << 24;
  * tensor (lead fastest, then the token's slot within the page, then the page), written by
  * dsa_state_append:
  *
- *   k_codes, v_codes      U8 [256,64,P]: the token's key and value rows as E4M3FN codes;
- *   k_scales, v_scales    U8 [2,64,P]: the UE8M0 scale byte of each row's 128-value group g;
+ *   kv_codes              U8 [512,64,P]: the token's key row, then its value row, as E4M3FN codes;
+ *   kv_scales             U8 [4,64,P]: the UE8M0 scale bytes of the key row's two 128-value groups,
+ *                         then of the value row's;
  *   index_codes           U8 [128,64,P]: the token's normalized indexer key as E4M3FN codes;
  *   index_scales          U8 [1,64,P]: the indexer key's UE8M0 scale byte.
+ *
+ * kv_codes lives in pinned host memory mapped into the device's address space
+ * (PagedKVPlacement::PinnedHost); selection scans the index planes of the whole prefix, but a query
+ * reads at most kDsaTopK K|V rows, which attention takes from device memory (DsaRows). The Ops
+ * address every plane through its device-accessible pointer.
  *
  * A row's value is code times 2^(byte - 127) (the FP8 rule of dsa_state_append). block_tables is
  * contiguous I32 [L, rows]: lane (table row) r maps its logical page p, i.e. its logical slots
  * [64p, 64p+64), to physical page block_tables[p, r]. A lane's capacity is C = 64 L <=
  * kDsaMaximumCapacity. A physical page outside [0,P) is treated as unmapped: nothing is written to
- * it, selection scores its slots below every mapped slot, and attention skips them (the caller maps
- * every page holding a slot some query sees).
+ * it, selection scores its slots below every mapped slot, and dsa_row_fetch skips them (the caller
+ * maps every page holding a slot some query sees).
  *
  * The view owns no frontier: which slots hold committed tokens and which pages a lane maps are the
  * caller's state. Planes and the block tables are pairwise disjoint.
  */
 struct DsaPagedState {
-    Tensor k_codes;
-    Tensor v_codes;
-    Tensor k_scales;
-    Tensor v_scales;
+    Tensor kv_codes;
+    Tensor kv_scales;
     Tensor index_codes;
     Tensor index_scales;
     Tensor block_tables;
 };
 
 /**
- * The paged-pool plane specs of one DSA layer, in DsaPagedState order: k_codes, v_codes, k_scales,
- * v_scales, index_codes, index_scales. Building a PageMajor PagedKVPool from them (as the planes of
- * one layer, possibly among other layers' planes) yields planes the DSA Ops accept.
+ * The paged-pool plane specs of one DSA layer, in DsaPagedState order: kv_codes (PinnedHost),
+ * kv_scales, index_codes, index_scales (Device). Building a PageMajor PagedKVPool from them (as the
+ * planes of one layer, possibly among other layers' planes) yields planes the DSA Ops accept.
  */
 [[nodiscard]] std::vector<PagedKVPlaneSpec> dsa_paged_plane_specs();
+
+/**
+ * K|V rows in device memory, in the row layout of DsaPagedState, as dsa_selected_attention reads
+ * them:
+ *
+ *   codes   U8 [512,R,L], scales U8 [4,R,L]: R rows of each of L lanes;
+ *   map     U8 [2,C,L]: the little-endian U16 row of lane l's logical slot s, or a value of at
+ *           least kDsaMaximumCachedRows when no row holds it.
+ *
+ * A null map is a window over one lane: L = 1, R <= kDsaMaximumCapacity and row s holds logical
+ * slot s, whatever lane a call names.
+ */
+struct DsaRows {
+    Tensor codes;
+    Tensor scales;
+    Tensor map;
+};
+
+// The most selected-id slots, S*W, one row of a dsa_row_fetch may list.
+inline constexpr std::int32_t kDsaMaximumFetch = 4 * kDsaTopK;
+
+// The most rows of one lane a DsaRowCache can hold: the U16 row values below its two sentinels.
+inline constexpr std::int32_t kDsaMaximumCachedRows = 0xFFFE;
+
+/**
+ * A least-recently-used, fully associative device cache of one layer's K|V rows, R per lane.
+ *
+ *   rows     the cached rows and the map of each lane's slots to them;
+ *   owners   I32 [R,L]: the logical slot each row was last filled for, or -1;
+ *   stamps   I32 [R,L]: the lane's clock at the row's last use;
+ *   clocks   I32 [L]: the dsa_row_fetch calls that served the lane since its reset.
+ *
+ * Invariant: a slot the map assigns a row has that row's K|V equal to the state's.
+ * dsa_state_append drops the slots it writes, and whoever changes a lane's K|V rows by other means
+ * resets the lane (dsa_row_cache_reset), which is also how a lane starts.
+ */
+struct DsaRowCache {
+    DsaRows rows;
+    Tensor owners;
+    Tensor stamps;
+    Tensor clocks;
+};
 
 /*
  * Lane-batched calls. B rows of W columns each are packed column-major by row: column j of row b
@@ -114,13 +160,14 @@ struct DsaPagedState {
  *
  * The caller promises that the written (lane, slot) pairs are unique; a slot outside [0,C) or in an
  * unmapped page writes nothing. Every other slot is left unchanged and no frontier is advanced.
- * 1 <= W*B <= 65535; every tensor is contiguous and 16-byte aligned, and inputs and state are
- * pairwise disjoint. No workspace. Invalid arguments throw std::invalid_argument before any work is
- * queued. Asynchronous on stream and graph-capturable for fixed W, B and addresses.
+ * The written slots leave `cache`, whose geometry must match the state's. 1 <= W*B <= 65535; every
+ * tensor is contiguous and 16-byte aligned, and inputs and state are pairwise disjoint. No
+ * workspace. Invalid arguments throw std::invalid_argument before any work is queued. Asynchronous
+ * on stream and graph-capturable for fixed W, B and addresses.
  */
 void dsa_state_append(const Tensor& kv, const Tensor& index_key, const Tensor& key_norm_weight,
                       const Tensor& key_norm_bias, const Tensor& slots, const Tensor& lanes,
-                      DsaPagedState& state, cudaStream_t stream);
+                      DsaPagedState& state, DsaRowCache& cache, cudaStream_t stream);
 
 /**
  * Workspace bytes of dsa_index_select for `queries` = W*B packed query columns whose visible
@@ -175,6 +222,41 @@ void dsa_index_select(const Tensor& index_query, const Tensor& index_input,
                       Tensor& selected_count, WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
+ * Empties lane `lane` of the cache. Asynchronous on stream; throws std::invalid_argument for a lane
+ * outside the cache.
+ */
+void dsa_row_cache_reset(DsaRowCache& cache, std::int32_t lane, cudaStream_t stream);
+
+/**
+ * Workspace bytes of dsa_row_fetch for B rows of W query columns with S selected-id slots each.
+ */
+[[nodiscard]] std::size_t dsa_row_fetch_workspace_bytes(std::int32_t selected_slots,
+                                                        std::int32_t width, std::int32_t rows);
+
+/**
+ * Op: dsa_row_fetch
+ *
+ * Brings every K|V row that row b's W query columns select into lane lanes[b] of the cache, so that
+ * dsa_selected_attention can read them from cache.rows. selected_ids I32 [S,W,B] and
+ * selected_count I32 [W,B] are dsa_index_select's outputs, with its rule for invalid counts and
+ * lanes; the lanes of a call are distinct. On completion every listed slot inside [0,C) whose page
+ * is mapped has a cached row equal to the state's; the other listed slots are skipped.
+ *
+ * Exact: rows are copied bytewise from the state. Rows already cached are not read again. Each
+ * absent row replaces a row that no column of this call selects, least recently used first, which
+ * always suffices because the cache must hold R >= S*W rows per lane. Which of equally old rows is
+ * replaced is unspecified.
+ *
+ * workspace must hold dsa_row_fetch_workspace_bytes(S, W, B). 1 <= S <= kDsaTopK and
+ * S*W <= kDsaMaximumFetch. Every tensor is contiguous and 16-byte aligned; inputs, state and cache
+ * are pairwise disjoint. Invalid arguments throw std::invalid_argument before any work is queued.
+ * Asynchronous on stream and graph-capturable for fixed S, W, B and addresses.
+ */
+void dsa_row_fetch(const Tensor& selected_ids, const Tensor& selected_count, const Tensor& lanes,
+                   const DsaPagedState& state, DsaRowCache& cache, WorkspaceArena& workspace,
+                   cudaStream_t stream);
+
+/**
  * Workspace bytes of dsa_selected_attention for `queries` = W*B packed query columns and S
  * selected-id slots per query.
  */
@@ -185,7 +267,7 @@ void dsa_index_select(const Tensor& index_query, const Tensor& index_input,
  * Op: dsa_selected_attention
  *
  * For query column t (row b, lane r = lanes[b]) and query head h, with the selected logical slots
- * J = selected_ids[0 .. selected_count[t]-1, t] of lane r and K, V their stored rows decoded
+ * J = selected_ids[0 .. selected_count[t]-1, t] of lane r and K, V their rows in `kv_rows` decoded
  * exactly (code times 2^(byte - 127)):
  *
  *   logit[j]     = dot(q[:, h, t], K[:, j]) / 16                    (1/sqrt(256))
@@ -193,8 +275,9 @@ void dsa_index_select(const Tensor& index_query, const Tensor& index_input,
  *
  * q and out are BF16 [256,16,W,B]; selected_ids is I32 [S,W,B] with 1 <= S <= kDsaTopK,
  * selected_count I32 [W,B]. The caller promises that each listed prefix holds distinct slots; a
- * listed slot outside [0,C) or in an unmapped page is skipped rather than read. A count of zero, a
- * count outside [0,S], or a row whose lane is out of range produces an exact-zero output column.
+ * listed slot that kv_rows does not hold is skipped rather than read. A count of zero, a count
+ * outside [0,S], or a row whose lane a mapped kv_rows does not have produces an exact-zero output
+ * column.
  *
  * Implementation profile: the shared selected-attention kernel of qsa_selected_attention (logits
  * from BF16 tensor-core MMA over the K rows decoded to BF16, FP32 softmax, the value sum over V
@@ -204,14 +287,14 @@ void dsa_index_select(const Tensor& index_query, const Tensor& index_input,
  * below 2^-133, the smallest BF16 subnormal, which only codes under the clamped scale 2^-127 reach.
  *
  * workspace must hold dsa_selected_attention_workspace_bytes(W*B, S); its allocations are released
- * on return. 1 <= W*B <= 65535. Every tensor is contiguous and 16-byte aligned; inputs, state and
- * out are pairwise disjoint and state is not mutated. Invalid arguments throw std::invalid_argument
- * before any work is queued. Asynchronous on stream and graph-capturable for fixed W, B, S and
- * addresses.
+ * on return. 1 <= W*B <= 65535. Every tensor is contiguous and 16-byte aligned; inputs, kv_rows
+ * and out are pairwise disjoint and kv_rows is not mutated. Invalid arguments throw
+ * std::invalid_argument before any work is queued. Asynchronous on stream and graph-capturable for
+ * fixed W, B, S and addresses.
  */
 void dsa_selected_attention(const Tensor& q, const Tensor& selected_ids,
                             const Tensor& selected_count, const Tensor& lanes,
-                            const DsaPagedState& state, Tensor& out, WorkspaceArena& workspace,
+                            const DsaRows& kv_rows, Tensor& out, WorkspaceArena& workspace,
                             cudaStream_t stream);
 
 } // namespace ninfer::ops

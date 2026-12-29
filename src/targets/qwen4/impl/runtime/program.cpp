@@ -691,26 +691,6 @@ void validate_sampling(const LaneSampling& sampling) {
     }
 }
 
-// Throws std::runtime_error unless the host memory budget covers `pending_bytes` more of `what`
-// plus kHostMemoryHeadroomBytes.
-void check_host_headroom(std::string_view what, std::uint64_t pending_bytes) {
-    const HostMemoryBudget budget = host_memory_budget();
-    if (pending_bytes <= budget.bytes() &&
-        kHostMemoryHeadroomBytes <= budget.bytes() - pending_bytes) {
-        return;
-    }
-    constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
-    throw std::runtime_error(
-        std::string(what) + ": " + std::to_string(pending_bytes / kMiB) + " MiB more and " +
-        std::to_string(kHostMemoryHeadroomBytes / kMiB) + " MiB of headroom exceed the " +
-        std::to_string(budget.bytes() / kMiB) + " MiB of host memory available (MemAvailable " +
-        std::to_string(budget.mem_available_bytes / kMiB) + " MiB, cgroup headroom " +
-        (budget.cgroup_headroom_bytes
-             ? std::to_string(*budget.cgroup_headroom_bytes / kMiB) + " MiB"
-             : std::string("unlimited")) +
-        ")");
-}
-
 // The n-gram resident tier's scan (NgramTable::load_resident) on its own thread. start() checks,
 // on the calling thread, that the host budget covers the tier plus the pending_bytes of other
 // host regions the Program allocates while it runs, then starts the scan; finish() joins it,
@@ -725,7 +705,7 @@ public:
     ~NgramScan()                           = default;
 
     void start(NgramTable& table, std::uint64_t capacity_bytes, std::uint64_t pending_bytes) {
-        check_host_headroom(
+        require_host_memory(
             "the Flash-Next n-gram resident tier and the Program's later host regions",
             capacity_bytes + pending_bytes);
         thread_ = std::jthread([this, &table, capacity_bytes](const std::stop_token& stop) {
@@ -982,7 +962,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     }
     // Every Program host region exists now, and the caller's were registered before the Program:
     // what is left must still cover the headroom.
-    check_host_headroom("the Flash-Next Program's host regions", 0);
+    require_host_memory("the Flash-Next Program's host regions", 0);
 #if NINFER_QWEN4_LEAF_EXPERT_HELPER
     if (uses_online_draft_picker()) {
         picker_prior::seed_helper(adaptive_time_, adaptive_hops_,

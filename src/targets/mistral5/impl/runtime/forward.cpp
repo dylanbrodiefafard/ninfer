@@ -82,6 +82,7 @@ Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_to
           {ops::moe_experts_workspace_capacity_bytes(kMoe, max_sub_columns_,
                                                      ops::MoeActivationProfile::A16),
            ops::dsa_index_select_workspace_bytes(max_sub_columns_, state.lane_capacity()),
+           ops::dsa_row_fetch_workspace_bytes(Geometry::index_topk, kVerifyWidth, state.lanes()),
            ops::dsa_selected_attention_workspace_bytes(max_sub_columns_, Geometry::index_topk),
            // The widest-K MXFP8 projection, the dense FFN down, bounds every projection's A8
            // activation codes and scales.
@@ -348,8 +349,8 @@ void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass&
     project(a.gdp_normed, w.output, a.mixer_update, Queue::Main);
 }
 
-void Forward::attention_append(const AttentionWeights& w, ops::DsaPagedState& state,
-                               const Pass& pass, Activations& a) {
+void Forward::attention_append(const AttentionWeights& w, DsaLayer& dsa, const Pass& pass,
+                               Activations& a) {
     const IndexerWeights& indexer = w.indexer;
     project(a.x_mix, w.key_value, a.attention_kv, Queue::Main);
     // key_weights holds the indexer key rows, then the head-weight rows dsa_index_select applies.
@@ -361,7 +362,8 @@ void Forward::attention_append(const AttentionWeights& w, ops::DsaPagedState& st
     ops::dsa_state_append(
         Tensor(a.attention_kv.data, DType::BF16, {Geometry::attention_kv_rows, width, rows}),
         Tensor(a.index_key.data, DType::BF16, {ops::kDsaIndexHeadDim, width, rows}),
-        indexer.key_norm, indexer.key_norm_bias, pass.slots, pass.lanes, state, stream_);
+        indexer.key_norm, indexer.key_norm_bias, pass.slots, pass.lanes, dsa.state, dsa.cache,
+        stream_);
 }
 
 void Forward::attention_query(const AttentionWeights& w, const Pass& pass, Activations& a) {
@@ -380,8 +382,8 @@ void Forward::attention_query(const AttentionWeights& w, const Pass& pass, Activ
     record_side(queried_);
 }
 
-void Forward::attention_read(const AttentionWeights& w, const ops::DsaPagedState& state,
-                             const Pass& pass, Activations& a) {
+void Forward::attention_read(const AttentionWeights& w, DsaLayer& dsa, const Pass& pass,
+                             Activations& a) {
     const IndexerWeights& indexer = w.indexer;
     const std::int32_t width      = pass.width;
     const std::int32_t rows       = pass.rows;
@@ -396,8 +398,14 @@ void Forward::attention_read(const AttentionWeights& w, const ops::DsaPagedState
         ops::dsa_index_select(Tensor(a.index_query.data, DType::BF16,
                                      {ops::kDsaIndexHeadDim, ops::kDsaIndexHeads, width, rows}),
                               Tensor(a.x_mix.data, DType::BF16, {kH, width, rows}), head_rows,
-                              state, pass.slots, pass.lanes, pass.max_visible, selected_ids,
+                              dsa.state, pass.slots, pass.lanes, pass.max_visible, selected_ids,
                               selected_count, workspace_, stream_);
+    }
+    const bool windowed = pass.traffic == ExpertTraffic::Prefill;
+    if (!windowed) {
+        const WorkspaceArena::Scope scope = workspace_.scope();
+        ops::dsa_row_fetch(selected_ids, selected_count, pass.lanes, dsa.state, dsa.cache,
+                           workspace_, stream_);
     }
     Tensor heads(a.attention_out.data, DType::BF16,
                  {ops::kDsaHeadDim, ops::kDsaQueryHeads, width, rows});
@@ -405,7 +413,8 @@ void Forward::attention_read(const AttentionWeights& w, const ops::DsaPagedState
         const WorkspaceArena::Scope scope = workspace_.scope();
         ops::dsa_selected_attention(Tensor(a.attention_query.data, DType::BF16,
                                            {ops::kDsaHeadDim, ops::kDsaQueryHeads, width, rows}),
-                                    selected_ids, selected_count, pass.lanes, state, heads,
+                                    selected_ids, selected_count, pass.lanes,
+                                    windowed ? state_.row_window() : dsa.cache.rows, heads,
                                     workspace_, stream_);
     }
     project(a.attention_out, w.output, a.mixer_update, Queue::Main);
@@ -554,15 +563,23 @@ void Forward::run_blocks(std::span<SubChunk> subs, ExpertResidency& experts) {
             record_side(routed_);
         }
         // A sub-chunk's mixer reads the state its predecessors appended in this block.
-        const bool attention          = Geometry::is_attention(block);
-        ops::DsaPagedState* const dsa = attention ? &state_.dsa(attention_index++) : nullptr;
-        const std::int32_t gdp        = attention ? -1 : gdp_index++;
+        const bool attention   = Geometry::is_attention(block);
+        DsaLayer* const dsa    = attention ? &state_.dsa(attention_index++) : nullptr;
+        const std::int32_t gdp = attention ? -1 : gdp_index++;
+        if (attention && traffic == ExpertTraffic::Prefill) {
+            const Pass& chunk = subs.front().pass;
+            state_.stage_rows(*dsa, chunk.lane, 0, chunk.max_visible - chunk.width, stream_);
+        }
         for (SubChunk& sub : subs) {
             ops::wide_residual_read(sub.a.streams, w.mixer_read.logits, w.mixer_read.norm,
                                     sub.a.x_mix, stream_);
             if (attention) {
                 attention_query(w.attention, sub.pass, sub.a);
                 attention_append(w.attention, *dsa, sub.pass, sub.a);
+                if (traffic == ExpertTraffic::Prefill) {
+                    state_.stage_rows(*dsa, sub.pass.lane, sub.pass.max_visible - sub.pass.width,
+                                      sub.pass.width, stream_);
+                }
                 attention_read(w.attention, *dsa, sub.pass, sub.a);
             } else {
                 gdp_mixer(w.gdp, gdp, sub.pass, sub.a);

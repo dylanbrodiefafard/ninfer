@@ -41,9 +41,16 @@ struct MtpLaneState {
 // SSD tier.
 inline constexpr std::uint32_t kMtpEvidenceVersion = 0x4D540001U;
 
+// One DSA layer: its paged planes and the device cache of the K|V rows its rounds read.
+struct DsaLayer {
+    ops::DsaPagedState state;
+    ops::DsaRowCache cache;
+    std::size_t first_plane = 0; // the pool plane index of state.kv_codes
+};
+
 /**
- * The recurrent and attention state of `lanes` lanes, in one device allocation. Lane l owns slot l
- * of every per-lane component:
+ * The recurrent and attention state of `lanes` lanes: one device allocation, plus the pinned host
+ * allocation of the DSA pool's K|V codes. Lane l owns slot l of every per-lane component:
  *
  *   gdp          LinearAttentionStatePool of `lanes` slots: per GDP block (in block order) the
  *                BF16 [gdp_conv_channels,3,lanes] q|k|v convolution windows (oldest first) and the
@@ -52,7 +59,14 @@ inline constexpr std::uint32_t kMtpEvidenceVersion = 0x4D540001U;
  *                (ops::dsa_paged_plane_specs, block after block), so one physical page id addresses
  *                the same 64 slots of every block, and whose block-table matrix I32
  *                [lane_capacity / 64, lanes] maps lane l's logical pages in row l. Unmapped entries
- *                hold -1, which the DSA Ops treat as unmapped.
+ *                hold -1, which the DSA Ops treat as unmapped. The index planes and the scales are
+ *                device memory; the K|V codes are pinned host memory.
+ *   row caches   per DSA layer an ops::DsaRowCache of kCachedRows rows per lane: the device copies
+ *                a round's attention reads. Everything that replaces a lane's rows without
+ *                dsa_state_append (open, unpack_continuation, copy_prefix) resets its caches.
+ *   row window   an ops::DsaRows window of lane_capacity rows, shared by every layer: the device
+ *                copy of one lane's whole prefix in one layer, which a prefill chunk's attention
+ *                reads instead of the cache (stage_rows).
  *   lane_ids     I32 [4,lanes] holding lane l at element 4 l: the I32 [1] selector tensors of
  *                one-lane calls, each 16-byte aligned as the DSA Ops require.
  *   token_counts I32 [kVocabRows,lanes]: column l counts the tokens lane l sampled at positive
@@ -99,6 +113,9 @@ inline constexpr std::uint32_t kMtpEvidenceVersion = 0x4D540001U;
  */
 class State {
 public:
+    // K|V rows a lane's cache holds per DSA layer: every slot a widest round can select.
+    static constexpr std::int32_t kCachedRows = kVerifyWidth * ops::kDsaTopK;
+
     // Words of one lane's eligibility bitset column: kAllowedTokenWords rounded up to 256 bytes.
     static constexpr std::int32_t kAllowedTokenWordStride = (kAllowedTokenWords + 63) / 64 * 64;
 
@@ -205,12 +222,22 @@ public:
     [[nodiscard]] Tensor gdp_recurrent_pool(std::int32_t gdp_block) const;
     [[nodiscard]] Tensor gdp_convolution(std::int32_t gdp_block, std::int32_t lane) const;
     [[nodiscard]] Tensor gdp_recurrent(std::int32_t gdp_block, std::int32_t lane) const;
-    [[nodiscard]] ops::DsaPagedState& dsa(std::int32_t attention_block);
+    [[nodiscard]] DsaLayer& dsa(std::int32_t attention_block);
     // The MTP head's DSA planes and an open lane's pending MTP hidden column (BF16 [H,1]) and
     // drafting evidence; require the drafter and throw std::logic_error without it.
-    [[nodiscard]] ops::DsaPagedState& mtp_dsa();
+    [[nodiscard]] DsaLayer& mtp_dsa();
+
     [[nodiscard]] Tensor mtp_hidden(std::int32_t lane) const;
     [[nodiscard]] MtpLaneState& mtp_lane(std::int32_t lane);
+
+    // Copies `lane`'s K|V rows of slots [first, first + count) in `layer` into the row window. The
+    // window keeps the rows of one lane and layer at a time: a caller stages every slot its queries
+    // can select after the last write of those slots on `stream`. Throws std::invalid_argument for
+    // slots outside the lane's mapped pages.
+    void stage_rows(const DsaLayer& layer, std::int32_t lane, std::int32_t first,
+                    std::int32_t count, cudaStream_t stream);
+
+    [[nodiscard]] const ops::DsaRows& row_window() const noexcept { return row_window_; }
 
     // I32 [1] holding `lane`, 16-byte aligned.
     [[nodiscard]] Tensor lane_id(std::int32_t lane) const;
@@ -235,6 +262,9 @@ private:
     void require_mtp() const;
     // Zeroes lane slot `lane` of the sampling token counts on the stream.
     void reset_sampling_counts(std::int32_t lane, cudaStream_t stream) const;
+    // Empties lane slot `lane` of every layer's row cache on the stream.
+    void reset_row_caches(std::int32_t lane, cudaStream_t stream);
+    [[nodiscard]] std::span<DsaLayer> dsa_layers() noexcept;
 
     std::int32_t lanes_         = 0;
     std::int32_t lane_capacity_ = 0;
@@ -243,8 +273,9 @@ private:
     LinearAttentionStatePool gdp_;
     ops::GdpFoldRecords records_; // null planes without the drafter
     std::unique_ptr<PagedKVPool> pool_;
-    // The attention blocks' DSA planes, then the MTP head's when the drafter is enabled.
-    std::array<ops::DsaPagedState, Geometry::attention_blocks.size() + 1> dsa_{};
+    // The attention blocks' DSA layers, then the MTP head's when the drafter is enabled.
+    std::array<DsaLayer, Geometry::attention_blocks.size() + 1> dsa_{};
+    ops::DsaRows row_window_;
     Tensor lane_ids_;
     Tensor token_counts_;
     Tensor allowed_;

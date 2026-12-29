@@ -31,6 +31,7 @@ KvExtents::KvExtents(PagedKVPool& pool, cudaStream_t stream, cudaStream_t copy_s
     std::vector<std::size_t> records_per_plane(pool.plane_count());
     std::size_t per_extent = 0;
     for (std::size_t p = 0; p < pool.plane_count(); ++p) {
+        if (pool.plane_placement(p) != PagedKVPlacement::Device) { continue; }
         records_per_plane[p] = std::size_t{kExtentPages} * plane_page_bytes(pool.plane(p)) / record;
         per_extent += records_per_plane[p];
     }

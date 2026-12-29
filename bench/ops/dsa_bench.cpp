@@ -1,11 +1,14 @@
-// Public-Op benchmark for dsa_index_select and dsa_selected_attention at Mistral 5 Nano's DSA
-// geometry (16 query heads of width 256 over one FP8 KV head; a 4x128 FP8 lightning indexer with
-// per-token keys and a top-2048 selection). A paged state of B lanes of capacity C = context each,
-// its 64-token pages in a shuffled physical order, is filled through lane-batched dsa_state_append
-// calls; every lane's W queries occupy its last W slots [C-W, C), so every query sees a prefix of
-// at least C-W+1 tokens (decode W=1, MTP verification W=4, prefill chunks W=1024 and W=4096 at
-// B=1). Attention consumes the selection the select Op produced, so its gather locality is the real
-// one.
+// Public-Op benchmark for dsa_index_select, dsa_row_fetch and dsa_selected_attention at Mistral 5
+// Nano's DSA geometry (16 query heads of width 256 over one FP8 KV head; a 4x128 FP8 lightning
+// indexer with per-token keys and a top-2048 selection). A paged state of B lanes of capacity C =
+// context each, its 64-token pages in a shuffled physical order, is filled through lane-batched
+// dsa_state_append calls; every lane's W queries occupy its last W slots [C-W, C), so every query
+// sees a prefix of at least C-W+1 tokens (decode W=1, MTP verification W=4, prefill chunks W=1024
+// and W=4096 at B=1). Attention consumes the selection the select Op produced, so its gather
+// locality is the real one. As in the Program, the K|V codes are pinned host memory; widths up to 4
+// attend from the lanes' row caches and wider ones from a device window of the whole lane. The
+// fetch is timed from an empty cache, so it brings in every selected row: an upper bound of a
+// round's fetch.
 //
 // Each Op call is captured in a CUDA graph and timed cold: a 256 MiB L2 flush precedes every
 // replay. Bandwidth is the contract's compulsory bytes over the median time against the
@@ -14,7 +17,8 @@
 //              longest prefix of each lane when some query ranks, the head weights, each query's
 //              index query, indexer input and selected-id output;
 //   attention  the K and V code rows and scale bytes of every listed slot, per query (no dedupe
-//              across queries, so prefill figures are an upper bound of DRAM traffic), q and out.
+//              across queries, so prefill figures are an upper bound of DRAM traffic), q and out;
+//   fetch      the K|V row of every distinct selected slot of each lane, over the bus.
 // TFLOP/s counts the useful work: select 2*4*128 per ranked (query, visible token); attention
 // 4*256 per (query, query head, listed slot) for QK^T and PV.
 
@@ -33,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <set>
 #include <string_view>
 #include <vector>
 
@@ -48,6 +53,8 @@ constexpr std::int32_t kIndexHeads   = ops::kDsaIndexHeads;
 constexpr std::int32_t kInputDim     = ops::kDsaIndexInputDim;
 constexpr std::int32_t kTopK         = ops::kDsaTopK;
 constexpr std::int32_t kPageTokens   = ops::kDsaPageTokens;
+constexpr std::int32_t kCachedRows   = ops::kDsaMaximumFetch;
+constexpr std::int32_t kFetchWidth   = ops::kDsaMaximumFetch / ops::kDsaTopK;
 constexpr std::int32_t kAppendChunk  = 16384;
 constexpr std::size_t kFlushBytes    = std::size_t{256} << 20;
 constexpr double kDramRoofGBs        = 1674.5;
@@ -156,6 +163,15 @@ public:
         return values;
     }
 
+    // Bytes uniform in [low, high].
+    std::vector<std::uint8_t> bytes(std::size_t count, std::uint8_t low, std::uint8_t high) {
+        std::vector<std::uint8_t> values(count);
+        for (auto& value : values) {
+            value = static_cast<std::uint8_t>(low + next_index(std::size_t{high} - low + 1));
+        }
+        return values;
+    }
+
 private:
     std::uint64_t next() {
         state_ += 0x9E3779B97F4A7C15ULL;
@@ -184,15 +200,13 @@ DeviceBuffer upload(const std::vector<T>& values) {
 struct State {
     State(std::int32_t capacity_in, std::int32_t lanes_in, Generator& generator)
         : capacity(capacity_in), lanes(lanes_in), logical_pages(capacity_in / kPageTokens),
-          pages(lanes_in * logical_pages) {
+          pages(lanes_in * logical_pages),
+          kv_codes(std::size_t{2} * kHeadDim * kPageTokens * static_cast<std::size_t>(pages)) {
         const auto page_bytes = [&](std::int32_t lead) {
             return DeviceBuffer(static_cast<std::size_t>(lead) * kPageTokens *
                                 static_cast<std::size_t>(pages));
         };
-        k_codes      = page_bytes(kHeadDim);
-        v_codes      = page_bytes(kHeadDim);
-        k_scales     = page_bytes(kKvGroups);
-        v_scales     = page_bytes(kKvGroups);
+        kv_scales    = page_bytes(2 * kKvGroups);
         index_codes  = page_bytes(kIndexDim);
         index_scales = page_bytes(1);
         // Fisher-Yates shuffle of the physical pages with the deterministic generator.
@@ -202,7 +216,18 @@ struct State {
         for (std::size_t i = pages_c - 1; i > 0; --i) {
             std::swap(table[i], table[generator.next_index(i + 1)]);
         }
-        block_tables = upload(table);
+        block_tables     = upload(table);
+        const auto cells = [&](std::int32_t per_lane, std::size_t bytes) {
+            return DeviceBuffer(static_cast<std::size_t>(per_lane) *
+                                static_cast<std::size_t>(lanes) * bytes);
+        };
+        cached_codes  = cells(kCachedRows, std::size_t{2} * kHeadDim);
+        cached_scales = cells(kCachedRows, std::size_t{2} * kKvGroups);
+        cached_map    = cells(capacity, sizeof(std::uint16_t));
+        cached_owners = cells(kCachedRows, sizeof(std::int32_t));
+        cached_stamps = cells(kCachedRows, sizeof(std::int32_t));
+        cached_clocks = cells(1, sizeof(std::int32_t));
+        reset_cache(nullptr);
 
         // Checkpoint-like LayerNorm parameters; one chunk of K/V inputs is reused for every chunk,
         // while raw index keys differ per slot and lane.
@@ -221,6 +246,7 @@ struct State {
         const DeviceBuffer dlanes = upload(host_lanes);
         std::vector<std::int32_t> host_slots(lanes_c * chunk_c);
         ops::DsaPagedState state = view();
+        ops::DsaRowCache rows    = cache();
         for (std::int32_t begin = 0; begin < capacity; begin += chunk) {
             const std::int32_t width = std::min(chunk, capacity - begin);
             const auto width_c       = static_cast<std::size_t>(width);
@@ -238,29 +264,47 @@ struct State {
             const Tensor lanes_t(dlanes.p, DType::I32, {lanes});
             const Tensor weight_t(norm_weight.p, DType::BF16, {kIndexDim});
             const Tensor bias_t(norm_bias.p, DType::BF16, {kIndexDim});
-            ops::dsa_state_append(kv_t, keys_t, weight_t, bias_t, slots_t, lanes_t, state, nullptr);
+            ops::dsa_state_append(kv_t, keys_t, weight_t, bias_t, slots_t, lanes_t, state, rows,
+                                  nullptr);
         }
         CUDA_CHECK(cudaDeviceSynchronize());
+    }
+
+    [[nodiscard]] ops::DsaRowCache cache() const {
+        return {
+            .rows = {.codes = Tensor(cached_codes.p, DType::U8, {2 * kHeadDim, kCachedRows, lanes}),
+                     .scales =
+                         Tensor(cached_scales.p, DType::U8, {2 * kKvGroups, kCachedRows, lanes}),
+                     .map = Tensor(cached_map.p, DType::U8, {2, capacity, lanes})},
+            .owners = Tensor(cached_owners.p, DType::I32, {kCachedRows, lanes}),
+            .stamps = Tensor(cached_stamps.p, DType::I32, {kCachedRows, lanes}),
+            .clocks = Tensor(cached_clocks.p, DType::I32, {lanes})};
+    }
+
+    void reset_cache(cudaStream_t stream) const {
+        ops::DsaRowCache rows = cache();
+        for (std::int32_t lane = 0; lane < lanes; ++lane) {
+            ops::dsa_row_cache_reset(rows, lane, stream);
+        }
     }
 
     [[nodiscard]] ops::DsaPagedState view() const {
         const auto plane = [&](const DeviceBuffer& buffer, std::int32_t lead) {
             return Tensor(buffer.p, DType::U8, {lead, kPageTokens, pages});
         };
-        return {plane(k_codes, kHeadDim),
-                plane(v_codes, kHeadDim),
-                plane(k_scales, kKvGroups),
-                plane(v_scales, kKvGroups),
-                plane(index_codes, kIndexDim),
-                plane(index_scales, 1),
-                Tensor(block_tables.p, DType::I32, {logical_pages, lanes})};
+        return {Tensor(kv_codes.data(), DType::U8, {2 * kHeadDim, kPageTokens, pages}),
+                plane(kv_scales, 2 * kKvGroups), plane(index_codes, kIndexDim),
+                plane(index_scales, 1), Tensor(block_tables.p, DType::I32, {logical_pages, lanes})};
     }
 
     std::int32_t capacity;
     std::int32_t lanes;
     std::int32_t logical_pages;
     std::int32_t pages;
-    DeviceBuffer k_codes, v_codes, k_scales, v_scales, index_codes, index_scales, block_tables;
+    PinnedHostBuffer kv_codes;
+    DeviceBuffer kv_scales, index_codes, index_scales, block_tables;
+    DeviceBuffer cached_codes, cached_scales, cached_map, cached_owners, cached_stamps,
+        cached_clocks;
 };
 
 struct Measurement {
@@ -338,19 +382,38 @@ void run_case(const Options& options, const State& state, std::int32_t width,
     const Tensor q_t(dq.p, DType::BF16, {kHeadDim, kQueryHeads, width, rows});
     Tensor out_t(dout.p, DType::BF16, {kHeadDim, kQueryHeads, width, rows});
     const ops::DsaPagedState view = state.view();
+    ops::DsaRowCache cache        = state.cache();
+    // Wider batches attend from a window holding the lane's rows by slot.
+    const bool fetches = width <= kFetchWidth;
+    DeviceBuffer window_codes, window_scales;
+    ops::DsaRows attended = cache.rows;
+    if (!fetches) {
+        const auto context_c = static_cast<std::size_t>(context);
+        window_codes         = upload(generator.bytes(context_c * 2 * kHeadDim, 0x00, 0x5F));
+        window_scales        = upload(generator.bytes(context_c * 2 * kKvGroups, 110, 120));
+        attended = {.codes  = Tensor(window_codes.p, DType::U8, {2 * kHeadDim, context}),
+                    .scales = Tensor(window_scales.p, DType::U8, {2 * kKvGroups, context}),
+                    .map    = Tensor()};
+    }
 
     WorkspaceArena workspace(std::max<std::size_t>(
         {ops::dsa_index_select_workspace_bytes(queries, context),
-         ops::dsa_selected_attention_workspace_bytes(queries, kTopK), std::size_t{256}}));
+         ops::dsa_selected_attention_workspace_bytes(queries, kTopK),
+         fetches ? ops::dsa_row_fetch_workspace_bytes(kTopK, width, rows) : std::size_t{0},
+         std::size_t{256}}));
     const auto select = [&](cudaStream_t target) {
         ops::dsa_index_select(index_t, input_t, weight_t, view, slots_t, lanes_t, context,
                               selected_t, count_t, workspace, target);
     };
     const auto attention = [&](cudaStream_t target) {
-        ops::dsa_selected_attention(q_t, selected_t, count_t, lanes_t, view, out_t, workspace,
+        ops::dsa_selected_attention(q_t, selected_t, count_t, lanes_t, attended, out_t, workspace,
                                     target);
     };
+    const auto fetch = [&](cudaStream_t target) {
+        ops::dsa_row_fetch(selected_t, count_t, lanes_t, view, cache, workspace, target);
+    };
     select(stream);
+    if (fetches) { fetch(stream); }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     std::vector<std::int32_t> counts(queries_c);
     dcount.copy_to_host(counts.data(), queries_c * sizeof(std::int32_t));
@@ -374,6 +437,27 @@ void run_case(const Options& options, const State& state, std::int32_t width,
                   static_cast<double>(queries_c) *
                       (kIndexHeads * kIndexDim * 2.0 + kInputDim * 2.0 + 4.0 + kTopK * 4.0 + 4.0);
         print_row("select", state, width, m);
+    }
+    if (options.attention && fetches) {
+        bench::TimedGraph graph;
+        graph.capture(stream, [&](cudaStream_t target) {
+            state.reset_cache(target);
+            fetch(target);
+        });
+        Measurement m;
+        const int repeat = auto_repeat(options, graph, flush, stream);
+        m.timing         = bench::measure_cold_graph(graph, flush, stream, options.warmup, repeat);
+        std::vector<std::int32_t> ids(static_cast<std::size_t>(kTopK) * queries_c);
+        dselected.copy_to_host(ids.data(), ids.size() * sizeof(std::int32_t));
+        for (std::int32_t row = 0; row < rows; ++row) {
+            std::set<std::int32_t> distinct;
+            for (std::int32_t t = row * width; t < (row + 1) * width; ++t) {
+                const auto first = ids.begin() + static_cast<std::ptrdiff_t>(t) * kTopK;
+                distinct.insert(first, first + counts[static_cast<std::size_t>(t)]);
+            }
+            m.bytes += static_cast<double>(distinct.size()) * kKvRowBytes;
+        }
+        print_row("fetch", state, width, m);
     }
     if (options.attention) {
         bench::TimedGraph graph;

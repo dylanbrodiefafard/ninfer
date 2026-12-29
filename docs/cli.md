@@ -448,17 +448,21 @@ record that also has a host slot is overwritten; one that only VRAM holds must f
 the host, which slows the uploads decode waits for (56 GB/s alone, 32 GB/s beside such copies on
 Gen5 x16), so the choice counts that copy as one more use. Prefill reads host records in place. KV
 pages that no request reserves extend that cache:
-the pool lends whole extents of them (26,112 tokens; five records per sparse-attention layer, 40
-or, with the MTP head, 45 per extent) as copy slots that hold copies of host records, and takes an
+the pool lends whole extents of them (26,112 tokens; one record per sparse-attention layer, 8
+or, with the MTP head, 9 per extent) as copy slots that hold copies of host records, and takes an
 extent back, dropping its copies, before a request maps its pages. A routed host record then fills
-a free copy slot or replaces a record of either kind, so a large
-`--kv-capacity` costs decode speed only while requests occupy it. Copy slots are also what lets
+a free copy slot or replaces a record of either kind. Copy slots are also what lets
 most replacements skip the copy to the host. When requests fill the pool and few remain, an
 `--expert-ram-capacity` about 5,000 MiB above the default host pool takes over that role. Serve
 reports the startup split as
 `experts-resident=<bytes>+host-tail=<bytes>`, the CLI as `gpu routed experts`, including the bytes
 read from the artifact. Its KV pool holds the FP8 state of
-its eight sparse-attention blocks (about 5.2 KiB per token, `--kv-dtype fp8`); `--kv-capacity auto`
+its eight sparse-attention blocks and, with the drafter, its MTP head (`--kv-dtype fp8`): per token
+and layer, a 133-byte index in VRAM and a 512-byte key and value row in pinned host memory, about
+1.2 KiB and 4.5 KiB per token over nine layers. A round reads only the rows its queries select,
+through a VRAM cache of 4.2 MB per request slot and layer. The host rows are allocated at startup
+beside `--expert-ram-capacity` and `--kv-ram-capacity`: 3.5 GiB for a pool of 819,200 tokens.
+`--kv-capacity auto`
 reserves `--max-concurrency` × `--max-context` tokens, and an explicit pool must hold at least one
 request's context. A prompt is processed in `--prefill-chunk`-token steps (at most and by default 16,384), the
 unit between which other requests decode. A step wider than 4,096 tokens runs layer-major over

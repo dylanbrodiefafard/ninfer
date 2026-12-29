@@ -1,10 +1,12 @@
 #include "core/paged_kv_cache.h"
 
 #include "core/device.h"
+#include "core/host_copy.h"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -55,6 +57,7 @@ PagedKVPoolLayout plan_paged_kv_pool(LayoutBuilder& builder, const PagedKVPoolSp
     if (spec.planes.empty()) { throw std::invalid_argument("Paged KV pool must contain planes"); }
 
     PagedKVPoolLayout layout;
+    LayoutBuilder host_builder;
     layout.spec = spec;
     layout.planes.reserve(spec.planes.size());
     for (std::size_t index = 0; index < spec.planes.size(); ++index) {
@@ -65,13 +68,15 @@ PagedKVPoolLayout plan_paged_kv_pool(LayoutBuilder& builder, const PagedKVPoolSp
         const std::string label = "Paged KV plane " + std::to_string(index);
         PagedKVPlaneLayout planned;
         planned.spec = plane;
+        LayoutBuilder& target =
+            plane.placement == PagedKVPlacement::Device ? builder : host_builder;
         if (spec.plane_order == PagedKVPlaneOrder::PageMajor) {
-            planned.storage = builder.add_tensor(
+            planned.storage = target.add_tensor(
                 plane.dtype,
                 {plane.leading_extent, kPagedKVPageSize, plane.head_extent, physical_pages},
                 plane.alignment, label);
         } else {
-            planned.storage = builder.add_tensor(
+            planned.storage = target.add_tensor(
                 plane.dtype,
                 {plane.leading_extent, kPagedKVPageSize, physical_pages, plane.head_extent},
                 plane.alignment, label);
@@ -80,6 +85,7 @@ PagedKVPoolLayout plan_paged_kv_pool(LayoutBuilder& builder, const PagedKVPoolSp
     }
     layout.block_tables = builder.add_tensor(DType::I32, {logical_pages, spec.table_rows}, 256,
                                              "Paged KV block tables");
+    layout.host_bytes   = host_builder.finish(1, "Paged KV host planes");
     return layout;
 }
 
@@ -105,15 +111,22 @@ PagedKVPool::PagedKVPool(DeviceSpan backing, const PagedKVPoolLayout& layout)
         throw std::logic_error("Paged KV block-table layout is inconsistent");
     }
 
+    DeviceSpan host_span;
+    if (layout.host_bytes != 0) {
+        host_backing_.emplace(layout.host_bytes);
+        host_span = DeviceSpan{host_backing_->data(), host_backing_->size()};
+    }
     planes_.reserve(layout.planes.size());
     for (std::size_t index = 0; index < layout.planes.size(); ++index) {
         const PagedKVPlaneLayout& plane = layout.planes[index];
         if (plane.spec.dtype != spec_.planes[index].dtype ||
             plane.spec.leading_extent != spec_.planes[index].leading_extent ||
-            plane.spec.head_extent != spec_.planes[index].head_extent) {
+            plane.spec.head_extent != spec_.planes[index].head_extent ||
+            plane.spec.placement != spec_.planes[index].placement) {
             throw std::logic_error("Paged KV plane layout does not match its spec");
         }
-        planes_.push_back(plane.storage.bind(backing));
+        planes_.push_back(plane.storage.bind(
+            plane.spec.placement == PagedKVPlacement::Device ? backing : host_span));
     }
 
     free_page_ids_.reserve(spec_.page_group_count);
@@ -135,6 +148,10 @@ std::size_t PagedKVPool::plane_count() const noexcept { return planes_.size(); }
 PagedKVPlaneOrder PagedKVPool::plane_order() const noexcept { return spec_.plane_order; }
 
 const Tensor& PagedKVPool::plane(std::size_t index) const { return planes_.at(index); }
+
+PagedKVPlacement PagedKVPool::plane_placement(std::size_t index) const {
+    return spec_.planes.at(index).placement;
+}
 
 const Tensor& PagedKVPool::block_tables() const noexcept { return block_tables_; }
 
@@ -227,6 +244,7 @@ PagedKVAllocation PagedKVPool::reserve(std::uint32_t page_entitlement) {
 }
 
 void PagedKVPool::zero_pages(std::span<const std::int32_t> page_ids, cudaStream_t stream) {
+    if (host_backing_) { throw std::logic_error("Paged KV cannot zero pinned host planes"); }
     std::vector<std::int32_t> sorted(page_ids.begin(), page_ids.end());
     if (sorted.empty()) { return; }
     std::sort(sorted.begin(), sorted.end());
@@ -493,6 +511,47 @@ void resize_paged_kv_bundle(std::span<const PagedKVResize> changes) {
 
 namespace {
 
+// cudaMemcpyAsync and cudaMemcpy2DAsync for the page transfers. CUDA performs a copy between two
+// host addresses synchronously with the caller, so those run as host functions of the stream
+// instead.
+void copy_async(void* destination, const void* source, std::size_t bytes, cudaMemcpyKind kind,
+                cudaStream_t stream) {
+    if (kind == cudaMemcpyHostToHost) {
+        const HostCopy copy{.dst = destination, .src = source, .bytes = bytes};
+        enqueue_host_copies(std::span(&copy, 1), stream);
+        return;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(destination, source, bytes, kind, stream));
+}
+
+void copy_2d_async(void* destination, std::size_t destination_pitch, const void* source,
+                   std::size_t source_pitch, std::size_t width, std::size_t height,
+                   cudaMemcpyKind kind, cudaStream_t stream) {
+    if (kind == cudaMemcpyHostToHost) {
+        if (destination_pitch == width && source_pitch == width) {
+            copy_async(destination, source, width * height, kind, stream);
+            return;
+        }
+        for (std::size_t row = 0; row < height; ++row) {
+            copy_async(static_cast<std::byte*>(destination) + row * destination_pitch,
+                       static_cast<const std::byte*>(source) + row * source_pitch, width, kind,
+                       stream);
+        }
+        return;
+    }
+    CUDA_CHECK(cudaMemcpy2DAsync(destination, destination_pitch, source, source_pitch, width,
+                                 height, kind, stream));
+}
+
+// The copy kinds of a plane's pages into and out of a host image.
+cudaMemcpyKind capture_kind(PagedKVPlacement placement) {
+    return placement == PagedKVPlacement::Device ? cudaMemcpyDeviceToHost : cudaMemcpyHostToHost;
+}
+
+cudaMemcpyKind restore_kind(PagedKVPlacement placement) {
+    return placement == PagedKVPlacement::Device ? cudaMemcpyHostToDevice : cudaMemcpyHostToHost;
+}
+
 std::size_t plane_page_bytes(const Tensor& plane, PagedKVPlaneOrder order) {
     if (order == PagedKVPlaneOrder::PageMajor) {
         if (plane.nb[3] <= 0) {
@@ -508,20 +567,20 @@ std::size_t plane_page_bytes(const Tensor& plane, PagedKVPlaneOrder order) {
 
 void pack_page_major_pages(unsigned char* out, unsigned char* base, std::int64_t page_stride,
                            std::size_t bpp, std::span<const std::int32_t> pages,
-                           cudaStream_t stream) {
+                           cudaMemcpyKind kind, cudaStream_t stream) {
     std::size_t begin = 0;
     while (begin < pages.size()) {
         if (begin + 1 >= pages.size()) {
-            CUDA_CHECK(cudaMemcpyAsync(out + begin * bpp,
-                                       base + static_cast<std::int64_t>(pages[begin]) * page_stride,
-                                       bpp, cudaMemcpyDeviceToHost, stream));
+            copy_async(out + begin * bpp,
+                       base + static_cast<std::int64_t>(pages[begin]) * page_stride, bpp, kind,
+                       stream);
             break;
         }
         const std::int32_t delta = pages[begin + 1] - pages[begin];
         if (delta <= 0) {
-            CUDA_CHECK(cudaMemcpyAsync(out + begin * bpp,
-                                       base + static_cast<std::int64_t>(pages[begin]) * page_stride,
-                                       bpp, cudaMemcpyDeviceToHost, stream));
+            copy_async(out + begin * bpp,
+                       base + static_cast<std::int64_t>(pages[begin]) * page_stride, bpp, kind,
+                       stream);
             ++begin;
             continue;
         }
@@ -529,16 +588,15 @@ void pack_page_major_pages(unsigned char* out, unsigned char* base, std::int64_t
         while (end + 1 < pages.size() && pages[end + 1] - pages[end] == delta) { ++end; }
         const std::size_t count = end - begin + 1;
         if (delta == 1) {
-            CUDA_CHECK(cudaMemcpyAsync(out + begin * bpp,
-                                       base + static_cast<std::int64_t>(pages[begin]) * page_stride,
-                                       count * bpp, cudaMemcpyDeviceToHost, stream));
+            copy_async(out + begin * bpp,
+                       base + static_cast<std::int64_t>(pages[begin]) * page_stride, count * bpp,
+                       kind, stream);
         } else {
             const std::size_t pitch =
                 static_cast<std::size_t>(delta) * static_cast<std::size_t>(page_stride);
-            CUDA_CHECK(
-                cudaMemcpy2DAsync(out + begin * bpp, bpp,
-                                  base + static_cast<std::int64_t>(pages[begin]) * page_stride,
-                                  pitch, bpp, count, cudaMemcpyDeviceToHost, stream));
+            copy_2d_async(out + begin * bpp, bpp,
+                          base + static_cast<std::int64_t>(pages[begin]) * page_stride, pitch, bpp,
+                          count, kind, stream);
         }
         begin = end + 1;
     }
@@ -546,18 +604,18 @@ void pack_page_major_pages(unsigned char* out, unsigned char* base, std::int64_t
 
 void unpack_page_major_pages(unsigned char* base, std::int64_t page_stride, std::size_t bpp,
                              const unsigned char* in, std::span<const std::int32_t> pages,
-                             std::uint32_t dst_extent, cudaStream_t stream) {
+                             std::uint32_t dst_extent, cudaMemcpyKind kind, cudaStream_t stream) {
     std::size_t begin = 0;
     while (begin < dst_extent) {
         if (begin + 1 >= dst_extent) {
-            CUDA_CHECK(cudaMemcpyAsync(base + static_cast<std::int64_t>(pages[begin]) * page_stride,
-                                       in + begin * bpp, bpp, cudaMemcpyHostToDevice, stream));
+            copy_async(base + static_cast<std::int64_t>(pages[begin]) * page_stride,
+                       in + begin * bpp, bpp, kind, stream);
             break;
         }
         const std::int32_t delta = pages[begin + 1] - pages[begin];
         if (delta <= 0) {
-            CUDA_CHECK(cudaMemcpyAsync(base + static_cast<std::int64_t>(pages[begin]) * page_stride,
-                                       in + begin * bpp, bpp, cudaMemcpyHostToDevice, stream));
+            copy_async(base + static_cast<std::int64_t>(pages[begin]) * page_stride,
+                       in + begin * bpp, bpp, kind, stream);
             ++begin;
             continue;
         }
@@ -565,15 +623,13 @@ void unpack_page_major_pages(unsigned char* base, std::int64_t page_stride, std:
         while (end + 1 < dst_extent && pages[end + 1] - pages[end] == delta) { ++end; }
         const std::size_t count = end - begin + 1;
         if (delta == 1) {
-            CUDA_CHECK(cudaMemcpyAsync(base + static_cast<std::int64_t>(pages[begin]) * page_stride,
-                                       in + begin * bpp, count * bpp, cudaMemcpyHostToDevice,
-                                       stream));
+            copy_async(base + static_cast<std::int64_t>(pages[begin]) * page_stride,
+                       in + begin * bpp, count * bpp, kind, stream);
         } else {
             const std::size_t pitch =
                 static_cast<std::size_t>(delta) * static_cast<std::size_t>(page_stride);
-            CUDA_CHECK(cudaMemcpy2DAsync(
-                base + static_cast<std::int64_t>(pages[begin]) * page_stride, pitch,
-                in + begin * bpp, bpp, bpp, count, cudaMemcpyHostToDevice, stream));
+            copy_2d_async(base + static_cast<std::int64_t>(pages[begin]) * page_stride, pitch,
+                          in + begin * bpp, bpp, bpp, count, kind, stream);
         }
         begin = end + 1;
     }
@@ -623,18 +679,19 @@ void pack_paged_kv_allocation_to_host(const PagedKVAllocation& allocation, const
     const PagedKVPlaneOrder order             = pool.plane_order();
     auto* out                                 = static_cast<unsigned char*>(dst);
     for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
-        const Tensor& plane   = pool.plane(plane_index);
-        const std::size_t bpp = plane_page_bytes(plane, order);
-        auto* base            = static_cast<unsigned char*>(plane.data);
+        const Tensor& plane       = pool.plane(plane_index);
+        const std::size_t bpp     = plane_page_bytes(plane, order);
+        auto* base                = static_cast<unsigned char*>(plane.data);
+        const cudaMemcpyKind kind = capture_kind(pool.plane_placement(plane_index));
         if (order == PagedKVPlaneOrder::PageMajor) {
-            pack_page_major_pages(out, base, plane.nb[3], bpp, pages, stream);
+            pack_page_major_pages(out, base, plane.nb[3], bpp, pages, kind, stream);
         } else {
             for (std::size_t i = 0; i < pages.size(); ++i) {
-                CUDA_CHECK(cudaMemcpy2DAsync(
-                    out + i * bpp, static_cast<std::size_t>(plane.nb[2]),
-                    base + static_cast<std::int64_t>(pages[i]) * plane.nb[2],
-                    static_cast<std::size_t>(plane.nb[3]), static_cast<std::size_t>(plane.nb[2]),
-                    static_cast<std::size_t>(plane.ne[3]), cudaMemcpyDeviceToHost, stream));
+                copy_2d_async(out + i * bpp, static_cast<std::size_t>(plane.nb[2]),
+                              base + static_cast<std::int64_t>(pages[i]) * plane.nb[2],
+                              static_cast<std::size_t>(plane.nb[3]),
+                              static_cast<std::size_t>(plane.nb[2]),
+                              static_cast<std::size_t>(plane.ne[3]), kind, stream);
             }
         }
         out += pages.size() * bpp;
@@ -660,18 +717,19 @@ void unpack_paged_kv_allocation_from_host(PagedKVAllocation& allocation, const P
     const PagedKVPlaneOrder order             = pool.plane_order();
     const auto* in                            = static_cast<const unsigned char*>(src);
     for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
-        const Tensor& plane   = pool.plane(plane_index);
-        const std::size_t bpp = plane_page_bytes(plane, order);
-        auto* base            = static_cast<unsigned char*>(plane.data);
+        const Tensor& plane       = pool.plane(plane_index);
+        const std::size_t bpp     = plane_page_bytes(plane, order);
+        auto* base                = static_cast<unsigned char*>(plane.data);
+        const cudaMemcpyKind kind = restore_kind(pool.plane_placement(plane_index));
         if (order == PagedKVPlaneOrder::PageMajor) {
-            unpack_page_major_pages(base, plane.nb[3], bpp, in, pages, dst_extent, stream);
+            unpack_page_major_pages(base, plane.nb[3], bpp, in, pages, dst_extent, kind, stream);
         } else {
             for (std::uint32_t i = 0; i < dst_extent; ++i) {
-                CUDA_CHECK(cudaMemcpy2DAsync(
+                copy_2d_async(
                     base + static_cast<std::int64_t>(pages[i]) * plane.nb[2],
                     static_cast<std::size_t>(plane.nb[3]), in + static_cast<std::size_t>(i) * bpp,
                     static_cast<std::size_t>(plane.nb[2]), static_cast<std::size_t>(plane.nb[2]),
-                    static_cast<std::size_t>(plane.ne[3]), cudaMemcpyHostToDevice, stream));
+                    static_cast<std::size_t>(plane.ne[3]), kind, stream);
             }
         }
         in += static_cast<std::size_t>(src_page_count) * bpp;
@@ -694,8 +752,11 @@ void copy_paged_kv_allocation(const PagedKVAllocation& source, PagedKVAllocation
     // Distinct allocations from one pool own disjoint pages. Coalesce paired physical runs
     // so a resident prefix usually transfers in one DMA per plane, including scale planes.
     for (std::size_t index = 0; index < pool.plane_count(); ++index) {
-        const Tensor& plane = pool.plane(index);
-        auto* bytes         = static_cast<unsigned char*>(plane.data);
+        const Tensor& plane       = pool.plane(index);
+        auto* bytes               = static_cast<unsigned char*>(plane.data);
+        const cudaMemcpyKind kind = pool.plane_placement(index) == PagedKVPlacement::Device
+                                        ? cudaMemcpyDeviceToDevice
+                                        : cudaMemcpyHostToHost;
         for (std::uint32_t first = 0; first < page_count;) {
             std::uint32_t end = first + 1;
             while (end < page_count && source_pages[end] == source_pages[end - 1] + 1 &&
@@ -704,22 +765,59 @@ void copy_paged_kv_allocation(const PagedKVAllocation& source, PagedKVAllocation
             }
             const auto count = static_cast<std::size_t>(end - first);
             if (pool.plane_order() == PagedKVPlaneOrder::PageMajor) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    bytes + static_cast<std::int64_t>(destination_pages[first]) * plane.nb[3],
-                    bytes + static_cast<std::int64_t>(source_pages[first]) * plane.nb[3],
-                    count * static_cast<std::size_t>(plane.nb[3]), cudaMemcpyDeviceToDevice,
-                    stream));
+                copy_async(bytes +
+                               static_cast<std::int64_t>(destination_pages[first]) * plane.nb[3],
+                           bytes + static_cast<std::int64_t>(source_pages[first]) * plane.nb[3],
+                           count * static_cast<std::size_t>(plane.nb[3]), kind, stream);
             } else {
-                CUDA_CHECK(cudaMemcpy2DAsync(
-                    bytes + static_cast<std::int64_t>(destination_pages[first]) * plane.nb[2],
-                    static_cast<std::size_t>(plane.nb[3]),
-                    bytes + static_cast<std::int64_t>(source_pages[first]) * plane.nb[2],
-                    static_cast<std::size_t>(plane.nb[3]),
-                    count * static_cast<std::size_t>(plane.nb[2]),
-                    static_cast<std::size_t>(plane.ne[3]), cudaMemcpyDeviceToDevice, stream));
+                copy_2d_async(bytes +
+                                  static_cast<std::int64_t>(destination_pages[first]) * plane.nb[2],
+                              static_cast<std::size_t>(plane.nb[3]),
+                              bytes + static_cast<std::int64_t>(source_pages[first]) * plane.nb[2],
+                              static_cast<std::size_t>(plane.nb[3]),
+                              count * static_cast<std::size_t>(plane.nb[2]),
+                              static_cast<std::size_t>(plane.ne[3]), kind, stream);
             }
             first = end;
         }
+    }
+}
+
+void copy_paged_kv_rows_to_device(const PagedKVAllocation& allocation, const PagedKVPool& pool,
+                                  std::size_t plane_index, std::uint32_t first_token,
+                                  std::uint32_t tokens, void* destination, cudaStream_t stream) {
+    if (tokens == 0) { return; }
+    const Tensor& plane = pool.plane(plane_index);
+    if (!allocation.belongs_to(pool) || pool.plane_order() != PagedKVPlaneOrder::PageMajor ||
+        plane.ne[2] != 1 || destination == nullptr) {
+        throw std::invalid_argument("Paged KV row copy requires mapped one-head PageMajor rows");
+    }
+    const std::uint64_t end = std::uint64_t{first_token} + tokens;
+    if (end > allocation.mapped_token_capacity()) {
+        throw std::invalid_argument("Paged KV row copy exceeds the mapped pages");
+    }
+    const std::span<const std::int32_t> pages = allocation.page_ids();
+    constexpr auto kPage                      = static_cast<std::uint64_t>(kPagedKVPageSize);
+    const auto row_bytes                      = static_cast<std::size_t>(plane.nb[1]);
+    const auto page_bytes                     = static_cast<std::size_t>(plane.nb[3]);
+    const auto* base                          = static_cast<const unsigned char*>(plane.data);
+    auto* out                                 = static_cast<unsigned char*>(destination);
+    const cudaMemcpyKind kind = pool.plane_placement(plane_index) == PagedKVPlacement::Device
+                                    ? cudaMemcpyDeviceToDevice
+                                    : cudaMemcpyHostToDevice;
+    for (std::uint64_t token = first_token; token < end;) {
+        const std::uint64_t page = token / kPage;
+        // Physically consecutive pages continue one run.
+        std::uint64_t last = page;
+        while ((last + 1) * kPage < end && pages[last + 1] == pages[last] + 1) { ++last; }
+        const std::uint64_t run_end = std::min(end, (last + 1) * kPage);
+        const std::size_t bytes     = static_cast<std::size_t>(run_end - token) * row_bytes;
+        copy_async(out,
+                   base + static_cast<std::size_t>(pages[page]) * page_bytes +
+                       static_cast<std::size_t>(token % kPage) * row_bytes,
+                   bytes, kind, stream);
+        out += bytes;
+        token = run_end;
     }
 }
 
@@ -743,18 +841,19 @@ void pack_paged_kv_logical_page_to_host(const PagedKVAllocation& allocation,
     const PagedKVPlaneOrder order = pool.plane_order();
     auto* out                     = static_cast<unsigned char*>(dst);
     for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
-        const Tensor& plane   = pool.plane(plane_index);
-        const std::size_t bpp = plane_page_bytes(plane, order);
-        auto* base            = static_cast<unsigned char*>(plane.data);
+        const Tensor& plane       = pool.plane(plane_index);
+        const std::size_t bpp     = plane_page_bytes(plane, order);
+        auto* base                = static_cast<unsigned char*>(plane.data);
+        const cudaMemcpyKind kind = capture_kind(pool.plane_placement(plane_index));
         if (order == PagedKVPlaneOrder::PageMajor) {
-            CUDA_CHECK(cudaMemcpyAsync(out, base + static_cast<std::int64_t>(page_id) * plane.nb[3],
-                                       bpp, cudaMemcpyDeviceToHost, stream));
+            copy_async(out, base + static_cast<std::int64_t>(page_id) * plane.nb[3], bpp, kind,
+                       stream);
         } else {
-            CUDA_CHECK(cudaMemcpy2DAsync(
-                out, static_cast<std::size_t>(plane.nb[2]),
-                base + static_cast<std::int64_t>(page_id) * plane.nb[2],
-                static_cast<std::size_t>(plane.nb[3]), static_cast<std::size_t>(plane.nb[2]),
-                static_cast<std::size_t>(plane.ne[3]), cudaMemcpyDeviceToHost, stream));
+            copy_2d_async(out, static_cast<std::size_t>(plane.nb[2]),
+                          base + static_cast<std::int64_t>(page_id) * plane.nb[2],
+                          static_cast<std::size_t>(plane.nb[3]),
+                          static_cast<std::size_t>(plane.nb[2]),
+                          static_cast<std::size_t>(plane.ne[3]), kind, stream);
         }
         out += bpp;
     }
@@ -776,18 +875,19 @@ void unpack_paged_kv_logical_page_from_host(PagedKVAllocation& allocation, const
     const PagedKVPlaneOrder order = pool.plane_order();
     const auto* in                = static_cast<const unsigned char*>(src);
     for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
-        const Tensor& plane   = pool.plane(plane_index);
-        const std::size_t bpp = plane_page_bytes(plane, order);
-        auto* base            = static_cast<unsigned char*>(plane.data);
+        const Tensor& plane       = pool.plane(plane_index);
+        const std::size_t bpp     = plane_page_bytes(plane, order);
+        auto* base                = static_cast<unsigned char*>(plane.data);
+        const cudaMemcpyKind kind = restore_kind(pool.plane_placement(plane_index));
         if (order == PagedKVPlaneOrder::PageMajor) {
-            CUDA_CHECK(cudaMemcpyAsync(base + static_cast<std::int64_t>(page_id) * plane.nb[3], in,
-                                       bpp, cudaMemcpyHostToDevice, stream));
+            copy_async(base + static_cast<std::int64_t>(page_id) * plane.nb[3], in, bpp, kind,
+                       stream);
         } else {
-            CUDA_CHECK(cudaMemcpy2DAsync(
-                base + static_cast<std::int64_t>(page_id) * plane.nb[2],
-                static_cast<std::size_t>(plane.nb[3]), in, static_cast<std::size_t>(plane.nb[2]),
-                static_cast<std::size_t>(plane.nb[2]), static_cast<std::size_t>(plane.ne[3]),
-                cudaMemcpyHostToDevice, stream));
+            copy_2d_async(base + static_cast<std::int64_t>(page_id) * plane.nb[2],
+                          static_cast<std::size_t>(plane.nb[3]), in,
+                          static_cast<std::size_t>(plane.nb[2]),
+                          static_cast<std::size_t>(plane.nb[2]),
+                          static_cast<std::size_t>(plane.ne[3]), kind, stream);
         }
         in += bpp;
     }

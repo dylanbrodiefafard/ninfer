@@ -26,7 +26,7 @@ namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
  * extents: extent x covers pages first_page() + [x E, (x + 1) E), with first_page() = P - X E.
  * Pages below the region are never lent, and make_room takes back the extent nearest them first;
  * the pool's allocator maps the lowest free pages, so whole extents at the top stay free longest.
- * Within extent x every plane p contributes floor(E * page_bytes(p) / R) records of
+ * Within extent x every device plane p contributes floor(E * page_bytes(p) / R) records of
  * R = ExpertResidency::kRecordBytes at plane(p).data + (first page of x) * page_bytes(p) + k R,
  * plane after plane in pool order. These S records per extent are copy slots S x + j of the
  * residency, so slot_addresses() lists S X addresses, each 256-byte aligned (plane bases, page
@@ -52,10 +52,9 @@ namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
  */
 class KvExtents {
 public:
-    // Pages of one extent: 26,112 tokens. A record is exactly 204 pages of a DSA code plane
-    // (16,384 B per page) and 408 pages of the index-code plane (8,192 B per page), so an extent
-    // holds two records in each code plane and one in the index-code plane: five per DSA layer,
-    // 98.2% of the layer's 17.0 MB. The scale planes (256 B per page) hold none.
+    // Pages of one extent: 26,112 tokens. A record is exactly 408 pages of a DSA layer's index-code
+    // plane (8,192 B per page), so an extent holds one record per DSA layer. The scale planes (at
+    // most 256 B per page) hold none, and the K|V codes are host memory.
     static constexpr std::uint32_t kExtentPages = 408;
 
     KvExtents(PagedKVPool& pool, cudaStream_t stream, cudaStream_t copy_stream);

@@ -421,7 +421,8 @@ included) keep their native MXFP4 records (46.2 GiB): the VRAM left after the we
 most used ones, the rest stay in pinned host memory (`--expert-ram-capacity`, all of them by
 default), and any the host pool cannot hold are read from the artifact. The
 KV pool holds the FP8 state of its sparse-attention blocks (`--kv-dtype fp8`, its only format
-and the default for it). The [artifact guide](docs/maintainer/mistral5-nano-artifact.md#7-conversion-and-validation)
+and the default for it): the attention index in VRAM, and the key and value rows in pinned host
+memory, of which each step fetches only the ones it selects. The [artifact guide](docs/maintainer/mistral5-nano-artifact.md#7-conversion-and-validation)
 converts the checkpoint without re-quantizing the experts.
 
 ```bash

@@ -109,4 +109,22 @@ HostMemoryBudget host_memory_budget() {
     throw std::runtime_error("available host RAM is missing from /proc/meminfo");
 }
 
+void require_host_memory(std::string_view what, std::uint64_t pending_bytes) {
+    const HostMemoryBudget budget = host_memory_budget();
+    if (pending_bytes <= budget.bytes() &&
+        kHostMemoryHeadroomBytes <= budget.bytes() - pending_bytes) {
+        return;
+    }
+    constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
+    throw std::runtime_error(
+        std::string(what) + ": " + std::to_string(pending_bytes / kMiB) + " MiB more and " +
+        std::to_string(kHostMemoryHeadroomBytes / kMiB) + " MiB of headroom exceed the " +
+        std::to_string(budget.bytes() / kMiB) + " MiB of host memory available (MemAvailable " +
+        std::to_string(budget.mem_available_bytes / kMiB) + " MiB, cgroup headroom " +
+        (budget.cgroup_headroom_bytes
+             ? std::to_string(*budget.cgroup_headroom_bytes / kMiB) + " MiB"
+             : std::string("unlimited")) +
+        ")");
+}
+
 } // namespace ninfer

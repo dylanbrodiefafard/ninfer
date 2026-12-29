@@ -23,6 +23,8 @@ using sparse_topk::SelectChunk;
 constexpr int kHeadDim       = kDsaHeadDim;
 constexpr int kKvGroup       = kDsaKvGroup;
 constexpr int kKvGroups      = kDsaKvGroups;
+constexpr int kKvRowBytes    = 2 * kHeadDim;  // key codes, then value codes
+constexpr int kKvRowScales   = 2 * kKvGroups; // key group scales, then value group scales
 constexpr int kIndexDim      = kDsaIndexHeadDim;
 constexpr int kIndexHeads    = kDsaIndexHeads;
 constexpr int kInputDim      = kDsaIndexInputDim;
@@ -78,6 +80,17 @@ __device__ __forceinline__ int token_row(int page, int slot) {
     return page * kPageTokens + slot % kPageTokens;
 }
 
+// --- row cache ---------------------------------------------------------------------------------
+
+// Map values that name no row (DsaRows::map); kRowClaimed exists only inside one dsa_row_fetch.
+constexpr std::uint16_t kRowAbsent  = 0xFFFFU;
+constexpr std::uint16_t kRowClaimed = 0xFFFEU;
+static_assert(kDsaMaximumCachedRows == kRowClaimed);
+
+__device__ __forceinline__ std::uint16_t* map_entry(const DsaRowPlanes& rows, int lane, int slot) {
+    return rows.map + static_cast<std::int64_t>(lane) * rows.capacity + slot;
+}
+
 // --- dsa_state_append --------------------------------------------------------------------------
 
 constexpr int kAppendWarps = 2 * kKvGroups + 1;
@@ -86,13 +99,13 @@ constexpr int kAppendWarps = 2 * kKvGroups + 1;
 // the capacity, or in an unmapped page. Warp w < 4 stores group w % 2 of the key row (w < 2) or the
 // value row, lane l owning values 4l..4l+3 of the group; warp 4 normalizes the raw indexer key
 // (lane l owning features 4l..4l+3: two-pass FP32 mean and variance by warp butterflies), rounds
-// it to BF16 and stores it as one group. Group maxima are butterflies; no shared memory or
-// barriers.
+// it to BF16 and stores it as one group, and its lane 0 drops the slot from the row cache. Group
+// maxima are butterflies; no shared memory or barriers.
 __global__ void __launch_bounds__(kAppendWarps* kWarpSize)
     append_kernel(const std::uint16_t* __restrict__ kv, const std::uint16_t* __restrict__ index_key,
                   const std::uint16_t* __restrict__ key_norm_weight,
                   const std::uint16_t* __restrict__ key_norm_bias, DsaColumns columns,
-                  DsaStatePlanes state) {
+                  DsaStatePlanes state, DsaRowPlanes cached) {
     const int token = static_cast<int>(blockIdx.x);
     const int warp  = static_cast<int>(threadIdx.x) / kWarpSize;
     const int lane  = static_cast<int>(threadIdx.x) % kWarpSize;
@@ -107,20 +120,18 @@ __global__ void __launch_bounds__(kAppendWarps* kWarpSize)
     if (warp < 2 * kKvGroups) {
         const bool value_row = warp >= kKvGroups;
         const int group      = warp % kKvGroups;
-        const int column     = group * kKvGroup + features;
-        unpack_bf16x4(
-            *reinterpret_cast<const uint2*>(kv + static_cast<std::int64_t>(token) * (2 * kHeadDim) +
-                                            (value_row ? kHeadDim : 0) + column),
-            x);
+        const int column     = (value_row ? kHeadDim : 0) + group * kKvGroup + features;
+        unpack_bf16x4(*reinterpret_cast<const uint2*>(
+                          kv + static_cast<std::int64_t>(token) * (2 * kHeadDim) + column),
+                      x);
         const float amax =
             warp_max(fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3]))));
-        const int exponent                        = ue8m0_group_exponent(amax);
-        std::uint8_t* codes                       = value_row ? state.v_codes : state.k_codes;
-        std::uint8_t* scales                      = value_row ? state.v_scales : state.k_scales;
-        *reinterpret_cast<std::uint32_t*>(codes + static_cast<std::int64_t>(row) * kHeadDim +
-                                          column) = encode_e4m3x4(x, exponent);
+        const int exponent = ue8m0_group_exponent(amax);
+        *reinterpret_cast<std::uint32_t*>(state.kv_codes +
+                                          static_cast<std::int64_t>(row) * kKvRowBytes + column) =
+            encode_e4m3x4(x, exponent);
         if (lane == 0) {
-            scales[static_cast<std::int64_t>(row) * kKvGroups + group] =
+            state.kv_scales[static_cast<std::int64_t>(row) * kKvRowScales + warp] =
                 static_cast<std::uint8_t>(exponent + kUe8m0Bias);
         }
         return;
@@ -149,7 +160,10 @@ __global__ void __launch_bounds__(kAppendWarps* kWarpSize)
     *reinterpret_cast<std::uint32_t*>(state.index_codes +
                                       static_cast<std::int64_t>(row) * kIndexDim + features) =
         encode_e4m3x4(x, exponent);
-    if (lane == 0) { state.index_scales[row] = static_cast<std::uint8_t>(exponent + kUe8m0Bias); }
+    if (lane == 0) {
+        state.index_scales[row]         = static_cast<std::uint8_t>(exponent + kUe8m0Bias);
+        *map_entry(cached, owner, slot) = kRowAbsent;
+    }
 }
 
 // --- dsa_index_select --------------------------------------------------------------------------
@@ -414,17 +428,150 @@ void launch_select(const float* scores, const DsaColumns& columns, const DsaStat
                                   selected_count));
 }
 
+// --- dsa_row_fetch -----------------------------------------------------------------------------
+
+constexpr int kPlanThreads = 512;
+// Ages (fetches since a row's last use) are binned here; the last bin holds every older row.
+constexpr int kAgeBins = 256;
+
+struct RowPlanShared {
+    int claimed[kDsaMaximumFetch]; // the absent slots, in claim order
+    int bins[kAgeBins];            // rows per age
+    int claims;
+    int older; // victims taken from ages above the threshold
+    int equal; // rows seen at the threshold age
+    int older_total;
+    int threshold;
+};
+
+// Grid (B), block 512: CTA b plans lane lanes[b]'s fetch. Phase 1 (threads share the row's S*W
+// listed ids): a cached slot's row is stamped with the lane's new clock, and one thread claims each
+// absent slot by CAS on its map entry. Phase 2 (threads share the lane's R rows): the ages of the
+// rows are binned, thread 0 finds the oldest age whose rows, with all older ones, cover the claims,
+// and every row above that age plus enough at it takes one claim: its former slot leaves the map
+// (unless that entry has moved on), the claimed slot enters it, and the move is listed for
+// copy_rows_kernel. A row used by this call has age 0 and is never taken: at most S*W <= R rows are
+// used or claimed, so the older rows always cover the claims. Barriers separate the phases; within
+// one, threads write distinct entries or the same value.
+__global__ void __launch_bounds__(kPlanThreads)
+    plan_rows_kernel(const std::int32_t* __restrict__ selected_ids,
+                     const std::int32_t* __restrict__ selected_count, int selected_slots,
+                     DsaColumns columns, DsaStatePlanes state, DsaRowCachePlanes cache,
+                     DsaRowMove* __restrict__ moves, std::int32_t* __restrict__ counts) {
+    __shared__ RowPlanShared shared;
+    const int thread     = static_cast<int>(threadIdx.x);
+    const int row        = static_cast<int>(blockIdx.x);
+    const int listed     = selected_slots * columns.width;
+    const int owner_lane = columns.lanes[row];
+    if (owner_lane < 0 || owner_lane >= state.table_rows) {
+        if (thread == 0) { counts[row] = 0; }
+        return;
+    }
+    const std::int64_t lane_rows = static_cast<std::int64_t>(owner_lane) * cache.rows.rows_per_lane;
+    std::int32_t* owners         = cache.owners + lane_rows;
+    std::int32_t* stamps         = cache.stamps + lane_rows;
+    const int clock              = cache.clocks[owner_lane] + 1;
+    if (thread < kAgeBins) { shared.bins[thread] = 0; }
+    if (thread == 0) { shared.claims = shared.older = shared.equal = 0; }
+    __syncthreads();
+
+    for (int i = thread; i < listed; i += kPlanThreads) {
+        const int column = row * columns.width + i / selected_slots;
+        const int count  = selected_count[column];
+        if (count > selected_slots || i % selected_slots >= count) { continue; }
+        const int slot =
+            lane_slot(state, owner_lane, selected_ids[static_cast<std::int64_t>(row) * listed + i]);
+        if (slot < 0 || slot_page(state, owner_lane, slot) < 0) { continue; }
+        std::uint16_t* entry = map_entry(cache.rows, owner_lane, slot);
+        const auto held = static_cast<std::uint16_t>(atomicCAS(entry, kRowAbsent, kRowClaimed));
+        if (held == kRowAbsent) {
+            shared.claimed[atomicAdd(&shared.claims, 1)] = slot;
+        } else if (held != kRowClaimed) {
+            stamps[held] = clock;
+        }
+    }
+    __syncthreads();
+
+    const int claims   = shared.claims;
+    const auto age_bin = [&](int r) { return min(clock - stamps[r], kAgeBins - 1); };
+    if (claims > 0) {
+        for (int r = thread; r < cache.rows.rows_per_lane; r += kPlanThreads) {
+            atomicAdd(&shared.bins[age_bin(r)], 1);
+        }
+        __syncthreads();
+        if (thread == 0) {
+            int threshold = kAgeBins - 1;
+            int above     = 0;
+            while (above + shared.bins[threshold] < claims) { above += shared.bins[threshold--]; }
+            shared.threshold   = threshold;
+            shared.older_total = above;
+        }
+        __syncthreads();
+        const int threshold   = shared.threshold;
+        const int older_total = shared.older_total;
+        for (int r = thread; r < cache.rows.rows_per_lane; r += kPlanThreads) {
+            const int age = age_bin(r);
+            if (age < threshold) { continue; }
+            const int index = age > threshold ? atomicAdd(&shared.older, 1)
+                                              : older_total + atomicAdd(&shared.equal, 1);
+            if (index >= claims) { continue; }
+            const int former = owners[r];
+            if (former >= 0) {
+                atomicCAS(map_entry(cache.rows, owner_lane, former), static_cast<std::uint16_t>(r),
+                          kRowAbsent);
+            }
+            const int slot                           = shared.claimed[index];
+            owners[r]                                = slot;
+            stamps[r]                                = clock;
+            *map_entry(cache.rows, owner_lane, slot) = static_cast<std::uint16_t>(r);
+            moves[static_cast<std::int64_t>(row) * listed + index] =
+                DsaRowMove{token_row(slot_page(state, owner_lane, slot), slot), r};
+        }
+    }
+    if (thread == 0) {
+        cache.clocks[owner_lane] = clock;
+        counts[row]              = claims;
+    }
+}
+
+constexpr int kCopyWarps = 8;
+static_assert(kKvRowBytes == 16 * kWarpSize && kKvRowScales == sizeof(std::uint32_t));
+
+// Grid (ceil(S*W / 8), B), block 256: warp w of CTA c copies move 8c + w of row b, if the plan
+// listed one, lane l moving code bytes [16l, 16l+16) and lane 0 the scale word. The codes are read
+// over the bus from the host plane. No shared memory or barriers.
+__global__ void __launch_bounds__(kCopyWarps* kWarpSize)
+    copy_rows_kernel(const DsaRowMove* __restrict__ moves, const std::int32_t* __restrict__ counts,
+                     int listed, const std::int32_t* __restrict__ lanes, DsaStatePlanes state,
+                     DsaRowPlanes rows) {
+    const int row  = static_cast<int>(blockIdx.y);
+    const int warp = static_cast<int>(threadIdx.x) / kWarpSize;
+    const int lane = static_cast<int>(threadIdx.x) % kWarpSize;
+    const int move = static_cast<int>(blockIdx.x) * kCopyWarps + warp;
+    if (move >= counts[row]) { return; }
+    const DsaRowMove m = moves[static_cast<std::int64_t>(row) * listed + move];
+    const std::int64_t destination =
+        static_cast<std::int64_t>(lanes[row]) * rows.rows_per_lane + m.destination;
+    reinterpret_cast<uint4*>(rows.codes + destination * kKvRowBytes)[lane] =
+        reinterpret_cast<const uint4*>(state.kv_codes +
+                                       static_cast<std::int64_t>(m.source) * kKvRowBytes)[lane];
+    if (lane == 0) {
+        reinterpret_cast<std::uint32_t*>(rows.scales)[destination] =
+            reinterpret_cast<const std::uint32_t*>(state.kv_scales)[m.source];
+    }
+}
+
 // --- dsa_selected_attention --------------------------------------------------------------------
 
 // The DSA KV layout for the shared selected-attention kernel (see
 // ops/kernel/sparse_selected_attention.cuh): one KV head of E4M3 codes with a UE8M0 byte per
-// 128-value group, physical row page * 64 + slot % 64. A decoded value enters the BF16 MMA as
+// 128-value group, in the rows of a DsaRows. A decoded value enters the BF16 MMA as
 // code times scale, exact unless it is below the smallest BF16 subnormal (ninfer/ops/dsa.h).
 struct DsaKvPolicy {
     static constexpr int kQueryHeads = kDsaQueryHeads;
     static constexpr int kKvHeads    = 1;
     using Columns                    = DsaColumns;
-    using Planes                     = DsaStatePlanes;
+    using Planes                     = DsaRowPlanes;
 
     // Eight code bytes of features [feature, feature+8) and their group's scale byte.
     struct ValueRun {
@@ -432,26 +579,28 @@ struct DsaKvPolicy {
         std::uint32_t scale;
     };
 
-    __device__ static int lane(const Columns& columns, const Planes& state, int token) {
-        return column_lane(columns, state, token);
+    // The rows' lane of packed column `token`: a window serves every column.
+    __device__ static int lane(const Columns& columns, const Planes& rows, int token) {
+        if (rows.map == nullptr) { return 0; }
+        const int lane = columns.lanes[token / columns.width];
+        return lane >= 0 && lane < rows.lanes ? lane : -1;
     }
 
-    __device__ static int capacity(const Planes& state) {
-        return kPageTokens * state.logical_pages;
-    }
+    __device__ static int capacity(const Planes& rows) { return rows.capacity; }
 
-    __device__ static int physical_row(const Planes& state, int lane, int /*kv_head*/, int slot) {
-        const int page = slot_page(state, lane, slot);
-        return page >= 0 ? token_row(page, slot) : -1;
+    __device__ static int physical_row(const Planes& rows, int lane, int /*kv_head*/, int slot) {
+        if (rows.map == nullptr) { return slot; }
+        const int row = *map_entry(rows, lane, slot);
+        return row < rows.rows_per_lane ? lane * rows.rows_per_lane + row : -1;
     }
 
     // Lane quarter c's features [64c, 64c+64) are code bytes [64c, 64c+64) of the key row, all in
     // scale group c / 2; k-step s takes features 64c+4s .. 64c+4s+3 (four bytes of one word).
-    __device__ static void load_key_fragments(const Planes& state, std::int64_t row, bool valid,
+    __device__ static void load_key_fragments(const Planes& rows, std::int64_t row, bool valid,
                                               int c,
                                               std::uint32_t (&b)[sparse_attention::kKeySteps][2]) {
-        const auto* codes = reinterpret_cast<const uint4*>(state.k_codes + row * kHeadDim + 64 * c);
-        const float scale = valid ? ue8m0_scale(state.k_scales[row * kKvGroups + c / 2]) : 0.0F;
+        const auto* codes = reinterpret_cast<const uint4*>(rows.codes + row * kKvRowBytes + 64 * c);
+        const float scale = valid ? ue8m0_scale(rows.scales[row * kKvRowScales + c / 2]) : 0.0F;
 #pragma unroll
         for (int m = 0; m < sparse_attention::kKeySteps / 4; ++m) {
             const uint4 words           = valid ? __ldg(codes + m) : make_uint4(0U, 0U, 0U, 0U);
@@ -467,12 +616,13 @@ struct DsaKvPolicy {
         }
     }
 
-    __device__ static ValueRun fetch_value_run(const Planes& state, std::int64_t row, bool valid,
+    __device__ static ValueRun fetch_value_run(const Planes& rows, std::int64_t row, bool valid,
                                                int feature) {
         ValueRun run{};
         if (!valid) { return run; }
-        run.codes = __ldg(reinterpret_cast<const uint2*>(state.v_codes + row * kHeadDim + feature));
-        run.scale = state.v_scales[row * kKvGroups + feature / kKvGroup];
+        run.codes = __ldg(
+            reinterpret_cast<const uint2*>(rows.codes + row * kKvRowBytes + kHeadDim + feature));
+        run.scale = rows.scales[row * kKvRowScales + kKvGroups + feature / kKvGroup];
         return run;
     }
 
@@ -491,9 +641,10 @@ struct DsaKvPolicy {
 void dsa_state_append_launch(const std::uint16_t* kv, const std::uint16_t* index_key,
                              const std::uint16_t* key_norm_weight,
                              const std::uint16_t* key_norm_bias, const DsaColumns& columns,
-                             const DsaStatePlanes& state, cudaStream_t stream) {
+                             const DsaStatePlanes& state, const DsaRowCachePlanes& cache,
+                             cudaStream_t stream) {
     append_kernel<<<columns.width * columns.rows, kAppendWarps * kWarpSize, 0, stream>>>(
-        kv, index_key, key_norm_weight, key_norm_bias, columns, state);
+        kv, index_key, key_norm_weight, key_norm_bias, columns, state, cache.rows);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -535,13 +686,28 @@ void dsa_index_select_launch(const std::uint16_t* index_query, const std::uint16
         });
 }
 
+void dsa_row_fetch_launch(const std::int32_t* selected_ids, const std::int32_t* selected_count,
+                          std::int32_t selected_slots, const DsaColumns& columns,
+                          const DsaStatePlanes& state, const DsaRowCachePlanes& cache,
+                          const DsaRowFetchWorkspace& workspace, cudaStream_t stream) {
+    const std::int32_t listed = selected_slots * columns.width;
+    plan_rows_kernel<<<columns.rows, kPlanThreads, 0, stream>>>(
+        selected_ids, selected_count, selected_slots, columns, state, cache, workspace.moves,
+        workspace.counts);
+    CUDA_CHECK(cudaGetLastError());
+    copy_rows_kernel<<<dim3((listed + kCopyWarps - 1) / kCopyWarps, columns.rows),
+                       kCopyWarps * kWarpSize, 0, stream>>>(
+        workspace.moves, workspace.counts, listed, columns.lanes, state, cache.rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void dsa_selected_attention_launch(const std::uint16_t* q, const std::int32_t* selected_ids,
                                    const std::int32_t* selected_count, const DsaColumns& columns,
-                                   const DsaStatePlanes& state, std::int32_t selected_slots,
+                                   const DsaRowPlanes& rows, std::int32_t selected_slots,
                                    std::uint16_t* out, const SparseAttentionWorkspace& workspace,
                                    cudaStream_t stream) {
     sparse_attention::launch_attention<DsaKvPolicy>(q, selected_ids, selected_count, columns,
-                                                    columns.width * columns.rows, state,
+                                                    columns.width * columns.rows, rows,
                                                     selected_slots, out, workspace, stream);
 }
 

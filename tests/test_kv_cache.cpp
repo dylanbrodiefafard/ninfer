@@ -1,3 +1,4 @@
+#include "core/arena.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 
@@ -124,6 +125,130 @@ int expect_zeroed_pages(ninfer::PagedKVPool& pool, ninfer::PagedKVPlaneOrder ord
     return 1;
 }
 
+// The bytes a device-accessible range holds once `stream` has drained.
+std::vector<unsigned char> bytes_at(const void* source, std::size_t bytes, cudaStream_t stream) {
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<unsigned char> out(bytes);
+    CUDA_CHECK(cudaMemcpy(out.data(), source, bytes, cudaMemcpyDefault));
+    return out;
+}
+
+// A pool with one pinned host plane between two device planes. Every transfer must treat the planes
+// alike: a scattered allocation is captured into a host image, restored into another allocation,
+// copied to a third, captured page by page, and gathered row by row into device memory.
+int host_plane_case(cudaStream_t stream) {
+    constexpr std::uint32_t kPages = 9;
+    int failures                   = 0;
+    const auto expect              = [&](bool condition, const char* what) {
+        if (condition) { return; }
+        ++failures;
+        std::cerr << "host plane: " << what << '\n';
+    };
+    const auto plan =
+        plan_paged_cache(kPages, kPages, 3,
+                         {{ninfer::DType::U8, 4, 1},
+                          {ninfer::DType::U8, 512, 1, 256, ninfer::PagedKVPlacement::PinnedHost},
+                          {ninfer::DType::U8, 128, 1}});
+    failures += expect_size(plan.layout.host_bytes, std::size_t{512} * 64 * kPages, "host bytes");
+    failures += expect_size(plan.layout.payload_bytes(), std::size_t{644} * 64 * kPages,
+                            "mixed payload bytes");
+    ninfer::DeviceArena arena(plan.bytes);
+    ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, plan.layout);
+    expect(pool.plane_placement(1) == ninfer::PagedKVPlacement::PinnedHost &&
+               pool.plane_placement(2) == ninfer::PagedKVPlacement::Device,
+           "placements differ from the specs");
+
+    // Each plane's bytes name their plane and position, so any misplaced copy shows.
+    for (std::size_t p = 0; p < pool.plane_count(); ++p) {
+        std::vector<unsigned char> pattern(pool.plane(p).bytes());
+        for (std::size_t i = 0; i < pattern.size(); ++i) {
+            pattern[i] = static_cast<unsigned char>((i * 31 + (i >> 8) * 7 + p * 101) & 0xFFU);
+        }
+        CUDA_CHECK(
+            cudaMemcpy(pool.plane(p).data, pattern.data(), pattern.size(), cudaMemcpyDefault));
+    }
+    // `source` maps pages 0, 2 and 3: a run and a hole.
+    auto first  = pool.reserve(1);
+    auto hole   = pool.reserve(1);
+    auto source = pool.reserve(3);
+    first.materialize_pages(1);
+    hole.materialize_pages(1);
+    first.release();
+    source.materialize_pages(3);
+    failures += expect_page_ids(source.page_ids(), {0, 2, 3}, "scattered source");
+
+    // The image's expected bytes: plane after plane, the pages in logical order.
+    const auto image_of = [&](const ninfer::PagedKVAllocation& allocation) {
+        std::vector<unsigned char> image;
+        for (std::size_t p = 0; p < pool.plane_count(); ++p) {
+            const auto page_bytes = static_cast<std::size_t>(pool.plane(p).nb[3]);
+            for (const std::int32_t page : allocation.page_ids()) {
+                const auto* base = static_cast<const unsigned char*>(pool.plane(p).data);
+                const auto part  = bytes_at(base + static_cast<std::size_t>(page) * page_bytes,
+                                            page_bytes, stream);
+                image.insert(image.end(), part.begin(), part.end());
+            }
+        }
+        return image;
+    };
+    const auto expected = image_of(source);
+    ninfer::PinnedHostBuffer image(ninfer::paged_kv_host_image_bytes(pool, 3));
+    failures += expect_size(image.size(), expected.size(), "mixed image bytes");
+    ninfer::pack_paged_kv_allocation_to_host(source, pool, image.data(), stream);
+    expect(bytes_at(image.data(), image.size(), stream) == expected, "the captured image differs");
+
+    auto restored = pool.reserve(3);
+    auto copied   = pool.reserve(2);
+    restored.materialize_pages(3);
+    copied.materialize_pages(2);
+    ninfer::unpack_paged_kv_allocation_from_host(restored, pool, image.data(), 3, 3, stream);
+    // Enqueued behind the restore, whose host copies it must observe.
+    ninfer::copy_paged_kv_allocation(restored, copied, pool, 2, stream);
+    expect(image_of(restored) == expected, "the restored pages differ");
+    const auto prefix  = image_of(copied);
+    std::size_t offset = 0;
+    for (std::size_t p = 0; p < pool.plane_count(); ++p) {
+        const auto page_bytes = static_cast<std::size_t>(pool.plane(p).nb[3]);
+        expect(std::equal(prefix.begin() + static_cast<std::ptrdiff_t>(2 * offset),
+                          prefix.begin() + static_cast<std::ptrdiff_t>(2 * (offset + page_bytes)),
+                          expected.begin() + static_cast<std::ptrdiff_t>(3 * offset)),
+               "the copied prefix differs");
+        offset += page_bytes;
+    }
+
+    ninfer::PinnedHostBuffer page(ninfer::paged_kv_logical_page_bytes(pool));
+    std::vector<unsigned char> page_expected(page.size());
+    ninfer::gather_logical_page_from_host_image(image.data(), pool, 3, 1, page_expected.data());
+    ninfer::pack_paged_kv_logical_page_to_host(source, pool, 1, page.data(), stream);
+    expect(bytes_at(page.data(), page.size(), stream) == page_expected,
+           "a captured logical page differs");
+
+    // Rows [40, 170) start and end inside pages and cross both the hole and the run.
+    constexpr std::uint32_t kFirst = 40;
+    constexpr std::uint32_t kRows  = 130;
+    std::size_t plane_offset       = 0;
+    for (std::size_t p = 0; p < pool.plane_count(); ++p) {
+        const auto row_bytes = static_cast<std::size_t>(pool.plane(p).nb[1]);
+        ninfer::DeviceBuffer rows(row_bytes * kRows);
+        ninfer::copy_paged_kv_rows_to_device(source, pool, p, kFirst, kRows, rows.p, stream);
+        const auto actual = bytes_at(rows.p, rows.bytes, stream);
+        expect(std::equal(actual.begin(), actual.end(),
+                          expected.begin() +
+                              static_cast<std::ptrdiff_t>(plane_offset + kFirst * row_bytes)),
+               "gathered rows differ");
+        plane_offset += static_cast<std::size_t>(pool.plane(p).nb[3]) * 3;
+    }
+    const auto rejects_unmapped_rows = [&] {
+        ninfer::DeviceBuffer rows(8);
+        try {
+            ninfer::copy_paged_kv_rows_to_device(source, pool, 0, 191, 2, rows.p, stream);
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    expect(rejects_unmapped_rows(), "a row copy past the mapped pages was accepted");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -176,6 +301,8 @@ int main() {
     failures += check_shape(head_major_pool.plane(0), {128, 64, 10, 8}, "head-major paged plane");
     failures += expect_zeroed_pages(head_major_pool, ninfer::PagedKVPlaneOrder::HeadMajor,
                                     selected_pages, ctx.stream, "head-major selective zero");
+
+    failures += host_plane_case(ctx.stream);
 
     auto allocation_a = paged_pool.reserve(3);
     auto allocation_b = paged_pool.reserve(3);

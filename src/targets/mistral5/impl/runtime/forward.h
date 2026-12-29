@@ -394,14 +394,15 @@ private:
     // Orders the main stream after the side work that `done` was last recorded after.
     void wait_side(const CudaEvent& done);
     void gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass& pass, Activations& a);
-    // A sparse-MQA mixer over `state` reading a.x_mix: attention_query forks the queries onto the
+    // A sparse-MQA mixer over `dsa` reading a.x_mix: attention_query forks the queries onto the
     // side stream, attention_append writes the pass's key, value and indexer-key rows at its
     // slots, and attention_read waits for the queries, selects and attends, leaving the output
-    // projection in a.mixer_update.
-    void attention_append(const AttentionWeights& w, ops::DsaPagedState& state, const Pass& pass,
+    // projection in a.mixer_update. A round reads the selected rows from the layer's row cache,
+    // which it fills first; a prefill chunk reads them from the State's row window, where
+    // run_blocks stages the lane's prefix, because its many queries select most of it.
+    void attention_append(const AttentionWeights& w, DsaLayer& dsa, const Pass& pass,
                           Activations& a);
-    void attention_read(const AttentionWeights& w, const ops::DsaPagedState& state,
-                        const Pass& pass, Activations& a);
+    void attention_read(const AttentionWeights& w, DsaLayer& dsa, const Pass& pass, Activations& a);
     // The query projection of a.x_mix, and the indexer query when selection reads it, on the side
     // stream; queried_ completes after them.
     void attention_query(const AttentionWeights& w, const Pass& pass, Activations& a);

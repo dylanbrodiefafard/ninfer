@@ -35,6 +35,10 @@ struct HostMemoryBudget {
  */
 [[nodiscard]] HostMemoryBudget host_memory_budget();
 
+// Throws std::runtime_error, naming `what` and the budget, unless the host memory budget covers
+// `pending_bytes` more plus kHostMemoryHeadroomBytes.
+void require_host_memory(std::string_view what, std::uint64_t pending_bytes);
+
 // The cgroup v2 group path of a /proc/self/cgroup text (its "0::" line), or nullopt for a cgroup
 // v1-only process.
 [[nodiscard]] std::optional<std::string> cgroup_v2_group(std::string_view proc_self_cgroup);

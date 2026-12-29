@@ -1,6 +1,7 @@
 #include "targets/mistral5/impl/runtime/state.h"
 
 #include "core/device.h"
+#include "core/host_memory.h"
 #include "core/layout.h"
 
 #include <algorithm>
@@ -50,10 +51,23 @@ struct RecordsLayout {
     TensorRegion beta;
 };
 
+// One DSA layer's row cache (ops::DsaRowCache) of State::kCachedRows rows per lane.
+struct RowCacheLayout {
+    TensorRegion codes;
+    TensorRegion scales;
+    TensorRegion map;
+    TensorRegion owners;
+    TensorRegion stamps;
+    TensorRegion clocks;
+};
+
 struct StateLayout {
     LinearAttentionStatePoolLayout gdp;
     std::optional<RecordsLayout> records;
     PagedKVPoolLayout dsa;
+    std::vector<RowCacheLayout> row_caches; // per DSA layer
+    TensorRegion window_codes;
+    TensorRegion window_scales;
     TensorRegion lane_ids;
     TensorRegion token_counts;
     TensorRegion allowed;
@@ -102,7 +116,31 @@ StateLayout plan_state(std::int32_t lanes, std::int32_t lane_capacity, std::int6
     for (std::int32_t block = 0; block < dsa_layers; ++block) {
         spec.planes.insert(spec.planes.end(), block_planes.begin(), block_planes.end());
     }
-    layout.dsa = plan_paged_kv_pool(builder, spec);
+    layout.dsa                          = plan_paged_kv_pool(builder, spec);
+    constexpr std::int32_t kRowBytes    = 2 * ops::kDsaHeadDim;
+    constexpr std::int32_t kRowScales   = 2 * ops::kDsaKvGroups;
+    constexpr std::int32_t kCachedRows  = State::kCachedRows;
+    constexpr std::int32_t kMapRowBytes = sizeof(std::uint16_t);
+    layout.row_caches.reserve(static_cast<std::size_t>(dsa_layers));
+    for (std::int32_t layer = 0; layer < dsa_layers; ++layer) {
+        layout.row_caches.push_back(RowCacheLayout{
+            .codes  = builder.add_tensor(DType::U8, {kRowBytes, kCachedRows, lanes}, kAlignment,
+                                         "cached K|V codes"),
+            .scales = builder.add_tensor(DType::U8, {kRowScales, kCachedRows, lanes}, kAlignment,
+                                         "cached K|V scales"),
+            .map = builder.add_tensor(DType::U8, {kMapRowBytes, lane_capacity, lanes}, kAlignment,
+                                      "cached K|V row map"),
+            .owners = builder.add_tensor(DType::I32, {kCachedRows, lanes}, kAlignment,
+                                         "cached K|V row owners"),
+            .stamps = builder.add_tensor(DType::I32, {kCachedRows, lanes}, kAlignment,
+                                         "cached K|V row stamps"),
+            .clocks = builder.add_tensor(DType::I32, {lanes}, kAlignment, "K|V cache clocks"),
+        });
+    }
+    layout.window_codes =
+        builder.add_tensor(DType::U8, {kRowBytes, lane_capacity}, kAlignment, "K|V window codes");
+    layout.window_scales =
+        builder.add_tensor(DType::U8, {kRowScales, lane_capacity}, kAlignment, "K|V window scales");
     layout.lane_ids =
         builder.add_tensor(DType::I32, {kLaneIdStride, lanes}, kAlignment, "lane ids");
     layout.token_counts =
@@ -122,20 +160,26 @@ StateLayout plan_state(std::int32_t lanes, std::int32_t lane_capacity, std::int6
 
 // Binds attention block `block`'s planes, in dsa_paged_plane_specs order, from the pool. A
 // PageMajor plane is [lead, 64, 1, P] (one head); the DSA Ops take the same bytes as [lead, 64, P].
-ops::DsaPagedState dsa_view(const PagedKVPool& pool, std::int32_t block) {
+DsaLayer bind_dsa_layer(const PagedKVPool& pool, const RowCacheLayout& cache, DeviceSpan span,
+                        std::int32_t block) {
     const std::size_t per_block = ops::dsa_paged_plane_specs().size();
     const std::size_t base      = static_cast<std::size_t>(block) * per_block;
     const auto plane            = [&](std::size_t index) {
         const Tensor& full = pool.plane(base + index);
         return Tensor(full.data, full.dtype, {full.ne[0], full.ne[1], full.ne[3]});
     };
-    return ops::DsaPagedState{.k_codes      = plane(0),
-                              .v_codes      = plane(1),
-                              .k_scales     = plane(2),
-                              .v_scales     = plane(3),
-                              .index_codes  = plane(4),
-                              .index_scales = plane(5),
-                              .block_tables = pool.block_tables()};
+    return DsaLayer{.state       = {.kv_codes     = plane(0),
+                                    .kv_scales    = plane(1),
+                                    .index_codes  = plane(2),
+                                    .index_scales = plane(3),
+                                    .block_tables = pool.block_tables()},
+                    .cache       = {.rows   = {.codes  = cache.codes.bind(span),
+                                               .scales = cache.scales.bind(span),
+                                               .map    = cache.map.bind(span)},
+                                    .owners = cache.owners.bind(span),
+                                    .stamps = cache.stamps.bind(span),
+                                    .clocks = cache.clocks.bind(span)},
+                    .first_plane = base};
 }
 
 // Validates the constructor arguments and returns one lane's capacity: the context in whole DSA
@@ -180,11 +224,16 @@ State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_
                                        .decay = layout.records->decay.bind(span),
                                        .beta  = layout.records->beta.bind(span)};
     }
+    require_host_memory("the mistral5 KV pool's host rows", layout.dsa.host_bytes);
     pool_                         = std::make_unique<PagedKVPool>(span, layout.dsa);
     const std::int32_t dsa_layers = kAttentionBlocks + (enabled(mtp) ? 1 : 0);
     for (std::int32_t block = 0; block < dsa_layers; ++block) {
-        dsa_.at(static_cast<std::size_t>(block)) = dsa_view(*pool_, block);
+        const auto layer = static_cast<std::size_t>(block);
+        dsa_.at(layer)   = bind_dsa_layer(*pool_, layout.row_caches.at(layer), span, block);
     }
+    row_window_   = ops::DsaRows{.codes  = layout.window_codes.bind(span),
+                                 .scales = layout.window_scales.bind(span),
+                                 .map    = Tensor()};
     lane_ids_     = layout.lane_ids.bind(span);
     token_counts_ = layout.token_counts.bind(span);
     allowed_      = layout.allowed.bind(span);
@@ -201,7 +250,8 @@ State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_
                                "static size");
     }
 
-    // Every lane starts closed: zero state and every block-table entry unmapped (-1).
+    // Every lane starts closed: zero state and every block-table entry unmapped (-1). open resets
+    // a lane's row caches before their first use.
     backing_.fill(0);
     const Tensor& tables = pool_->block_tables();
     CUDA_CHECK(cudaMemset(tables.data, 0xff, tables.bytes()));
@@ -240,6 +290,7 @@ std::optional<std::int32_t> State::open(std::int64_t reserve_tokens, cudaStream_
     allocation.bind_row(lane, stream);
     gdp_.zero_slot(lane, stream);
     reset_sampling_counts(lane, stream);
+    reset_row_caches(lane, stream);
     lane_states_[static_cast<std::size_t>(lane)] = LaneState{.open            = true,
                                                              .committed       = 0,
                                                              .reserved_tokens = reserve_tokens,
@@ -319,6 +370,30 @@ void State::reset_sampling_counts(std::int32_t lane, cudaStream_t stream) const 
     CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), stream));
 }
 
+std::span<DsaLayer> State::dsa_layers() noexcept {
+    return std::span(dsa_).first(Geometry::attention_blocks.size() + (enabled(mtp_) ? 1 : 0));
+}
+
+void State::reset_row_caches(std::int32_t lane, cudaStream_t stream) {
+    for (DsaLayer& layer : dsa_layers()) { ops::dsa_row_cache_reset(layer.cache, lane, stream); }
+}
+
+void State::stage_rows(const DsaLayer& layer, std::int32_t lane, std::int32_t first,
+                       std::int32_t count, cudaStream_t stream) {
+    const LaneState& state = open_lane(lane);
+    if (first < 0 || count < 0 || first > lane_capacity_ - count) {
+        throw std::invalid_argument("mistral5 State: staged rows exceed the lane capacity");
+    }
+    // The codes and scales planes lead the layer's, in DsaRows order.
+    const std::array<const Tensor*, 2> window{&row_window_.codes, &row_window_.scales};
+    for (std::size_t plane = 0; plane < window.size(); ++plane) {
+        copy_paged_kv_rows_to_device(
+            state.pages, *pool_, layer.first_plane + plane, static_cast<std::uint32_t>(first),
+            static_cast<std::uint32_t>(count),
+            static_cast<std::byte*>(window[plane]->data) + first * window[plane]->nb[1], stream);
+    }
+}
+
 PagedKVAllocation& State::pages(std::int32_t lane) {
     static_cast<void>(open_lane(lane));
     return lane_states_[static_cast<std::size_t>(lane)].pages;
@@ -384,6 +459,8 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
             throw std::invalid_argument("mistral5 continuation has invalid MTP drafting evidence");
         }
     }
+    // The image accompanies restored pages, or a rewind over them.
+    reset_row_caches(lane, stream);
     gdp_.unpack_slot_from_host(lane, bytes, bytes + conv, stream);
     bytes += conv + gdp_.recurrent_host_image_bytes();
     CUDA_CHECK(cudaMemcpyAsync(logits.data, bytes, logits.bytes(), cudaMemcpyHostToDevice, stream));
@@ -404,6 +481,7 @@ void State::copy_prefix(std::int32_t destination, std::int32_t source, std::int3
     LaneState& to = lane_states_[static_cast<std::size_t>(destination)];
     copy_paged_kv_allocation(from.pages, to.pages, *pool_,
                              static_cast<std::uint32_t>(pages_of(frontier)), stream);
+    reset_row_caches(destination, stream);
     gdp_.copy_slot(source, destination, stream);
     const Tensor logits_from = tail_logits(source);
     const Tensor logits_to   = tail_logits(destination);
@@ -471,7 +549,7 @@ Tensor State::gdp_recurrent(std::int32_t gdp_block, std::int32_t lane) const {
     return gdp_.recurrent_slot(static_cast<std::uint32_t>(gdp_block), lane);
 }
 
-ops::DsaPagedState& State::dsa(std::int32_t attention_block) {
+DsaLayer& State::dsa(std::int32_t attention_block) {
     if (attention_block < 0 || attention_block >= kAttentionBlocks) {
         throw std::out_of_range("mistral5 State: attention block " +
                                 std::to_string(attention_block) + " out of range");
@@ -479,7 +557,7 @@ ops::DsaPagedState& State::dsa(std::int32_t attention_block) {
     return dsa_[static_cast<std::size_t>(attention_block)];
 }
 
-ops::DsaPagedState& State::mtp_dsa() {
+DsaLayer& State::mtp_dsa() {
     require_mtp();
     return dsa_[static_cast<std::size_t>(kAttentionBlocks)];
 }

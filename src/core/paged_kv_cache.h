@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/layout.h"
 #include "core/tensor.h"
 
@@ -7,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -61,12 +63,20 @@ struct PagedKVBatchLayerView {
     bool sage_pv = false;
 };
 
+// The memory a pool plane lives in. A PinnedHost plane is page-locked host memory mapped into the
+// device's address space: kernels read and write it over the bus at the plane tensor's address.
+enum class PagedKVPlacement : std::uint8_t {
+    Device,
+    PinnedHost,
+};
+
 // A pool plane is storage-only. Consumers assign K/V/layer meaning to plane indices.
 struct PagedKVPlaneSpec {
     DType dtype                 = DType::BF16;
     std::int32_t leading_extent = 0;
     std::int32_t head_extent    = 0;
     std::size_t alignment       = 256;
+    PagedKVPlacement placement  = PagedKVPlacement::Device;
 };
 
 enum class PagedKVPlaneOrder : std::uint8_t {
@@ -91,7 +101,12 @@ struct PagedKVPoolLayout {
     PagedKVPoolSpec spec;
     std::vector<PagedKVPlaneLayout> planes;
     TensorRegion block_tables;
+    // The one pinned host allocation holding every PinnedHost plane, whose storage regions are
+    // offsets into it; the regions of Device planes and the block tables are offsets into the
+    // caller's device backing.
+    std::size_t host_bytes = 0;
 
+    // The bytes of every plane, wherever it is placed.
     [[nodiscard]] std::size_t payload_bytes() const noexcept;
     [[nodiscard]] std::size_t metadata_bytes() const noexcept;
 };
@@ -122,6 +137,10 @@ struct PagedKVScatterPlan {
 class PagedKVAllocation;
 struct PagedKVResize;
 
+// One physical page id addresses the same page of every plane, whatever its placement, so
+// admission, mapping and withholding do not depend on where the planes live. The pool owns the
+// pinned host allocation of its PinnedHost planes; Device planes are bound from the caller's
+// backing.
 class PagedKVPool {
 public:
     PagedKVPool(DeviceSpan backing, const PagedKVPoolLayout& layout);
@@ -137,6 +156,7 @@ public:
     [[nodiscard]] std::size_t plane_count() const noexcept;
     [[nodiscard]] PagedKVPlaneOrder plane_order() const noexcept;
     [[nodiscard]] const Tensor& plane(std::size_t index) const;
+    [[nodiscard]] PagedKVPlacement plane_placement(std::size_t index) const;
     [[nodiscard]] const Tensor& block_tables() const noexcept;
     [[nodiscard]] Tensor block_table_row(std::int32_t row) const;
 
@@ -167,7 +187,8 @@ public:
     // run is withheld.
     void restore_pages(std::uint32_t first, std::uint32_t count);
 
-    // Zeros only the named physical page groups across every storage plane.
+    // Zeros only the named physical page groups across every storage plane. Requires a pool without
+    // PinnedHost planes and throws std::logic_error otherwise.
     void zero_pages(std::span<const std::int32_t> page_ids, cudaStream_t stream = nullptr);
 
 private:
@@ -184,6 +205,7 @@ private:
     void release_row(std::int32_t row) noexcept;
 
     PagedKVPoolSpec spec_;
+    std::optional<PinnedHostBuffer> host_backing_; // empty without PinnedHost planes
     std::vector<Tensor> planes_;
     Tensor block_tables_;
     // Free page ids in ascending order.
@@ -260,6 +282,9 @@ struct PagedKVResize {
 // Atomically validates a retained-claim/truncate resize vector, then applies it at a GPU boundary.
 void resize_paged_kv_bundle(std::span<const PagedKVResize> changes);
 
+// Host images hold every plane, whatever its placement. The transfers below are asynchronous on
+// `stream` for both placements: a copy between two host addresses runs as a host function of the
+// stream, so it orders like the stream's other work and does not occupy the calling thread.
 [[nodiscard]] std::size_t paged_kv_host_image_bytes(const PagedKVPool& pool,
                                                     std::uint32_t page_count);
 
@@ -279,6 +304,13 @@ void unpack_paged_kv_allocation_from_host(PagedKVAllocation& allocation, const P
 void copy_paged_kv_allocation(const PagedKVAllocation& source, PagedKVAllocation& destination,
                               const PagedKVPool& pool, std::uint32_t page_count,
                               cudaStream_t stream);
+
+// Copies the rows of logical tokens [first_token, first_token + tokens) of PageMajor plane
+// `plane_index`, whose head extent must be 1, into device memory at `destination` in logical order,
+// row after row. The rows must be mapped; the allocation keeps its pages through stream completion.
+void copy_paged_kv_rows_to_device(const PagedKVAllocation& allocation, const PagedKVPool& pool,
+                                  std::size_t plane_index, std::uint32_t first_token,
+                                  std::uint32_t tokens, void* destination, cudaStream_t stream);
 
 [[nodiscard]] std::size_t paged_kv_logical_page_bytes(const PagedKVPool& pool);
 

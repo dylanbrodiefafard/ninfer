@@ -180,7 +180,10 @@ their copies) in place or stages the most-used records in the spare slots for on
 prefill step, whose sub-chunks of at most 4,096 tokens it serves alike. Its GDP and
 latent projections are MXFP8. Its sparse-attention (DSA) KV is FP8 only (`--kv-dtype fp8`, the
 CLI/server default for this identity) in a shared paged pool (automatic: every lane's context)
-serving one to twelve requests with the Flash-Next scheduling, retention and RAM/SSD continuation
+whose key and value rows live in pinned host memory while the index that selects them stays in
+VRAM: rounds read their at most 2,048 rows per query and layer through a device cache of the 8,192
+most recently used rows per lane and layer, and prefill stages a lane's rows one layer at a time.
+The pool serves one to twelve requests with the Flash-Next scheduling, retention and RAM/SSD continuation
 contract; prefill interrupts at `--prefill-chunk` boundaries. It runs without CUDA Graphs. Its
 MTP head is its only drafter (`--spec mtp`, the CLI/server default when the artifact holds it):
 chain-only K0–3 greedy drafts verified as one-hot proposals, adaptive by the chain controller or
@@ -276,7 +279,7 @@ them, updating the corresponding authorities and implementation together.
 | `.ninfer` | the only C++ product artifact | `.qus` fallback, extension detection, compatibility shims, a second product lane |
 | `include/ninfer/engine.h`, `include/ninfer/types.h` | the opaque Engine interface used by in-tree applications and owning host values; NInfer does not install or export a C++ SDK | |
 | `include/ninfer/ops/` | repository-internal semantic Op contracts | |
-| `src/core` | device primitives, tensors/views, checked layouts, arenas, graph RAII, physical KV-cache containers, raw transfer mechanisms, optional HIP resource RAII and runtime-neutral mapped-mailbox transport, the paged external row store (O_DIRECT whole-page reads, I/O pool, set-associative row cache and RAM tier, with no row codec) | expert placement, model mathematics, row codecs or row addressing |
+| `src/core` | device primitives, tensors/views, checked layouts, arenas, graph RAII, physical KV-cache containers (planes in device or pinned host memory), raw transfer mechanisms, optional HIP resource RAII and runtime-neutral mapped-mailbox transport, the paged external row store (O_DIRECT whole-page reads, I/O pool, set-associative row cache and RAM tier, with no row codec) | expert placement, model mathematics, row codecs or row addressing |
 | `src/artifact` | generic `.ninfer` framing, descriptors, binding primitives, materialization | checkpoint execution semantics |
 | `src/ops` | every semantically closed Op implementation, including fused, fixed-shape, and device-specialized paths; ownership follows the mathematical or state-transition contract, not the first model caller or demonstrated cross-target reuse | |
 | `src/targets/qwen3_6` | shared Qwen3.6-family architecture code used by the Qwen3.8-27B target (Qwen3.8-Flash-Next uses only its frontend and output semantics): tokenizer/template and output semantics (including the Mistral v15 dialect: Tekken tokenizer, instruct format and `[THINK]` framing), media preprocessing and MRoPE prompt construction, owning prepared-prompt/output-session types, semantic weight-view schemas, passive Vision definitions, and the fixed planning/Program/Text/Vision/speculative/state/workspace/CUDA-Graph algorithms | target identity, registry entry, artifact binder, target leaf implementation, storage for a live Program instance |
