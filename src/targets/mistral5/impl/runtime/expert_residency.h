@@ -5,8 +5,8 @@
 // routed record that only the host pool holds is read by moe_experts through its mapped address,
 // or, in a decode-width call, promoted into the cache on the promotion stream while the block's
 // mixer runs (the router reads the block-start streams, so the routed set is known one mixer
-// early) and read from there through moe_experts' deferral. Wide prefill borrows spare slots for
-// host records with multiple jobs through the same deferral. When the cache and the host pool
+// early) and read from there through moe_experts' deferral. Prefill stages its most routed host
+// records in the spare slots through the same deferral. When the cache and the host pool
 // together hold the whole bank, the file is read only at startup; a smaller pool drops its least
 // used record to make room for a record read from the file.
 //
@@ -84,8 +84,11 @@ struct PreparedExperts {
 // What an MoE call is: decode traffic (decode, verification and draft rounds, at most
 // kMaxLanes * kVerifyWidth tokens), whose routed host records are promoted into spare VRAM slots
 // and whose lookups update the use scores and the lookup counts; or prefill traffic (prompt chunks
-// and scoring), which reads host records (or their copies) in place or stages them temporarily in
-// spare slots. Prefill leaves the use scores and lookup counts untouched.
+// and scoring), which stages the host records with the most routes in the spare slots for the call
+// and reads the others in place. The copies overlap the mixer and the resident experts and use the
+// whole link, which mapped reads do not: a 1,000-token append, which routes to about 175 host
+// records per layer, takes 0.36 s staged against 0.48 s in place. Prefill leaves the use scores
+// and lookup counts untouched.
 enum class ExpertTraffic : std::uint8_t { Decode, Prefill };
 
 class ExpertResidency {
@@ -98,10 +101,8 @@ public:
     // their mapped addresses.
     static constexpr std::int32_t kDecodePromotions = 2 * Geometry::moe.top_k;
     // VRAM slots kept free: decode promotion destinations, and the temporary staging slots of a
-    // wide prefill call, which copies its host records with the most routes into them so that
-    // their later 64-route expert jobs read VRAM instead of mapped host memory. On Nano, 128
-    // spares take 32,379 prompt tokens in 4,096-token chunks in 6.17 s against 8.08 s at 20 (200
-    // measure 6.13 s), for 2.2% of C12 decode throughput.
+    // prefill call. On Nano, 128 spares take 32,379 prompt tokens in 4,096-token chunks in 6.17 s
+    // against 8.08 s at 20 (200 measure 6.13 s), for 2.2% of C12 decode throughput.
     static constexpr std::int32_t kSpareSlots = 128;
     static_assert(kDecodePromotions <= kSpareSlots);
     // Decode rounds after which a use counts half. Replayed routes of four to twelve coding-agent

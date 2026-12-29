@@ -15,11 +15,6 @@
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 namespace {
 
-constexpr std::size_t kStagePrefillMinTokens = 4096;
-// The A16 wide prefill schedule groups up to 64 token routes into one expert job. Staging
-// a record with more routes lets the later jobs reuse its VRAM copy.
-constexpr std::int32_t kExpertRoutesPerJob = 64;
-
 static_assert(ExpertResidency::kRecordBytes % artifact::Reader::direct_io_alignment == 0,
               "a record is whole direct-I/O blocks, so it is read straight into a host slot");
 
@@ -431,8 +426,6 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
                                     " out of range");
     }
     const bool decode_width = traffic == ExpertTraffic::Decode;
-    const bool stage_prefill =
-        !decode_width && expert_ids.size() >= kStagePrefillMinTokens * Geometry::moe.top_k;
     std::array<bool, kExperts> routed{};
     std::array<std::int32_t, kExperts> route_counts{};
     for (const std::int32_t id : expert_ids) {
@@ -442,7 +435,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
         }
         const auto expert = static_cast<std::size_t>(id);
         routed[expert]    = true;
-        if (stage_prefill) { ++route_counts[expert]; }
+        ++route_counts[expert];
     }
     auto* const table          = static_cast<std::int64_t*>(staging_.data());
     auto* const slots          = table + kExperts;
@@ -498,7 +491,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
         table[e]                   = device_word(host_address(where.host));
         uncached[uncached_count++] = expert;
     }
-    if (stage_prefill) {
+    if (!decode_width) {
         std::sort(uncached.begin(), uncached.begin() + static_cast<std::ptrdiff_t>(uncached_count),
                   [&](std::int32_t a, std::int32_t b) {
                       return route_counts[static_cast<std::size_t>(a)] >
@@ -583,12 +576,10 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
             ++evicting;
             ++stats_.decode_evictions;
         }
-    } else if (stage_prefill) {
+    } else {
         // Prefill borrows spares only for this pass's calls. The next prepare follows their
         // completion, so the slots are free again and the host records remain the durable copies.
-        for (; next < uncached_count && next < spare_slots_.size() &&
-               route_counts[static_cast<std::size_t>(uncached[next])] > kExpertRoutesPerJob;
-             ++next) {
+        for (; next < uncached_count && next < spare_slots_.size(); ++next) {
             promote(uncached[next], spare_slots_[next], {});
         }
     }

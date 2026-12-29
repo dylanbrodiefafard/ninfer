@@ -175,9 +175,9 @@ slot is clean, and replacing it needs no transfer; host slots beyond the default
 clean. A decode, verification or draft call promotes a routed host record into a free copy slot or
 in place of the record with the lowest use score, a use count that halves every 32 rounds, with one
 use added for a record VRAM alone holds. Such a record is copied to the host slot of the most used
-clean record, which then stays in VRAM alone. Prefill reads host records (or
-their copies) in place or stages the most-used records in the spare slots for one MoE layer of a
-prefill step, whose sub-chunks of at most 4,096 tokens it serves alike. Its GDP and
+clean record, which then stays in VRAM alone. Prefill stages the host records with the most routes
+in the spare slots for one MoE layer of a prefill step, whose sub-chunks of at most 4,096 tokens
+they serve alike, and reads the others in place. Its GDP and
 latent projections are MXFP8. Its sparse-attention (DSA) KV is FP8 only (`--kv-dtype fp8`, the
 CLI/server default for this identity) in a shared paged pool (automatic: every lane's context)
 whose key and value rows live in pinned host memory while the index that selects them stays in
