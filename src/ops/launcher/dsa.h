@@ -74,14 +74,14 @@ inline constexpr std::size_t kDsaScoreBytes = std::size_t{32} << 20;
     return static_cast<std::int32_t>(std::clamp<std::int64_t>(rows, 1, width));
 }
 
-// Workspace of one selection, outermost dimension first: query FP32 [W*B][4][128] (the index query
-// codes as exact floats), head FP32 [W*B][4] (the head factors w[h] * 2^eq[h] / sqrt(512)) and
+// Workspace of one selection, outermost dimension first: query U8 [W*B][4][128] (the index query's
+// E4M3 codes), head FP32 [W*B][4] (the head factors w[h] * 2^eq[h] / sqrt(512)) and
 // scores FP32 [chunk][max_visible_tokens] (the scores of one query chunk). Every pointer is null
 // when max_visible_tokens <= kDsaTopK.
 struct DsaSelectWorkspace {
-    float* query  = nullptr;
-    float* head   = nullptr;
-    float* scores = nullptr;
+    std::uint8_t* query = nullptr;
+    float* head         = nullptr;
+    float* scores       = nullptr;
 };
 
 void dsa_index_select_launch(const std::uint16_t* index_query, const std::uint16_t* index_input,

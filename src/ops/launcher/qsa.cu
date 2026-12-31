@@ -775,34 +775,20 @@ struct QsaKvPolicy {
     }
 };
 
-// Launches select_kernel for one query chunk: clusters of kSelectClusterCtas CTAs per query for
-// short chunks of long rows, one CTA per query otherwise.
+// Launches select_kernel for one query chunk, each query split over sparse_topk::select_ctas CTAs.
 void launch_select(const float* scores, const QsaColumns& columns, const QsaStatePlanes& state,
                    const SelectChunk& chunk, int blocks, int budget, int selected_slots,
                    int max_visible_tokens, std::int32_t* selected_ids, std::int32_t* selected_count,
                    cudaStream_t stream) {
-    const int chunk_queries = chunk.row_count * chunk.column_count;
-    if (chunk_queries > sparse_topk::kSelectClusterQueries || blocks <= sparse_topk::kSelectTile) {
-        select_kernel<1><<<chunk_queries, sparse_topk::kSelectThreads, 0, stream>>>(
-            scores, columns, state, chunk, blocks, budget, selected_slots, max_visible_tokens,
-            selected_ids, selected_count);
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
-    cudaLaunchConfig_t config{};
-    config.gridDim  = dim3(static_cast<unsigned>(chunk_queries * sparse_topk::kSelectClusterCtas));
-    config.blockDim = dim3(sparse_topk::kSelectThreads);
-    config.stream   = stream;
-    cudaLaunchAttribute cluster{};
-    cluster.id               = cudaLaunchAttributeClusterDimension;
-    cluster.val.clusterDim.x = sparse_topk::kSelectClusterCtas;
-    cluster.val.clusterDim.y = 1;
-    cluster.val.clusterDim.z = 1;
-    config.attrs             = &cluster;
-    config.numAttrs          = 1;
-    CUDA_CHECK(cudaLaunchKernelEx(&config, select_kernel<sparse_topk::kSelectClusterCtas>, scores,
-                                  columns, state, chunk, blocks, budget, selected_slots,
-                                  max_visible_tokens, selected_ids, selected_count));
+    const int queries = chunk.row_count * chunk.column_count;
+    const int ctas    = sparse_topk::select_ctas(queries, blocks);
+    const auto kernel = ctas == 1   ? select_kernel<1>
+                        : ctas == 2 ? select_kernel<2>
+                        : ctas == 4 ? select_kernel<4>
+                                    : select_kernel<8>;
+    sparse_topk::launch_select_kernel(kernel, queries, ctas, stream, scores, columns, state, chunk,
+                                      blocks, budget, selected_slots, max_visible_tokens,
+                                      selected_ids, selected_count);
 }
 
 } // namespace

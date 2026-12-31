@@ -757,8 +757,9 @@ int verify_select(const std::string& label, const State& state, const QueryInput
     const int rows  = static_cast<int>(lanes.size());
     const int width = static_cast<int>(slots.size()) / rows;
     std::vector<std::vector<float>> keys(static_cast<std::size_t>(state.lanes));
-    int failures     = 0;
-    int window_swaps = 0;
+    int failures       = 0;
+    int window_swaps   = 0;
+    double largest_gap = 0.0; // of the swapped slots, relative to the row's magnitude
     for (int t = 0; t < width * rows; ++t) {
         const std::string column = label + " query " + std::to_string(t);
         const int lane           = lanes[static_cast<std::size_t>(t / width)];
@@ -819,10 +820,13 @@ int verify_select(const std::string& label, const State& state, const QueryInput
                 break;
             }
             ++window_swaps;
+            largest_gap = std::max(largest_gap, gap / magnitude);
         }
     }
     if (window_swaps != 0) {
-        std::cout << label << ": " << window_swaps << " slots differ within the score tie window\n";
+        std::cout << label << ": " << window_swaps
+                  << " slots differ within the score tie window, at most " << largest_gap
+                  << " of the row's magnitude from the threshold\n";
     }
     return failures;
 }
@@ -866,6 +870,45 @@ int select_case(const std::string& name, int capacity, int max_visible,
         }
     }
     return failures + state.verify_guards(label);
+}
+
+// A selection whose row holds two kinds of slots: high(slot) slots score near the queries' maximum,
+// each differently, and the others exactly zero (every head's dot is negative). The kernel samples
+// every stride-th slot of a CTA's range for a first estimate of the 2048th score, so a pattern in
+// step with the sample misleads it, and the selection must not depend on that.
+template <class High>
+int two_level_case(const std::string& name, int tokens, int queries, std::uint32_t seed,
+                   High&& high) {
+    const std::string label = "dsa_index_select " + name;
+    const KeyNorm norm(seed);
+    State state(tokens, 1, seed + 1);
+    // The direction (+1, -1, +1, ...) has zero mean, so the key LayerNorm keeps its sign.
+    const auto direction = [](std::size_t feature) { return feature % 2 == 0 ? 1.0F : -1.0F; };
+    constexpr int kChunk = 8192;
+    for (int first = 0; first < tokens; first += kChunk) {
+        const int count = std::min(kChunk, tokens - first);
+        TokenInputs in  = make_tokens(count, seed + 2 + static_cast<std::uint32_t>(first));
+        in.index_key    = random_bf16(in.index_key.size(),
+                                      seed + 3 + static_cast<std::uint32_t>(first), -0.1F, 0.1F);
+        for (std::size_t i = 0; i < in.index_key.size(); ++i) {
+            const int slot = first + static_cast<int>(i / kIndexDim);
+            in.index_key[i] += high(slot) ? direction(i) : -direction(i);
+        }
+        round_to_bf16(in.index_key);
+        std::vector<std::int32_t> slots(static_cast<std::size_t>(count));
+        std::iota(slots.begin(), slots.end(), first);
+        append_rows(state, in, slots, {0}, norm);
+    }
+    QueryInputs in = make_queries(queries, seed + 4);
+    in.query       = random_bf16(in.query.size(), seed + 5, -0.1F, 0.1F);
+    for (std::size_t i = 0; i < in.query.size(); ++i) { in.query[i] += direction(i); }
+    round_to_bf16(in.query);
+    std::fill(in.input.begin(), in.input.end(), 1.0F);
+    std::fill(in.head_weight.begin(), in.head_weight.end(), 1.0F / 64.0F);
+    const std::vector<std::int32_t> slots(static_cast<std::size_t>(queries), tokens - 1);
+    const SelectResult actual = run_select(state, in, slots, {0}, tokens);
+    return verify_select(label, state, in, slots, {0}, tokens, actual, false) +
+           state.verify_guards(label);
 }
 
 // --- dsa_selected_attention ----------------------------------------------------------------------
@@ -1275,14 +1318,14 @@ int invalid_argument_cases() {
 int run_full() {
     int failures = append_case();
     // Two rows over both lanes plus padding, a lane outside the table and a slot past
-    // max_visible_tokens; prefixes at and around the 2048 boundary and up to 9001 tokens. Eleven
-    // queries per row past one listing tile: a select CTA cluster per query.
+    // max_visible_tokens; prefixes at and around the 2048 boundary and up to 9001 tokens, which a
+    // select CTA cluster per query holds in shared memory.
     failures += select_case("boundary", 9216, 9001,
                             {-1, 0,    5,    2047, 2048, 2049, 2050, 4000, 8990, 9000, 9100,
                              3,  2048, 2051, 6000, 7000, 8191, 8192, 8193, 8999, 9000, 9000},
                             {1, 0}, 101U);
     failures += select_case("lane outside the table", 4096, 4096, {4095, 3000}, {7}, 103U);
-    // Twenty queries (one select CTA per query) and single-query decode at the smallest ranked
+    // Twenty queries at staggered frontiers and single-query decode at the smallest ranked
     // prefix and the largest unranked one (no workspace).
     {
         std::vector<std::int32_t> slots(20);
@@ -1296,7 +1339,7 @@ int run_full() {
     failures += select_case("ties", 4096, 4096, {2100, 3000, 4095}, {0}, 127U, 6);
     failures += select_case("ties long", 40000, 40000, {39999, 30123, 20000}, {1}, 131U, 7);
     // 70 decode-like queries at 131,072 visible tokens: two score chunks of 64 and 6 queries,
-    // the first selected with one CTA per query, the second with a CTA cluster per query.
+    // selected with clusters of two and eight CTAs per query.
     {
         constexpr int kCapacity = 131072;
         std::vector<std::int32_t> slots(70);
@@ -1305,6 +1348,19 @@ int run_full() {
         }
         failures += select_case("two chunks", kCapacity, kCapacity, slots, {0}, 137U);
     }
+    // Rows that mislead the sample of every second slot, with one CTA per query (90 queries) and a
+    // cluster (one): only sampled slots are high, so too few candidates reach the estimate; only
+    // the others are, so a CTA's candidates exceed its shared memory; and one slot in a hundred is
+    // high, so the 2048th score is one of thousands of tied zeros, of which a CTA collects 2048.
+    const auto even = [](int slot) { return slot % 2 == 0; };
+    const auto odd  = [](int slot) { return slot % 2 != 0; };
+    const auto rare = [](int slot) { return slot % 100 == 0; };
+    failures += two_level_case("too few candidates", 12288, 90, 139U, even);
+    failures += two_level_case("too many candidates", 12288, 90, 149U, odd);
+    failures += two_level_case("tied zeros", 12288, 90, 151U, rare);
+    failures += two_level_case("too few candidates, cluster", 96000, 1, 157U, even);
+    failures += two_level_case("too many candidates, cluster", 96000, 1, 163U, odd);
+    failures += two_level_case("tied zeros, cluster", 96000, 1, 167U, rare);
 
     // Few queries split each query's slots across CTAs; 172 queries fill the GPU unsplit.
     failures += attention_case({kTopK, {kTopK, 1}, 2, 401U});
@@ -1332,8 +1388,15 @@ int run_full() {
 int run_sanitizer() {
     int failures = append_case();
     failures += select_case("sanitizer", 3072, 3000, {-1, 7, 2999, 2500}, {0, 1}, 501U);
-    // Two queries past one listing tile: a select CTA cluster per query.
+    // Two queries past one CTA's shared memory: a select CTA cluster per query.
     failures += select_case("sanitizer cluster", 9216, 9100, {9099, 8500}, {1}, 503U, 5);
+    // The whole-row fallback with one CTA per query, then with a cluster of two whose CTAs sample
+    // their ranges, and that cluster selecting among its candidates.
+    const auto even = [](int slot) { return slot % 2 == 0; };
+    const auto odd  = [](int slot) { return slot % 2 != 0; };
+    failures += two_level_case("sanitizer fallback", 12288, 90, 505U, odd);
+    failures += two_level_case("sanitizer cluster fallback", 12800, 43, 507U, even);
+    failures += two_level_case("sanitizer cluster candidates", 12800, 43, 513U, odd);
     failures += attention_case({520, {520, 0, 33}, 1, 509U});
     failures += attention_case({64, random_counts(172, 0, 64, 511U), 2, 521U});
     failures += attention_case({64, {64, 9}, 1, 523U}, RowForm::Window);

@@ -1336,11 +1336,11 @@ int run_full() {
     // and a long prefix that ranks.
     failures += select_random_case(QsaSelectBudget::Blocks512, 1024, 101, {100}, false, 263U);
     failures += select_random_case(QsaSelectBudget::Blocks512, 9216, 9000, {8999}, true, 269U);
-    // Three queries with 8800-10000 complete blocks (rows longer than one listing tile): a select
+    // Three queries with 8800-10000 complete blocks (rows longer than one CTA holds): a select
     // CTA cluster per query, with the budget boundary inside a tie group spread over its CTAs.
     failures += select_tie_case(QsaSelectBudget::Blocks1024, {35203, 37400, 39702}, 277U);
-    // Twenty queries (streaming scoring, one select CTA per query) whose 8800-10000 complete
-    // blocks span two listing tiles, with the budget boundary inside a tie group.
+    // Twenty queries (streaming scoring) whose 8800-10000 complete blocks span two listing tiles,
+    // with the budget boundary inside a tie group.
     {
         std::vector<std::int32_t> slots(20);
         for (int i = 0; i < 20; ++i) { slots[static_cast<std::size_t>(i)] = 35200 + 237 * i; }
@@ -1361,8 +1361,8 @@ int run_full() {
 
     // Qwen4 lane capacity: 40 decode-like queries at the end of a 1,048,576-token lane (262,144
     // complete blocks, positions up to 2^20 - 1), at the checkpoint budget. The score chunk holds
-    // 32 queries, so the row splits into a register-tiled chunk selected with one CTA per query and
-    // an eight-query streaming chunk selected with a CTA cluster per query.
+    // 32 queries, so the row splits into a register-tiled chunk and an eight-query streaming chunk,
+    // selected with clusters of four and eight CTAs per query.
     {
         constexpr int kCapacity = ops::kQwen4Qsa.native_capacity;
         std::vector<std::int32_t> slots(40);
@@ -1419,7 +1419,7 @@ int run_sanitizer() {
     failures +=
         select_random_case(QsaSelectBudget::Blocks512, 3072, 3000, {-1, 7, 2999, 2997}, true, 501U);
     failures += select_tie_case(QsaSelectBudget::Blocks512, {2051, 2400}, 503U);
-    // Two queries with rows longer than one listing tile: a select CTA cluster per query.
+    // Two queries with rows longer than one CTA holds: a select CTA cluster per query.
     failures += select_tie_case(QsaSelectBudget::Blocks512, {32995, 33300}, 505U);
     // Thirty-three queries: register-tiled scoring and one select CTA per query.
     {

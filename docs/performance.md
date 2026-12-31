@@ -24,6 +24,64 @@ Tested Git revisions:
 - Qwen4-35B-A3B decode across concurrency: `3a7b2f19e`.
 - Adaptive chain controller, Qwen4-35B-A3B DFlash2 and Mistral 5 Nano MTP: `0776f7783`.
 - Mistral 5 Nano output head in host memory: against `e631d43bf`.
+- Sparse-attention token selection on tensor cores: against `88606c152`.
+
+## Sparse-attention token selection (2026-12-31)
+
+Every attention layer of Mistral 5 Nano scores a query against all earlier tokens of its lane and
+attends to the best 2,048 (`dsa_index_select`). In a GPU timeline of prompts appended to a 200,000-token
+conversation, the base spends 5.6 of 11.1 s of kernel time there. Two changes:
+
+- Scoring multiplies the stored E4M3 codes with FP8 MMAs instead of decoding them for FP32
+  arithmetic, and 16 columns share one read of the keys.
+- Selection (`src/ops/kernel/sparse_topk.cuh`, shared with `qsa_index_select`) estimates the
+  2,048th score from a sample, collects the scores that reach it into shared memory in one read of
+  the row, and ranks those exactly; the base reads the row up to six times. A query is split over as
+  many CTAs as keep the launch within the GPU's 170 SMs.
+
+`ninfer_dsa_bench --op select`, median µs of one layer, B lanes of W queries at the end of a
+C-token context:
+
+| C | B x W | Base | Tensor cores |
+|---:|---:|---:|---:|
+| 32,768 | 1 x 4,096 | 7,051 | 1,358 |
+| 98,304 | 1 x 4,096 | 23,521 | 3,555 |
+| 131,072 | 1 x 4,096 | 32,262 | 4,759 |
+| 204,800 | 1 x 4,096 | 61,166 | 7,258 |
+| 131,072 | 1 x 512 | 4,344 | 621 |
+| 131,072 | 6 x 4 | 363 | 121 |
+| 131,072 | 1 x 1 | 68 | 49 |
+
+Time to first token of a prompt appended to one cached conversation of about 200,000 tokens, median of
+five, no other request:
+
+| Appended tokens | Base, ms | Tensor cores, ms |
+|---:|---:|---:|
+| 170 | 192 | 180 |
+| 1,324 | 417 | 337 |
+| 2,618 | 619 | 434 |
+| 5,929 | 1,073 | 686 |
+| 17,579 | 3,226 | 1,888 |
+
+Six recorded coding-agent sessions of 123,000 tokens on average, replayed at once for the same turns
+with sampled output of at most 400 tokens per turn, two runs each in alternating order
+(`--max-concurrency 8 --spec mtp --draft-tokens 3 --adaptive-draft --kv-ram-capacity 4096
+--expert-ram-capacity 28464`):
+
+| | Base | Tensor cores |
+|---|---:|---:|
+| Output, tok/s | 312.7, 305.6 | 368.0, 363.3 |
+| Seconds for the turns | 44.4, 45.2 | 41.7, 42.8 |
+| Output tokens | 13,888, 13,806 | 15,358, 15,563 |
+
+The runs sample different text, and the new build happened to write more of it for the same prompts,
+which favours its tok/s.
+
+Both builds choose the oracle's slots except where FP64 scores tie to within 3e-16 of the row's
+magnitude. Such ties fall differently, which changes later hidden states as any change of the FP32
+summation order does. Over 129,429 tokens of text the mean next-token loss is 5.9837 against 5.9848
+(paired difference -0.0012 ± 0.0053), the hidden states of the 4,096-token reference panel are
+byte-identical, and the passphrase tests at 32K, 128K and 256K tokens succeed.
 
 ## Mistral 5 Nano output head in host memory (2026-12-29)
 

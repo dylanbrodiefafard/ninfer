@@ -1,6 +1,7 @@
 #include "ops/launcher/dsa.h"
 
 #include "core/device.h"
+#include "ops/common/mma.cuh"
 #include "ops/common/ue8m0.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/sparse_selected_attention.cuh"
@@ -179,7 +180,7 @@ constexpr int kInputWords   = kInputDim / 8; // 16-byte words of the indexer inp
 static_assert(kInputWords % kWarpSize == 0);
 
 // Grid (W*B), block 128: warp h quantizes index-query head h of packed column t = blockIdx.x with
-// the FP8 rule into query[t][h][128] (the codes' exact values; lane l holds features 4l..4l+3) and
+// the FP8 rule into the codes query[t][h][128] (lane l holds features 4l..4l+3) and
 // forms the head factor head[t][h] = w[h] * 2^eq[h] / sqrt(512), where w[h] is the dot of
 // head_weight row h with the column's indexer input (lane l sums its twelve 16-byte words in FP32,
 // then a butterfly) rounded once to BF16. Columns that rank nothing store zeros, so the score
@@ -188,8 +189,8 @@ __global__ void __launch_bounds__(kQueryThreads)
     index_query_kernel(const std::uint16_t* __restrict__ index_query,
                        const std::uint16_t* __restrict__ index_input,
                        const std::uint16_t* __restrict__ head_weight, DsaColumns columns,
-                       DsaStatePlanes state, int max_visible_tokens, float* __restrict__ query,
-                       float* __restrict__ head) {
+                       DsaStatePlanes state, int max_visible_tokens,
+                       std::uint8_t* __restrict__ query, float* __restrict__ head) {
     const int token = static_cast<int>(blockIdx.x);
     const int h     = static_cast<int>(threadIdx.x) / kWarpSize;
     const int lane  = static_cast<int>(threadIdx.x) % kWarpSize;
@@ -197,9 +198,9 @@ __global__ void __launch_bounds__(kQueryThreads)
     const bool ranks =
         ranked_tokens(lane_slot(state, owner, columns.slots[token]), max_visible_tokens) > 0;
     const auto query_at = static_cast<std::int64_t>(token) * kIndexHeads + h;
-    float4* output      = reinterpret_cast<float4*>(query + query_at * kIndexDim) + lane;
+    auto* const output  = reinterpret_cast<std::uint32_t*>(query + query_at * kIndexDim) + lane;
     if (!ranks) {
-        *output = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        *output = 0U;
         if (lane == 0) { head[query_at] = 0.0F; }
         return;
     }
@@ -208,9 +209,7 @@ __global__ void __launch_bounds__(kQueryThreads)
                   x);
     const int exponent = ue8m0_group_exponent(
         warp_max(fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])))));
-    const std::uint32_t codes = encode_e4m3x4(x, exponent);
-    *output = make_float4(decode_e4m3(codes), decode_e4m3(codes >> 8), decode_e4m3(codes >> 16),
-                          decode_e4m3(codes >> 24));
+    *output = encode_e4m3x4(x, exponent);
 
     const auto* input =
         reinterpret_cast<const uint4*>(index_input + static_cast<std::int64_t>(token) * kInputDim);
@@ -236,134 +235,125 @@ __global__ void __launch_bounds__(kQueryThreads)
     }
 }
 
-// Streaming scoring: a CTA of 8 warps scores a group of 4 consecutive columns of one row (16
-// query-head rows) against 32 * steps tokens, warp w taking 4 * steps consecutive tokens, four at a
-// time; steps (a power of two up to 16) is chosen per launch so short prefixes still spread over
-// the GPU, and a warp's tokens lie in one page. Lane l holds features 4l..4l+3 of all 16 rows in
-// registers and decodes the same four code bytes of each token's key (one coalesced 128-byte row
-// per warp load), forms 16 partial dots, and a transposing butterfly (8 + 4 + 2 + 1 + 1 shuffles)
-// leaves lane l with row 8*b4 + 4*b3 + 2*b2 + b1 (b_i = bit i of l), i.e. query 2*b4 + b3 and head
-// 2*b2 + b1, summed over all features; the lane weighs its ReLU by the head factor, two more
-// shuffles sum the four heads, and lanes 0, 8, 16, 24 store the score times the key scale.
-constexpr int kStreamQueries    = 4;
-constexpr int kStreamRows       = kStreamQueries * kIndexHeads;
-constexpr int kStreamWarps      = 8;
-constexpr int kStreamMaxSteps   = 16;  // steps of four tokens per warp: one page at most
-constexpr int kStreamTargetCtas = 340; // two per SM of the 170-SM RTX 5090
-static_assert(kStreamRows == 16 && 4 * kStreamMaxSteps == kPageTokens);
+// Scoring tile: one m16n8k32 E4M3 MMA per 32 features takes the four index heads of four
+// consecutive columns of one row (A) and eight consecutive tokens' keys (B). A CTA scores up to
+// kScoreTiles column tiles of one row against the same tokens, so they share the key reads.
+constexpr int kTileQueries     = 4;
+constexpr int kTileTokens      = 8;
+constexpr int kScoreTiles      = 4;
+constexpr int kScoreQueries    = kTileQueries * kScoreTiles;
+constexpr int kScoreSteps      = kIndexDim / 32; // MMA steps over the features
+constexpr int kScoreWarps      = 8;
+constexpr int kScoreMaxTokens  = 16 * kPageTokens; // tokens per warp
+constexpr int kScoreTargetCtas = 510; // of one launch: three for every SM of the 170-SM RTX 5090
+static_assert(kTileQueries * kIndexHeads == 16 && kPageTokens % kTileTokens == 0);
 
-// Reduces v (16 partial sums per lane) across the warp; returns the full sum of row
-// 8*b4 + 4*b3 + 2*b2 + b1 of the lane (lanes l and l^1 hold the same row).
-__device__ __forceinline__ float transpose_reduce16(float (&v)[kStreamRows], int lane) {
-#pragma unroll
-    for (int width = 8, offset = 16; width >= 1; width /= 2, offset /= 2) {
-        const bool upper = (lane & offset) != 0;
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            const float keep = upper ? v[width + i] : v[i];
-            const float send = upper ? v[i] : v[width + i];
-            v[i]             = keep + __shfl_xor_sync(kFullWarpMask, send, offset);
-        }
-    }
-    return v[0] + __shfl_xor_sync(kFullWarpMask, v[0], 1);
-}
-
-// Grid (ceil(max_visible_tokens / (32 * steps)), row_count * ceil(column_count / 4)), block 256:
-// CTA row y scores the four columns 4g.. of chunk row r (y = r * groups + g) and writes
+// Grid (ceil(max_visible_tokens / (8 * warp_tokens)), row_count * ceil(column_count / 16)), block
+// 256: CTA row y scores the columns 16g .. 16g+15 of chunk row r (y = r * groups + g) and writes
 // scores[query][token] for every token below each query's ranked count (-inf for a token in an
 // unmapped page, so it ranks below every mapped one), reading the lane's keys through its block
-// table. Tokens at or past the group's largest ranked count are not read. No shared memory or
-// barrier.
-__global__ void __launch_bounds__(kStreamWarps* kWarpSize)
-    stream_score_kernel(const float* __restrict__ query, const float* __restrict__ head,
-                        DsaStatePlanes state, DsaColumns columns, SelectChunk chunk,
-                        int max_visible_tokens, int steps, float* __restrict__ scores) {
+// table. Warp w takes `warp_tokens` consecutive tokens (a multiple of eight), eight at a time,
+// which lie in one page. Tokens at or past the group's largest ranked count are read only within
+// the last eight, and only from mapped pages. No shared memory or barrier.
+//
+// MMA row i of a tile is query i % 4, head 2 * ((i / 4) % 2) + i / 8, so a lane's two rows
+// (lane / 4 and lane / 4 + 8) are two heads of one query and lane ^ 16 holds the other two; its two
+// columns are tokens 2 * (lane % 4) + {0, 1}. Each lane weighs its ReLUs by the head factors, sums
+// its two heads and exchanges one of its two tokens with lane ^ 16, which leaves every lane with
+// the score of one (query, token).
+__global__ void __launch_bounds__(kScoreWarps* kWarpSize)
+    score_kernel(const std::uint8_t* __restrict__ query, const float* __restrict__ head,
+                 DsaStatePlanes state, DsaColumns columns, SelectChunk chunk,
+                 int max_visible_tokens, int warp_tokens, float* __restrict__ scores) {
     const int warp         = static_cast<int>(threadIdx.x) / kWarpSize;
     const int lane         = static_cast<int>(threadIdx.x) % kWarpSize;
-    const int groups       = (chunk.column_count + kStreamQueries - 1) / kStreamQueries;
+    const int quad         = lane / 4;
+    const int groups       = (chunk.column_count + kScoreQueries - 1) / kScoreQueries;
     const int chunk_row    = static_cast<int>(blockIdx.y) / groups;
-    const int group_column = (static_cast<int>(blockIdx.y) - chunk_row * groups) * kStreamQueries;
-    // Chunk-local index of the group's first query, and its packed column: the group's columns
-    // are consecutive columns of one row, packed index group_token + q.
+    const int group_column = (static_cast<int>(blockIdx.y) - chunk_row * groups) * kScoreQueries;
+    // Chunk-local index of the group's first query, and its packed column: the group's columns are
+    // consecutive columns of one row, packed index group_token + q.
     const int group_query = chunk_row * chunk.column_count + group_column;
     const int group_token = chunk_token(columns.width, chunk, group_query);
+    const int present     = min(kScoreQueries, chunk.column_count - group_column);
+    const int tiles       = (present + kTileQueries - 1) / kTileQueries;
     const int key_lane    = column_lane(columns, state, group_token);
-    const int first       = (static_cast<int>(blockIdx.x) * kStreamWarps + warp) * 4 * steps;
-    int ranked[kStreamQueries];
-    int tokens[kStreamQueries];
+    const int first       = (static_cast<int>(blockIdx.x) * kScoreWarps + warp) * warp_tokens;
+
+    const int tile_query = quad % 4;                    // this lane's query within every tile
+    const int head_pair  = 2 * (quad / 4);              // its two heads: head_pair + {0, 1}
+    const int column     = 2 * (lane % 4) + (quad / 4); // the token whose score it ends up with
+    std::uint32_t a[kScoreTiles][kScoreSteps][4];
+    float factor[kScoreTiles][2];
+    int ranked[kScoreTiles]; // ranked tokens of this lane's query of each tile, 0 past the columns
     int limit = 0;
 #pragma unroll
-    for (int q = 0; q < kStreamQueries; ++q) {
-        const bool present = group_column + q < chunk.column_count;
-        tokens[q]          = present ? group_token + q : -1;
-        ranked[q] = present
-                        ? ranked_tokens(lane_slot(state, key_lane, columns.slots[group_token + q]),
-                                        max_visible_tokens)
-                        : 0;
-        limit     = max(limit, ranked[q]);
-    }
-    if (first >= limit) { return; }
-    // steps is a power of two, so the warp's 4 * steps tokens start at a multiple of 4 * steps and
-    // lie in one page.
-    const int page = slot_page(state, key_lane, first);
-
-    float4 rows[kStreamRows];
+    for (int tile = 0; tile < kScoreTiles; ++tile) {
+        const int q     = kTileQueries * tile + tile_query;
+        const int token = group_token + q;
+        ranked[tile]    = 0;
+        factor[tile][0] = factor[tile][1] = 0.0F;
 #pragma unroll
-    for (int r = 0; r < kStreamRows; ++r) {
-        const int q = r / kIndexHeads;
-        rows[r] = tokens[q] >= 0
-                      ? *reinterpret_cast<const float4*>(
-                            query +
-                            (static_cast<std::int64_t>(tokens[q]) * kIndexHeads + r % kIndexHeads) *
-                                kIndexDim +
-                            4 * lane)
-                      : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-    }
-    const int row_query = 2 * ((lane >> 4) & 1) + ((lane >> 3) & 1);
-    const int row_head  = 2 * ((lane >> 2) & 1) + ((lane >> 1) & 1);
-    const int row_limit = ranked[0] * (row_query == 0) + ranked[1] * (row_query == 1) +
-                          ranked[2] * (row_query == 2) + ranked[3] * (row_query == 3);
-    const int row_token = tokens[0] * (row_query == 0) + tokens[1] * (row_query == 1) +
-                          tokens[2] * (row_query == 2) + tokens[3] * (row_query == 3);
-    const float factor =
-        row_token >= 0 ? head[static_cast<std::int64_t>(row_token) * kIndexHeads + row_head] : 0.0F;
-    float* const row_scores =
-        scores + static_cast<std::int64_t>(group_query + row_query) * max_visible_tokens;
-    for (int step = 0; step < steps; ++step) {
-        const int base = first + 4 * step;
-        if (base >= limit) { break; }
-        std::uint32_t codes[4];
-        std::uint32_t scale_bytes[4];
-#pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            const bool read = page >= 0 && base + u < limit;
-            const int row   = token_row(max(page, 0), base + u);
-            codes[u] = read ? __ldg(reinterpret_cast<const std::uint32_t*>(
-                                  state.index_codes + static_cast<std::int64_t>(row) * kIndexDim +
-                                  4 * lane))
-                            : 0U;
-            scale_bytes[u] = read ? state.index_scales[row] : 0U;
+        for (int step = 0; step < kScoreSteps; ++step) {
+            a[tile][step][0] = a[tile][step][1] = a[tile][step][2] = a[tile][step][3] = 0U;
         }
+        if (q >= present) { continue; }
+        ranked[tile] =
+            ranked_tokens(lane_slot(state, key_lane, columns.slots[token]), max_visible_tokens);
+        limit = max(limit, ranked[tile]);
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            const float k0 = decode_e4m3(codes[u]);
-            const float k1 = decode_e4m3(codes[u] >> 8);
-            const float k2 = decode_e4m3(codes[u] >> 16);
-            const float k3 = decode_e4m3(codes[u] >> 24);
-            float partial[kStreamRows];
+        for (int h = 0; h < 2; ++h) {
+            const auto at     = static_cast<std::int64_t>(token) * kIndexHeads + head_pair + h;
+            factor[tile][h]   = head[at];
+            const auto* codes = reinterpret_cast<const std::uint32_t*>(query + at * kIndexDim);
 #pragma unroll
-            for (int r = 0; r < kStreamRows; ++r) {
-                float dot  = rows[r].x * k0;
-                dot        = fmaf(rows[r].y, k1, dot);
-                dot        = fmaf(rows[r].z, k2, dot);
-                partial[r] = fmaf(rows[r].w, k3, dot);
+            for (int step = 0; step < kScoreSteps; ++step) {
+                a[tile][step][h]     = codes[8 * step + lane % 4];
+                a[tile][step][2 + h] = codes[8 * step + 4 + lane % 4];
             }
-            float total = factor * fmaxf(transpose_reduce16(partial, lane), 0.0F);
-            total += __shfl_xor_sync(kFullWarpMask, total, 2);
-            total += __shfl_xor_sync(kFullWarpMask, total, 4);
-            const int position = base + u;
-            if (lane % 8 == 0 && position < row_limit) {
-                row_scores[position] = page >= 0 ? total * ue8m0_scale(scale_bytes[u]) : -INFINITY;
+        }
+    }
+    // Token counts stay below 2^24, so FP32 holds them exactly.
+    limit = min(static_cast<int>(warp_max(static_cast<float>(limit))), first + warp_tokens);
+
+    for (int base = first; base < limit; base += kTileTokens) {
+        const int page                  = slot_page(state, key_lane, base);
+        const int key_row               = token_row(max(page, 0), base);
+        std::uint32_t b[kScoreSteps][2] = {};
+        if (page >= 0) {
+            const auto* codes = reinterpret_cast<const std::uint32_t*>(
+                state.index_codes + static_cast<std::int64_t>(key_row + quad) * kIndexDim);
+#pragma unroll
+            for (int step = 0; step < kScoreSteps; ++step) {
+                b[step][0] = __ldg(codes + 8 * step + lane % 4);
+                b[step][1] = __ldg(codes + 8 * step + 4 + lane % 4);
+            }
+        }
+        const float scale =
+            page >= 0 ? ue8m0_scale(__ldg(state.index_scales + key_row + column)) : 0.0F;
+        // Unrolled, so the query fragments stay in registers instead of indexed local memory.
+#pragma unroll
+        for (int tile = 0; tile < kScoreTiles; ++tile) {
+            if (tile >= tiles) { break; }
+            float c[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+            for (int step = 0; step < kScoreSteps; ++step) {
+                const auto& x = a[tile][step];
+                mma_fp8_e4m3(c[0], c[1], c[2], c[3], x[0], x[1], x[2], x[3], b[step][0],
+                             b[step][1]);
+            }
+            const float* const w = factor[tile];
+            const float even     = fmaf(w[1], fmaxf(c[2], 0.0F), w[0] * fmaxf(c[0], 0.0F));
+            const float odd      = fmaf(w[1], fmaxf(c[3], 0.0F), w[0] * fmaxf(c[1], 0.0F));
+            // Lanes below 16 keep the even token and hold heads 0 and 1.
+            const float keep   = lane < 16 ? even : odd;
+            const float send   = lane < 16 ? odd : even;
+            const float score  = (keep + __shfl_xor_sync(kFullWarpMask, send, 16)) * scale;
+            const int position = base + column;
+            if (position < ranked[tile]) {
+                scores[static_cast<std::int64_t>(group_query + kTileQueries * tile + tile_query) *
+                           max_visible_tokens +
+                       position] = page >= 0 ? score : -INFINITY;
             }
         }
     }
@@ -399,33 +389,18 @@ __global__ void __launch_bounds__(sparse_topk::kSelectThreads)
         kTopK, rank, output, selected_count + token);
 }
 
-// Launches select_kernel for one query chunk: clusters of kSelectClusterCtas CTAs per query for
-// short chunks of long rows, one CTA per query otherwise.
+// Launches select_kernel for one query chunk, each query split over sparse_topk::select_ctas CTAs.
 void launch_select(const float* scores, const DsaColumns& columns, const DsaStatePlanes& state,
                    const SelectChunk& chunk, int max_visible_tokens, std::int32_t* selected_ids,
                    std::int32_t* selected_count, cudaStream_t stream) {
-    const int chunk_queries = chunk.row_count * chunk.column_count;
-    if (chunk_queries > sparse_topk::kSelectClusterQueries ||
-        max_visible_tokens <= sparse_topk::kSelectTile) {
-        select_kernel<1><<<chunk_queries, sparse_topk::kSelectThreads, 0, stream>>>(
-            scores, columns, state, chunk, max_visible_tokens, selected_ids, selected_count);
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
-    cudaLaunchConfig_t config{};
-    config.gridDim  = dim3(static_cast<unsigned>(chunk_queries * sparse_topk::kSelectClusterCtas));
-    config.blockDim = dim3(sparse_topk::kSelectThreads);
-    config.stream   = stream;
-    cudaLaunchAttribute cluster{};
-    cluster.id               = cudaLaunchAttributeClusterDimension;
-    cluster.val.clusterDim.x = sparse_topk::kSelectClusterCtas;
-    cluster.val.clusterDim.y = 1;
-    cluster.val.clusterDim.z = 1;
-    config.attrs             = &cluster;
-    config.numAttrs          = 1;
-    CUDA_CHECK(cudaLaunchKernelEx(&config, select_kernel<sparse_topk::kSelectClusterCtas>, scores,
-                                  columns, state, chunk, max_visible_tokens, selected_ids,
-                                  selected_count));
+    const int queries = chunk.row_count * chunk.column_count;
+    const int ctas    = sparse_topk::select_ctas(queries, max_visible_tokens);
+    const auto kernel = ctas == 1   ? select_kernel<1>
+                        : ctas == 2 ? select_kernel<2>
+                        : ctas == 4 ? select_kernel<4>
+                                    : select_kernel<8>;
+    sparse_topk::launch_select_kernel(kernel, queries, ctas, stream, scores, columns, state, chunk,
+                                      max_visible_tokens, selected_ids, selected_count);
 }
 
 // --- dsa_row_fetch -----------------------------------------------------------------------------
@@ -663,22 +638,22 @@ void dsa_index_select_launch(const std::uint16_t* index_query, const std::uint16
     }
     const std::int32_t chunk_queries =
         ranks ? dsa_score_chunk_queries(queries, max_visible_tokens) : queries;
-    // A power of two, so a warp's tokens lie in one page.
-    const int wanted = std::clamp((max_visible_tokens + kStreamTargetCtas * kStreamWarps * 4 - 1) /
-                                      (kStreamTargetCtas * kStreamWarps * 4),
-                                  1, kStreamMaxSteps);
-    int steps        = 1;
-    while (steps < wanted) { steps *= 2; }
-    const int cta_tokens = kStreamWarps * 4 * steps;
     sparse_topk::for_each_select_chunk(
-        columns.width, columns.rows, chunk_queries, kStreamQueries, [&](const SelectChunk& chunk) {
+        columns.width, columns.rows, chunk_queries, kTileQueries, [&](const SelectChunk& chunk) {
             if (ranks) {
-                const int groups = (chunk.column_count + kStreamQueries - 1) / kStreamQueries;
-                stream_score_kernel<<<dim3((max_visible_tokens + cta_tokens - 1) / cta_tokens,
-                                           static_cast<unsigned>(chunk.row_count * groups)),
-                                      kStreamWarps * kWarpSize, 0, stream>>>(
+                const int groups =
+                    chunk.row_count * ((chunk.column_count + kScoreQueries - 1) / kScoreQueries);
+                // Enough tokens per warp to spread the chunk over about kScoreTargetCtas CTAs.
+                const int spread      = kScoreWarps * std::max(kScoreTargetCtas / groups, 1);
+                const int warp_tokens = std::clamp((max_visible_tokens / spread + kTileTokens - 1) /
+                                                       kTileTokens * kTileTokens,
+                                                   kTileTokens, kScoreMaxTokens);
+                const int cta_tokens  = kScoreWarps * warp_tokens;
+                score_kernel<<<dim3((max_visible_tokens + cta_tokens - 1) / cta_tokens,
+                                    static_cast<unsigned>(groups)),
+                               kScoreWarps * kWarpSize, 0, stream>>>(
                     workspace.query, workspace.head, state, columns, chunk, max_visible_tokens,
-                    steps, workspace.scores);
+                    warp_tokens, workspace.scores);
                 CUDA_CHECK(cudaGetLastError());
             }
             launch_select(workspace.scores, columns, state, chunk, max_visible_tokens, selected_ids,

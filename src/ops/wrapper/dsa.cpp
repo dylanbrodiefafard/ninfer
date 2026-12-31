@@ -198,7 +198,7 @@ const std::uint16_t* bf16_data(const Tensor& t) {
 }
 
 constexpr std::size_t query_bytes(std::int32_t queries) {
-    return static_cast<std::size_t>(queries) * kDsaIndexHeads * kDsaIndexHeadDim * sizeof(float);
+    return static_cast<std::size_t>(queries) * kDsaIndexHeads * kDsaIndexHeadDim;
 }
 
 constexpr std::size_t head_bytes(std::int32_t queries) {
@@ -370,8 +370,8 @@ void dsa_index_select(const Tensor& index_query, const Tensor& index_input,
     detail::DsaSelectWorkspace scratch{};
     if (max_visible_tokens > kDsaTopK) {
         const std::int32_t chunk = detail::dsa_score_chunk_queries(queries, max_visible_tokens);
-        scratch.query            = static_cast<float*>(
-            workspace.alloc(DType::FP32, {kDsaIndexHeadDim, kDsaIndexHeads, queries}).data);
+        scratch.query            = static_cast<std::uint8_t*>(
+            workspace.alloc(DType::U8, {kDsaIndexHeadDim, kDsaIndexHeads, queries}).data);
         scratch.head =
             static_cast<float*>(workspace.alloc(DType::FP32, {kDsaIndexHeads, queries}).data);
         scratch.scores =
