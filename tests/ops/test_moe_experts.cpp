@@ -947,8 +947,10 @@ std::string describe(const Case& c) {
            (c.deferred < 0 ? "" : " deferred=" + std::to_string(c.deferred));
 }
 
-// Runs the Op on the tokens of `inputs` in a random order and compares every token's column of y
-// with its column in `bits` exactly: a token's output does not depend on the call's other tokens.
+// Runs the Op on the tokens of `inputs` in a random order, with the input of every other one
+// negated, and compares the unchanged tokens' columns of y with their columns in `bits` exactly: a
+// token's output does not depend on the call's other tokens, whose active intermediate values the
+// negation changes.
 int verify_token_order(const std::string& label, const Fixture& fixture, const BankState& state,
                        const Inputs& inputs, MoeActivationProfile profile,
                        const std::vector<std::uint16_t>& bits, std::uint32_t seed) {
@@ -966,7 +968,8 @@ int verify_token_order(const std::string& label, const Fixture& fixture, const B
     for (std::size_t t = 0; t < tokens; ++t) {
         const std::size_t source = order[t];
         for (std::size_t k = 0; k < hidden; ++k) {
-            permuted.x[t * hidden + k] = inputs.x[source * hidden + k];
+            const float value          = inputs.x[source * hidden + k];
+            permuted.x[t * hidden + k] = t % 2 == 0 ? value : -value;
             expected[t * hidden + k]   = bits[source * hidden + k];
         }
         for (std::size_t j = 0; j < top_k; ++j) {
@@ -980,7 +983,12 @@ int verify_token_order(const std::string& label, const Fixture& fixture, const B
     run.poison_output();
     run.invoke(nullptr);
     cuda_synchronize();
-    return verify_exact((label + " token order").c_str(), run.output(), expected);
+    const std::vector<std::uint16_t> output = run.output();
+    for (std::size_t t = 1; t < tokens; t += 2) {
+        const auto column = static_cast<std::ptrdiff_t>(t * hidden);
+        std::copy_n(output.begin() + column, hidden, expected.begin() + column);
+    }
+    return verify_exact((label + " token order").c_str(), output, expected);
 }
 
 int run_case(const Fixture& fixture, const Case& c) {

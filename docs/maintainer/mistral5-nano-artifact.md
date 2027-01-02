@@ -37,7 +37,7 @@ a dense FFN's tensors are under its own sublayer, every MoE tensor under its mix
 | Format | Use |
 |---|---|
 | `FP8_E4M3FN_G32_UE8M0` / `row-group-scale-v1` | every MXFP8 matrix (Section 5) |
-| `E2M1G32_UE8M0` / `moe-expert-tiles-ungated-v1` | the routed experts (Section 6) |
+| `E2M1G32_UE8M0` / `moe-expert-tiles-ungated-v2` | the routed experts (Section 6) |
 | `NVFP4` / `blockscale-k16-m128x4-v1` | the output head's copy, `mtp/draft_head` (Section 5) |
 | `BF16`, `FP32` / `contiguous-le-v1` | everything else |
 
@@ -72,18 +72,19 @@ each code a nearest E2M1 value to the FP32 evaluation of `(W * d_w) / scale` (ei
 an exact midpoint). It is a lossy copy; Section 8
 describes how the two heads work together.
 
-**`moe-expert-tiles-ungated-v1`.** The logical shape `[E,H,I]` is `E` routed experts without a
-gate: up `U` `[I,H]` and down `D` `[H,I]`. Record `e` is at `e * record_bytes`; a record is a
-sequence of 2,176-byte chunks, each 32 local rows by 128 consecutive K:
+**`moe-expert-tiles-ungated-v2`.** The logical shape `[E,H,I]` is `E` routed experts without a
+gate: up `U` `[I,H]` and down `D` `[H,I]`. Record `e` is at `e * record_bytes`. It starts with the
+up plane, a sequence of 2,176-byte chunks, each 32 rows by 128 consecutive K; the down plane follows,
+column by column:
 
 ```text
 up chunk   (r, q) at (r * H/128 + q) * 2176,                      r in [0, I/32), q in [0, H/128)
-down chunk (r, q) at ((I/32) * (H/128) + r * I/128 + q) * 2176,   r in [0, H/32), q in [0, I/128)
+down plane        at (I/32) * (H/128) * 2176,                 (H/32) * (I/128) * 2176 bytes
 record_bytes = align_up(((I/32) * (H/128) + (H/32) * (I/128)) * 2176, 256)
 ```
 
-Local row `rho` of an up chunk is up row `32 r + rho`, of a down chunk down row `32 r + rho`. Lane
-`L = 4 g + c` owns local rows `rho_k = g + 8 k` (`k` in `[0,4)`) and K offsets `32 c + i`:
+Local row `rho` of an up chunk is up row `32 r + rho`. Lane `L = 4 g + c` owns local rows
+`rho_k = g + 8 k` (`k` in `[0,4)`) and K offsets `32 c + i`:
 
 ```text
 byte 4 L + k                                          UE8M0 scale of row rho_k, K offsets
@@ -92,8 +93,20 @@ byte 128 + 16 (32 j + L) + 4 k + b, j, b in [0,4)     codes of row rho_k at K of
                                                       (low nibble) and the next K (high nibble)
 ```
 
+Down row `128 R + g + 8 m` (`R` in `[0,H/128)`, `g` in `[0,8)`, `m` in `[0,16)`), offsets from the
+down plane:
+
+```text
+byte (H/2) k + 64 R + 8 g + b, b in [0,8)             codes of column k in rows m = 2 b (low nibble)
+                                                      and m = 2 b + 1 (high nibble)
+byte (H/2) I + 512 (R * I/128 + q) + 16 (4 g + c) + m   UE8M0 scale of the row, K 128 q + 32 c .. + 31
+```
+
+The clamped ReLU² leaves most of an expert's intermediate values zero, and a whole column of codes is
+skipped when its value is zero for every token.
+
 This is the `Mxfp4G32` record of `include/ninfer/ops/moe_experts.h`; for Nano (H = 768, I = 4096) a
-record is 768 up and 768 down chunks, 3,342,336 bytes, the checkpoint's bytes rearranged.
+record has up and down planes of 1,671,168 bytes each, 3,342,336 bytes, the checkpoint's bytes rearranged.
 
 ## 4. Object order and frontend resources
 
@@ -213,7 +226,7 @@ are records of MoE ordinal 28 (Section 6).
 
 | Object | Shape | Format |
 |---|---|---|
-| `text/routed_experts/records` | `[14848,768,4096]` | `E2M1G32_UE8M0` / `moe-expert-tiles-ungated-v1` |
+| `text/routed_experts/records` | `[14848,768,4096]` | `E2M1G32_UE8M0` / `moe-expert-tiles-ungated-v2` |
 
 Record `512 m + e` is expert `e` of MoE ordinal `m` (ordinal 28 under `mtp_layers.0.`): up from `experts.{e}.w1.{weight,weight_scale}`,
 down from `experts.{e}.w2.{weight,weight_scale}` (spec Section 5.3: byte `j` of a row holds K

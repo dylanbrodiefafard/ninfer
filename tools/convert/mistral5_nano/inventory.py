@@ -61,7 +61,7 @@ _LAYOUTS = {
     BF16: "contiguous-le-v1",
     FP32: "contiguous-le-v1",
     MXFP8: "row-group-scale-v1",
-    MXFP4: "moe-expert-tiles-ungated-v1",
+    MXFP4: "moe-expert-tiles-ungated-v2",
     NVFP4: "blockscale-k16-m128x4-v1",
 }
 

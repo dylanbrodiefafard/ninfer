@@ -1,4 +1,4 @@
-"""`moe-expert-tiles-v1` and `moe-expert-tiles-ungated-v1` against scalar encoders written from
+"""`moe-expert-tiles-v1` and `moe-expert-tiles-ungated-v2` against scalar encoders written from
 the layout definitions."""
 
 from __future__ import annotations
@@ -182,7 +182,8 @@ def test_geometry_rejects_untileable_shapes():
         expert_tiles_geometry("NVFP4", (1, 2560, 640))
 
 
-# moe-expert-tiles-ungated-v1 (E2M1G32_UE8M0): up [I,H] then down [H,I], 2176-byte chunks.
+# moe-expert-tiles-ungated-v2 (E2M1G32_UE8M0): up [I,H] in 2176-byte chunks, then
+# down [H,I] column by column.
 
 
 def _random_ungated_words(hidden: int, intermediate: int, seed: int) -> UngatedExpertWords:
@@ -201,31 +202,39 @@ def _random_ungated_words(hidden: int, intermediate: int, seed: int) -> UngatedE
 def _scalar_ungated_record(words: UngatedExpertWords, hidden: int, intermediate: int) -> bytes:
     """The record built byte by byte from the layout definition, from natural nibble codes."""
 
+    def code(packed: list[list[int]], row: int, k: int) -> int:
+        return (packed[row][k // 2] >> (4 * (k % 2))) & 0xF
+
     record = bytearray()
-    for matrix, rows, columns in (
-        (words.up, intermediate, hidden),
-        (words.down, hidden, intermediate),
-    ):
-        packed, scales = matrix.codes.tolist(), matrix.scales.tolist()
-
-        def code(row: int, k: int, packed: list[list[int]] = packed) -> int:
-            return (packed[row][k // 2] >> (4 * (k % 2))) & 0xF
-
-        for r in range(rows // 32):
-            for q in range(columns // 128):
-                chunk = bytearray(2176)
-                for lane in range(32):
-                    g, c = lane // 4, lane % 4
-                    for k in range(4):
-                        row = 32 * r + g + 8 * k
-                        chunk[4 * lane + k] = scales[row][4 * q + c]
-                        for j in range(4):
-                            for b in range(4):
-                                kk = 128 * q + 32 * c + 8 * j + 2 * b
-                                chunk[128 + 16 * (32 * j + lane) + 4 * k + b] = code(row, kk) | (
-                                    code(row, kk + 1) << 4
-                                )
-                record += chunk
+    packed, scales = words.up.codes.tolist(), words.up.scales.tolist()
+    for r in range(intermediate // 32):
+        for q in range(hidden // 128):
+            chunk = bytearray(2176)
+            for lane in range(32):
+                g, c = lane // 4, lane % 4
+                for k in range(4):
+                    row = 32 * r + g + 8 * k
+                    chunk[4 * lane + k] = scales[row][4 * q + c]
+                    for j in range(4):
+                        for b in range(4):
+                            kk = 128 * q + 32 * c + 8 * j + 2 * b
+                            chunk[128 + 16 * (32 * j + lane) + 4 * k + b] = code(
+                                packed, row, kk
+                            ) | (code(packed, row, kk + 1) << 4)
+            record += chunk
+    packed, scales = words.down.codes.tolist(), words.down.scales.tolist()
+    for k in range(intermediate):
+        for group in range(hidden // 128):
+            for g in range(8):
+                for b in range(8):
+                    row = 128 * group + g + 16 * b
+                    record.append(code(packed, row, k) | (code(packed, row + 8, k) << 4))
+    for group in range(hidden // 128):
+        for q in range(intermediate // 128):
+            for g in range(8):
+                for c in range(4):
+                    for m in range(16):
+                        record.append(scales[128 * group + g + 8 * m][4 * q + c])
     record += bytes(-len(record) % 256)
     return bytes(record)
 
@@ -237,7 +246,7 @@ def test_nano_ungated_geometry():
     assert (geometry.down_tiles, geometry.down_k_chunks) == (24, 32)
     assert geometry.record_bytes == 3_342_336
     assert (
-        encoded_size("moe-expert-tiles-ungated-v1", "E2M1G32_UE8M0", (14336, 768, 4096))
+        encoded_size("moe-expert-tiles-ungated-v2", "E2M1G32_UE8M0", (14336, 768, 4096))
         == 14336 * 3_342_336
     )
 
@@ -273,6 +282,6 @@ def test_ungated_layout_rejects_other_formats_and_shapes():
     with pytest.raises(ValueError):
         ungated_expert_tiles_geometry("E2M1G32_UE8M0", (1, 768 + 32, 4096))
     with pytest.raises(ValueError, match="does not accept"):
-        encoded_size("moe-expert-tiles-ungated-v1", "E2M1G16_E4M3FN", (1, 768, 4096))
+        encoded_size("moe-expert-tiles-ungated-v2", "E2M1G16_E4M3FN", (1, 768, 4096))
     with pytest.raises(ValueError, match="does not accept"):
         encoded_size("moe-expert-tiles-v1", "E2M1G32_UE8M0", (1, 768, 4096))

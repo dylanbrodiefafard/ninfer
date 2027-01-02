@@ -248,7 +248,7 @@ void test_mxfp_layouts() {
     if (records.chunk_bytes != 2176 || records.gate_up_chunks != 768 ||
         records.down_chunks != 768 || records.record_bytes != 3342336 ||
         records.encoded_bytes != 14336ULL * 3342336ULL) {
-        throw std::runtime_error("moe-expert-tiles-ungated-v1 geometry mismatch");
+        throw std::runtime_error("moe-expert-tiles-ungated-v2 geometry mismatch");
     }
     const std::array<std::uint64_t, 2> ragged{3072, 1056};
     expect_artifact_error(
@@ -265,7 +265,7 @@ void test_mxfp_layouts() {
         "row-scaled FP8 cannot use row-group scales");
     expect_artifact_error(
         [&] {
-            (void)ninfer::artifact::tensor_encoded_size(StorageLayout::MoeExpertTilesUngatedV1,
+            (void)ninfer::artifact::tensor_encoded_size(StorageLayout::MoeExpertTilesUngatedV2,
                                                         NumericFormat::E2M1G16_E4M3FN, nano);
         },
         "E2M1G16 cannot use ungated expert tiles");

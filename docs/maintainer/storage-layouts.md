@@ -18,7 +18,7 @@ The initial storage registry contains exactly these identities:
 | `row-scale-v1` | tensor layout | `FP8_E4M3FN_ROW_BF16S` | positive rank 2 `[N,K]` | 256 bytes |
 | `moe-expert-tiles-v1` | tensor layout | `F3G32_E4M3FN`, `E2M1G16_E4M3FN` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 256 bytes |
 | `row-group-scale-v1` | tensor layout | `FP8_E4M3FN_G32_UE8M0` | rank 2 `[N,K]`, `K % 256 == 0` | 256 bytes |
-| `moe-expert-tiles-ungated-v1` | tensor layout | `E2M1G32_UE8M0` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 4096 bytes (records are read one at a time with O_DIRECT) |
+| `moe-expert-tiles-ungated-v2` | tensor layout | `E2M1G32_UE8M0` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 4096 bytes (records are read one at a time with O_DIRECT) |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use a quantized layout, grouped
@@ -371,7 +371,7 @@ every row's scales start 8-byte aligned, and there is no per-row or trailing pad
 natural `[N,K]` code and `[N,K/32]` scale words and rejects NaN codes and scale bytes outside
 `[10,246]`.
 
-## 8. `moe-expert-tiles-ungated-v1`
+## 8. `moe-expert-tiles-ungated-v2`
 
 The logical shape `[E,H,I]` is `E` routed experts without a gate, of hidden width `H` and
 intermediate width `I`. Expert `e` holds up `U` `[I,H]` (row = intermediate index, K = hidden
@@ -379,21 +379,22 @@ index) and down `D` `[H,I]` (row = hidden index, K = intermediate index), with t
 words of Section 3.7 of [`tensor-formats.md`](tensor-formats.md). `include/ninfer/ops/moe_experts.h`
 (the `Mxfp4G32` record) is the consumer of this byte order.
 
-The payload is `E` records, record `e` at `e * record_bytes`. A record is a sequence of chunks of
-`B` bytes, each covering 32 local rows and 128 consecutive K:
+The payload is `E` records, record `e` at `e * record_bytes`. A record is the up plane, a sequence of
+chunks of `B` bytes that each cover 32 rows and 128 consecutive K, then the down plane, column by
+column:
 
 ```text
 B = 4096/32 + 4096/2 = 2176
 
 up chunk   (r, q) at (r * H/128 + q) * B,                      r in [0, I/32), q in [0, H/128)
-down chunk (r, q) at ((I/32) * (H/128) + r * I/128 + q) * B,   r in [0, H/32), q in [0, I/128)
+down plane        at (I/32) * (H/128) * B,                 (H/32) * (I/128) * B bytes
 record_bytes = align_up(((I/32) * (H/128) + (H/32) * (I/128)) * B, 256)
 payload_bytes = E * record_bytes
 ```
 
-Bytes between the last chunk and `record_bytes` are zero. Chunk `(r, q)` covers K `128 q + kappa`,
-`kappa` in `[0,128)`; local row `rho` of an up chunk is up row `32 r + rho`, of a down chunk down
-row `32 r + rho`. Lane `L = 4 g + c` (`L` in `[0,32)`) owns local rows `rho_k = g + 8 k` (`k` in
+Bytes between the down plane and `record_bytes` are zero. Up chunk `(r, q)` covers K `128 q + kappa`,
+`kappa` in `[0,128)`; local row `rho` is up row `32 r + rho`. Lane `L = 4 g + c` (`L` in `[0,32)`)
+owns local rows `rho_k = g + 8 k` (`k` in
 `[0,4)`) and K offsets `kappa = 32 c + i` (`i` in `[0,32)`); each `(rho_k, c)` is one unit of 32 K
 sharing one scale byte:
 
@@ -404,7 +405,17 @@ byte 128 + 16 (32 j + L) + 4 k + b, j, b in [0,4)      codes of row rho_k at K o
                                                        (low nibble) and the next K (high nibble)
 ```
 
-For `H = 768`, `I = 4096` (Mistral 5 Nano) a record has 768 up and 768 down chunks, 3,342,336
+Down row `128 R + g + 8 m` has `R` in `[0,H/128)`, `g` in `[0,8)` and `m` in `[0,16)`. Offsets are
+from the down plane:
+
+```text
+byte (H/2) k + 64 R + 8 g + b, b in [0,8)               codes of column k in rows m = 2 b (low
+                                                        nibble) and m = 2 b + 1 (high nibble)
+byte (H/2) I + 512 (R * I/128 + q) + 16 (4 g + c) + m   UE8M0 scale of the row, K offsets
+                                                        128 q + 32 c .. + 31
+```
+
+For `H = 768`, `I = 4096` (Mistral 5 Nano) each plane takes 1,671,168 bytes and a record 3,342,336
 bytes, a multiple of 256, so every record of a 256-byte aligned payload is 256-byte aligned.
 Layout decoding recovers the natural `[rows,K/2]` packed codes (K `2 j` in the low nibble of byte
 `j`, `2 j + 1` in its high nibble) and `[rows,K/32]` scale bytes of each matrix exactly, and
@@ -439,7 +450,7 @@ Layout decoding yields only persistent logical words:
 - `moe-expert-tiles-v1` yields each expert's natural-order gate, up, and down code and E4M3FN
   scale words.
 - `row-group-scale-v1` yields signed E4M3FN code words and UE8M0 group scale bytes.
-- `moe-expert-tiles-ungated-v1` yields each expert's natural-order up and down E2M1 code and UE8M0
+- `moe-expert-tiles-ungated-v2` yields each expert's natural-order up and down E2M1 code and UE8M0
   scale words.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does

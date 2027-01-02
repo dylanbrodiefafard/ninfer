@@ -109,8 +109,8 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "moe-expert-tiles-v1";
     case StorageLayout::RowGroupScaleV1:
         return "row-group-scale-v1";
-    case StorageLayout::MoeExpertTilesUngatedV1:
-        return "moe-expert-tiles-ungated-v1";
+    case StorageLayout::MoeExpertTilesUngatedV2:
+        return "moe-expert-tiles-ungated-v2";
     }
     return {};
 }
@@ -126,7 +126,7 @@ std::string_view encoding_name(ResourceEncoding encoding) noexcept {
 std::uint64_t tensor_alignment(StorageLayout layout) noexcept {
     // Ungated expert records are whole direct-I/O blocks read one at a time with O_DIRECT, so the
     // bank starts on such a block (Reader::direct_io_alignment).
-    return layout == StorageLayout::MoeExpertTilesUngatedV1 ? kDirectIoTensorAlignment
+    return layout == StorageLayout::MoeExpertTilesUngatedV2 ? kDirectIoTensorAlignment
                                                             : kTensorAlignment;
 }
 
@@ -164,7 +164,7 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
     if (layout == StorageLayout::RowGroupScaleV1) {
         return row_group_scale_geometry(format, shape).encoded_bytes;
     }
-    if (layout == StorageLayout::MoeExpertTilesUngatedV1) {
+    if (layout == StorageLayout::MoeExpertTilesUngatedV2) {
         return ungated_expert_tiles_geometry(format, shape).encoded_bytes;
     }
     throw ArtifactError("unknown tensor layout");
@@ -315,19 +315,20 @@ ExpertTilesGeometry expert_tiles_geometry(NumericFormat format,
 
 ExpertTilesGeometry ungated_expert_tiles_geometry(NumericFormat format,
                                                   std::span<const std::uint64_t> shape) {
-    // A chunk covers 32 rows by 128 K: one UE8M0 scale per row and 32 K, then the E2M1 codes.
+    // 32 rows by 128 K take the bytes of one chunk in both planes: one UE8M0 scale per row and 32
+    // K, and the E2M1 codes.
     constexpr std::uint64_t kChunkRows     = 32;
     constexpr std::uint64_t kChunkK        = 128;
     constexpr std::uint64_t kChunkElements = kChunkRows * kChunkK;
     if (format != NumericFormat::E2M1G32_UE8M0) {
-        throw ArtifactError("moe-expert-tiles-ungated-v1 requires E2M1G32_UE8M0");
+        throw ArtifactError("moe-expert-tiles-ungated-v2 requires E2M1G32_UE8M0");
     }
     if (shape.size() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] == 0) {
-        throw ArtifactError("moe-expert-tiles-ungated-v1 requires a positive rank-three shape");
+        throw ArtifactError("moe-expert-tiles-ungated-v2 requires a positive rank-three shape");
     }
     if (shape[1] % kChunkK != 0 || shape[2] % kChunkK != 0) {
         throw ArtifactError(
-            "moe-expert-tiles-ungated-v1 requires hidden and intermediate divisible by 128");
+            "moe-expert-tiles-ungated-v2 requires hidden and intermediate divisible by 128");
     }
 
     ExpertTilesGeometry out;

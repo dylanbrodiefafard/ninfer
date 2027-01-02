@@ -45,7 +45,7 @@ enum class StorageLayout {
     RowScaleV1,
     MoeExpertTilesV1,
     RowGroupScaleV1,
-    MoeExpertTilesUngatedV1,
+    MoeExpertTilesUngatedV2,
 };
 
 enum class ResourceEncoding {
@@ -120,8 +120,8 @@ RowGroupScaleGeometry row_group_scale_geometry(NumericFormat format,
 
 // moe-expert-tiles-v1 over [experts, hidden, intermediate]: per expert, gate|up chunks of 16 gate
 // and 16 up rows by 128 K, then down chunks of 32 rows by 128 K, padded to 256 bytes.
-// moe-expert-tiles-ungated-v1 has no gate: up chunks of 32 up rows by 128 K, then the down chunks;
-// gate_up_chunks then counts the up chunks.
+// moe-expert-tiles-ungated-v2 has no gate: up chunks of 32 up rows by 128 K, which gate_up_chunks
+// counts, then the down matrix column by column in the bytes of down_chunks chunks.
 struct ExpertTilesGeometry {
     std::uint64_t experts        = 0;
     std::uint64_t hidden         = 0;

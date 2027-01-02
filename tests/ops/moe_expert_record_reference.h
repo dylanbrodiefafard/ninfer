@@ -146,6 +146,37 @@ inline std::uint32_t read_u32(const std::vector<std::uint8_t>& bytes, std::size_
     return value;
 }
 
+// The down plane of an MXFP4G32 record: column by column, the codes of 128-row groups as 8-byte
+// words of the rows g + 8 m; then the scales of each row group by 128-column chunk, lane and m.
+inline void pack_columns(const Canonical& expert, std::vector<std::uint8_t>& record,
+                         std::size_t plane) {
+    const auto rows  = static_cast<std::size_t>(expert.geometry.hidden);
+    const auto width = static_cast<std::size_t>(expert.geometry.intermediate);
+    std::size_t at   = plane;
+    for (std::size_t k = 0; k < width; ++k) {
+        for (std::size_t first = 0; first < rows; first += 128) {
+            for (std::size_t g = 0; g < 8; ++g) {
+                for (std::size_t m = 0; m < 16; m += 2) {
+                    const auto code = [&](std::size_t step) {
+                        return expert.codes[2][(first + g + 8 * step) * width + k];
+                    };
+                    record[at++] = static_cast<std::uint8_t>(code(m) | (code(m + 1) << 4));
+                }
+            }
+        }
+    }
+    for (std::size_t first = 0; first < rows; first += 128) {
+        for (std::size_t chunk = 0; chunk < width / 128; ++chunk) {
+            for (std::size_t lane = 0; lane < 32; ++lane) {
+                for (std::size_t m = 0; m < 16; ++m) {
+                    const std::size_t row = first + lane / 4 + 8 * m;
+                    record[at++] = expert.scales[2][row * (width / 32) + 4 * chunk + lane % 4];
+                }
+            }
+        }
+    }
+}
+
 // Packer: walks the physical layout (plane, tile, chunk, lane, unit) and writes every byte.
 inline std::vector<std::uint8_t> pack_record(const Canonical& expert) {
     const MoeGeometry& geometry          = expert.geometry;
@@ -161,6 +192,10 @@ inline std::vector<std::uint8_t> pack_record(const Canonical& expert) {
         const int tiles  = down ? geometry.hidden / 32 : gate_up_tiles;
         const int chunks = down ? geometry.intermediate / 128 : geometry.hidden / 128;
         const int first  = down ? gate_up_tiles * (geometry.hidden / 128) : 0;
+        if (down && mxfp4) {
+            pack_columns(expert, record, static_cast<std::size_t>(first) * unit);
+            continue;
+        }
         for (int tile = 0; tile < tiles; ++tile) {
             for (int q = 0; q < chunks; ++q) {
                 const std::size_t base = static_cast<std::size_t>(first + tile * chunks + q) * unit;
@@ -248,6 +283,18 @@ inline CodeAndScale read_record(const std::vector<std::uint8_t>& record, MoeExpe
     const bool by_32 = down || !gated;
     const int tile   = by_32 ? row / 32 : row / 16;
     const int rho    = by_32 ? row % 32 : row % 16 + (matrix == 1 ? 16 : 0);
+    if (down && codec == MoeExpertCodec::Mxfp4G32) {
+        const std::size_t plane = static_cast<std::size_t>(planes) * 2176;
+        const int group = row / 128, g = row % 8, m = row % 128 / 8;
+        const std::uint8_t byte =
+            record[plane + static_cast<std::size_t>(k) * (geometry.hidden / 2) +
+                   static_cast<std::size_t>(64 * group + 8 * g + m / 2)];
+        const std::uint8_t scale =
+            record[plane + static_cast<std::size_t>(geometry.hidden / 2) * geometry.intermediate +
+                   static_cast<std::size_t>(512 * (group * qi + k / 128) +
+                                            16 * (4 * g + k % 128 / 32) + m)];
+        return {static_cast<std::uint8_t>((m % 2) != 0 ? byte >> 4 : byte & 0xF), scale};
+    }
     const int chunks = down ? qi : qh;
     const int q = k / 128, kappa = k % 128, c = kappa / 32, i = kappa % 32;
     const int lane = 4 * (rho % 8) + c, unit = rho / 8;

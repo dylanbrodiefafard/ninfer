@@ -3,7 +3,7 @@
 The input is the Mistral-format `NemoChonk-Nano-95B-A7B-Preview` checkpoint (`params.json`,
 `tekken.json` and the `consolidated-*.safetensors` shards). The MXFP8 matrices are encoded from
 their BF16 weights (`mxfp8.py`), the MXFP4 routed experts are the checkpoint's bytes rearranged
-into `moe-expert-tiles-ungated-v1` records, the MTP draft head is an NVFP4 encoding of the output
+into `moe-expert-tiles-ungated-v2` records, the MTP draft head is an NVFP4 encoding of the output
 head (`tools/convert/common/nvfp4_quantize.py`), and every other tensor is an exact copy of its
 source words (BF16 logits and GDP gate parameters widened exactly to FP32). The contract is
 `docs/maintainer/mistral5-nano-artifact.md`. Everything runs on the CPU.
@@ -69,7 +69,7 @@ from .inventory import (
 )
 from .validate import validate_artifact
 
-RECIPE_ID = "mistral5_nano_mxfp4_mxfp8-v3"
+RECIPE_ID = "mistral5_nano_mxfp4_mxfp8-v4"
 ENCODERS = {
     "mxfp8": "UE8M0 ceil-power-of-two scale per 1x32 block (stored qscale_weight checked equal), "
     "E4M3FN round-to-nearest-even codes from the BF16 weight",

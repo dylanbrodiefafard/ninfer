@@ -27,6 +27,8 @@ inline constexpr std::int64_t kMoeChunkK          = 128;
 inline constexpr std::int64_t kMoeF3ChunkBytes    = 1664;
 inline constexpr std::int64_t kMoeNvfp4ChunkBytes = 2304;
 inline constexpr std::int64_t kMoeMxfp4ChunkBytes = 2176;
+// Rows that one group of code words of an MXFP4G32 down plane covers.
+inline constexpr std::int64_t kMoeColumnGroupRows = 128;
 inline constexpr std::int64_t kMoeRecordAlignment = 256;
 
 [[nodiscard]] constexpr std::int64_t moe_expert_chunk_bytes(MoeExpertCodec codec) {

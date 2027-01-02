@@ -114,6 +114,7 @@ struct WorkspaceBytes {
     std::size_t sorted;
     std::size_t weights;
     std::size_t gated;
+    std::size_t active;
     std::size_t x_codes;
     std::size_t x_scales;
     std::size_t gated_codes;
@@ -128,13 +129,19 @@ constexpr WorkspaceBytes workspace_bytes(const MoeGeometry& geometry, std::int32
     const auto hidden       = static_cast<std::size_t>(geometry.hidden);
     const auto intermediate = static_cast<std::size_t>(geometry.intermediate);
     const bool a8           = profile == MoeActivationProfile::A8;
-    const auto max_jobs     = static_cast<std::size_t>(detail::moe_experts_max_jobs(
-        geometry, tokens, detail::moe_experts_token_tile(tokens, profile)));
+    const std::int32_t tile = detail::moe_experts_token_tile(tokens, profile);
+    const auto max_jobs =
+        static_cast<std::size_t>(detail::moe_experts_max_jobs(geometry, tokens, tile));
+    const auto active_rows =
+        static_cast<std::size_t>(detail::moe_experts_active_rows(geometry, tokens, tile));
     return {max_jobs * sizeof(detail::MoeJob),
             sizeof(detail::MoeJobSchedule),
             assignments * sizeof(std::int32_t),
             assignments * sizeof(float),
             assignments * intermediate * sizeof(std::uint16_t),
+            geometry.record_codecs == MoeRecordCodecs::Mxfp4G32
+                ? active_rows * (intermediate / 32) * sizeof(std::uint32_t)
+                : 0,
             a8 ? rows * hidden : 0,
             a8 ? rows * sizeof(float) : 0,
             a8 ? assignments * intermediate : 0,
@@ -148,9 +155,9 @@ constexpr std::size_t workspace_total(const MoeGeometry& geometry, std::int32_t 
                                       MoeActivationProfile profile) {
     const WorkspaceBytes bytes = workspace_bytes(geometry, tokens, profile);
     return align_up(bytes.jobs) + align_up(bytes.schedule) + align_up(bytes.sorted) +
-           align_up(bytes.weights) + align_up(bytes.gated) + align_up(bytes.x_codes) +
-           align_up(bytes.x_scales) + align_up(bytes.gated_codes) + align_up(bytes.gated_scales) +
-           bytes.contributions;
+           align_up(bytes.weights) + align_up(bytes.gated) + align_up(bytes.active) +
+           align_up(bytes.x_codes) + align_up(bytes.x_scales) + align_up(bytes.gated_codes) +
+           align_up(bytes.gated_scales) + bytes.contributions;
 }
 
 } // namespace
@@ -251,6 +258,7 @@ void run(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
     scratch.sorted   = static_cast<std::int32_t*>(carve(bytes.sorted));
     scratch.weights  = static_cast<float*>(carve(bytes.weights));
     scratch.gated    = static_cast<std::uint16_t*>(carve(bytes.gated));
+    if (bytes.active > 0) { scratch.active = static_cast<std::uint32_t*>(carve(bytes.active)); }
     if (profile == MoeActivationProfile::A8) {
         scratch.x_codes      = static_cast<std::uint8_t*>(carve(bytes.x_codes));
         scratch.x_scales     = static_cast<float*>(carve(bytes.x_scales));

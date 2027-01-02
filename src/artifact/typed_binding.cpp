@@ -36,7 +36,7 @@ StorageLayout storage_layout_for(NumericFormat format) {
     case NumericFormat::FP8_E4M3FN_G32_UE8M0:
         return StorageLayout::RowGroupScaleV1;
     case NumericFormat::E2M1G32_UE8M0:
-        return StorageLayout::MoeExpertTilesUngatedV1;
+        return StorageLayout::MoeExpertTilesUngatedV2;
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -239,7 +239,7 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
             "materialized_weight: NVFP4 requires target-validated weight and input divisors");
     }
     if (storage_layout_for(format) == StorageLayout::MoeExpertTilesV1 ||
-        storage_layout_for(format) == StorageLayout::MoeExpertTilesUngatedV1) {
+        storage_layout_for(format) == StorageLayout::MoeExpertTilesUngatedV2) {
         throw std::invalid_argument("materialized_weight: routed-expert records are not matrices");
     }
     if (storage_layout_for(format) == StorageLayout::ContiguousLeV1) {

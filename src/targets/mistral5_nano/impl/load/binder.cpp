@@ -213,7 +213,7 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     // Records are read from the file into their residency slots, not materialized.
     constexpr ops::MoeGeometry kMoe = Geometry::moe;
     const ObjectHandle records      = binder.require_tensor(
-        kRecords, NumericFormat::E2M1G32_UE8M0, artifact::StorageLayout::MoeExpertTilesUngatedV1,
+        kRecords, NumericFormat::E2M1G32_UE8M0, artifact::StorageLayout::MoeExpertTilesUngatedV2,
         std::array<std::uint64_t, 3>{u64(Geometry::routed_layers * kMoe.experts), u64(kMoe.hidden),
                                      u64(kMoe.intermediate)});
     binder.validate_only(records);

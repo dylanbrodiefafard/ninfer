@@ -48,7 +48,8 @@ enum class MoeActivationProfile : std::uint8_t { A16, A8 };
  * words are little-endian.
  *
  *   gate|up plane  chunk (r, q) at (QH r + q) B,         r in [0,R), q in [0,QH)
- *   down plane     chunk (r, q) at (P + QI r + q) B,     r in [0,H/32), q in [0,QI)
+ *   down plane     chunk (r, q) at (P + QI r + q) B,     r in [0,H/32), q in [0,QI); an MXFP4G32
+ *                  record has a column plane of the same bytes at P B instead (below)
  *
  * Chunk (r, q) covers 32 local rows rho in [0,32) and K = 128 q + kappa, kappa in [0,128). In the
  * gate|up plane of a SwiGlu geometry local row rho < 16 is gate row 16 r + rho and rho >= 16 is up
@@ -75,14 +76,22 @@ enum class MoeActivationProfile : std::uint8_t { A16, A8 };
  *                                nibble) and 32 c + 8 j + 2 b + 1 (high nibble)
  * The value is the E2M1 code times its E4M3 scale.
  *
- * MXFP4G32 chunk. Each (rho_k, c) is one unit of 32 K sharing one UE8M0 scale byte s.
+ * MXFP4G32 up chunk. Each (rho_k, c) is one unit of 32 K sharing one UE8M0 scale byte s.
  *   byte 4 L + k                 the unit's scale byte s (bytes [0,128))
  *   byte 128 + 16 (32 j + L) + 4 k + b, j in [0,4), b in [0,4)
  *                                E2M1 codes of row rho_k at K offset 32 c + 8 j + 2 b (low
  *                                nibble) and 32 c + 8 j + 2 b + 1 (high nibble)
- * The value is the E2M1 code times 2^(s - 127). s is in [2, 252], so every value is a normal BF16
- * (zero included); a record with another scale byte is a precondition violation whose values are
- * unspecified.
+ * MXFP4G32 down plane. Columns are contiguous, so that a column whose activations are all zero is
+ * skipped without reading its codes. Row 128 R + g + 8 m (R in [0,H/128), g in [0,8), m in [0,16)),
+ * byte offsets from the plane:
+ *   byte (H/2) k + 64 R + 8 g + b, b in [0,8)
+ *                                E2M1 codes of column k in the rows m = 2 b (low nibble) and
+ *                                m = 2 b + 1 (high nibble)
+ *   byte (H/2) I + 512 (QI R + q) + 16 (4 g + c) + m
+ *                                scale byte s of the row for columns 128 q + 32 c .. +31
+ * In both planes the value is the E2M1 code times 2^(s - 127). s is in [2, 252], so every value is
+ * a normal BF16 (zero included); a record with another scale byte is a precondition violation whose
+ * values are unspecified.
  *
  * Every decoded matrix value is multiplied by the expert's FP32 matrix scale for that matrix.
  */

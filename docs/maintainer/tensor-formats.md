@@ -157,7 +157,7 @@ One format may have more than one deliberately supported layout, but every layou
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous-le-v1` for direct words, `row-split-k128-v1` for grouped signed-integer formats, and
 `blockscale-k16-m128x4-v1` for `NVFP4`, `row-scale-v1` and `row-group-scale-v1` for the FP8
-formats, and `moe-expert-tiles-v1` and `moe-expert-tiles-ungated-v1` for the routed-expert
+formats, and `moe-expert-tiles-v1` and `moe-expert-tiles-ungated-v2` for the routed-expert
 formats. Their byte order, plane packing, padding, swizzle, divisor placement, and alignment rules
 belong to the layout registry, not to these thirteen numeric formats.
 
@@ -419,7 +419,7 @@ W[n,k] = decode_e2m1(c[n,k]) * 2^(s[n,g] - 127)
 
 Scale bytes are admitted only in `[2, 252]`, where every represented value is a normal BF16 value
 or zero. There is no matrix multiplier: an Op that takes per-matrix multipliers receives ones. The
-only registered layout is `moe-expert-tiles-ungated-v1`, in which one tensor holds whole ungated
+only registered layout is `moe-expert-tiles-ungated-v2`, in which one tensor holds whole ungated
 experts (up and down matrices). The producer copies codes and scales from the source checkpoint
 without requantizing them.
 

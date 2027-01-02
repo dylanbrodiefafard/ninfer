@@ -27,7 +27,8 @@ namespace ninfer::ops::detail {
 // more tokens than the tile has several jobs, and each reads its record (over PCIe when it is
 // host-resident); since a token's k ids are distinct an expert holds at most T tokens, so
 // every A16 expert has a single job up to T = 16, the decode and verification range. The A8
-// profile serves prefill and has only the 64-token tile.
+// profile serves prefill and has only the 64-token tile. The down projection of an MXFP4G32
+// geometry at C = 16 does not use the jobs: it reads a record's active columns once per token.
 [[nodiscard]] constexpr std::int32_t moe_experts_token_tile(std::int32_t tokens,
                                                             MoeActivationProfile profile) {
     if (profile == MoeActivationProfile::A8) { return 64; }
@@ -50,6 +51,14 @@ moe_experts_shared_jobs(const MoeGeometry& geometry, std::int32_t tokens, std::i
     const std::int32_t routed  = geometry.top_k * tokens;
     const std::int32_t experts = std::min(geometry.experts, routed);
     return (routed + experts * (tile - 1)) / tile + moe_experts_shared_jobs(geometry, tokens, tile);
+}
+
+// Rows of MoeExpertsWorkspace::active for T tokens and token tile C: the sorted positions at C =
+// 16, whose down projection selects columns by token, else the jobs.
+[[nodiscard]] constexpr std::int32_t
+moe_experts_active_rows(const MoeGeometry& geometry, std::int32_t tokens, std::int32_t tile) {
+    return tile == 16 ? moe_experts_slots(geometry) * tokens
+                      : moe_experts_max_jobs(geometry, tokens, tile);
 }
 
 // One job: up to C assignments of one expert, contiguous in the sorted assignment list.
@@ -89,15 +98,17 @@ inline constexpr std::int32_t kMoeMaxRowTiles =
     static_cast<std::int32_t>(kFlashNextMoe.hidden / kMoeChunkRows);
 
 // Device-side schedule of one call:
-//   job_count  jobs before the deferred ones, and all jobs (equal without a deferral)
-//   next_item  per matmul launch, the count of work-item claims issued so far: claim w takes item
-//              w while w is below the launch's item count (zeroed by the grouping kernel; see
-//              moe_expert_matmul_kernel)
-//   arrivals   decode route only: per down row tile, the down CTAs that have stored their
-//              contributions (zeroed by the decode gate|up kernel; see moe_decode_kernel)
+//   job_count    jobs before the deferred ones, and all jobs (equal without a deferral)
+//   assignments  sorted positions in use
+//   next_item    per matmul launch, the count of work-item claims issued so far: claim w takes item
+//                w while w is below the launch's item count (zeroed by the grouping kernel; see
+//                moe_expert_matmul_kernel)
+//   arrivals     decode route only: per down row tile, the down CTAs that have stored their
+//                contributions (zeroed by the decode gate|up kernel; see moe_decode_kernel)
 // The grouping kernel writes job_count and next_item before any matmul launch.
 struct MoeJobSchedule {
     std::int32_t job_count[2];
+    std::int32_t assignments;
     std::int32_t next_item[kMoeMatmulLaunches];
     std::int32_t arrivals[kMoeMaxRowTiles];
 };
@@ -116,6 +127,10 @@ struct MoeJobSchedule {
 //   gated          BF16 [ST][I]: the activation result (SiLU(G x) * U x, or act(U x) without a
 //                  gate) of the assignment at each sorted position (the decode route, which has no
 //                  sorted list: of assignment a at row a)
+//   active         U32 [moe_experts_active_rows(geometry, T, C)][I/32], MXFP4G32 geometries only
+//                  (else null): bit b of word w is set when the activation result of intermediate
+//                  row 32 w + b is nonzero for the assignment at a sorted position (C = 16, a row
+//                  per position) or for some assignment of a job (wider tiles, a row per job)
 //   contributions  [ST][H]: weight * E(x) of assignment a at row a, computed in FP32 and
 //                  stored as FP32 (`contributions`) when T <= kMoeFp32ContributionMaxTokens,
 //                  else rounded once to BF16 (`contributions_bf16`); the other pointer is null
@@ -129,6 +144,7 @@ struct MoeExpertsWorkspace {
     std::int32_t* sorted              = nullptr;
     float* weights                    = nullptr;
     std::uint16_t* gated              = nullptr;
+    std::uint32_t* active             = nullptr;
     float* contributions              = nullptr;
     std::uint16_t* contributions_bf16 = nullptr;
     std::uint8_t* x_codes             = nullptr;

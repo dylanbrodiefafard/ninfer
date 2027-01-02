@@ -124,7 +124,7 @@ StorageLayout parse_layout(std::string_view name) {
     if (name == "row-scale-v1") { return StorageLayout::RowScaleV1; }
     if (name == "moe-expert-tiles-v1") { return StorageLayout::MoeExpertTilesV1; }
     if (name == "row-group-scale-v1") { return StorageLayout::RowGroupScaleV1; }
-    if (name == "moe-expert-tiles-ungated-v1") { return StorageLayout::MoeExpertTilesUngatedV1; }
+    if (name == "moe-expert-tiles-ungated-v2") { return StorageLayout::MoeExpertTilesUngatedV2; }
     throw ArtifactError("unknown tensor layout: " + std::string(name));
 }
 
@@ -497,7 +497,7 @@ Reader::tensor_content_identity(std::span<const TensorContentSelection> selectio
             break;
         }
         case StorageLayout::MoeExpertTilesV1:
-        case StorageLayout::MoeExpertTilesUngatedV1:
+        case StorageLayout::MoeExpertTilesUngatedV2:
             // Rank three; the rank-two row check above already rejected it.
             throw ArtifactError("expert records have no row selection: " + tensor->name);
         }

@@ -1,5 +1,7 @@
 // Public benchmark of one routed-expert layer (ninfer::ops::moe_experts) at a registered geometry,
-// Qwen3.8-Flash-Next (the default) or Qwen4-35B-A3B (--geometry qwen4).
+// Qwen3.8-Flash-Next (the default), Qwen4-35B-A3B (--geometry qwen4) or Mistral 5 Nano
+// (--geometry nano, whose DRAM figures count whole records although the down projection reads only
+// the columns that some token activates).
 //
 // Every routed expert has its own record (Flash-Next: 32 of the 512 in NVFP4G16, the rest in F3G32,
 // close to the chosen mix; Qwen4: all 256 in NVFP4G16); the shared expert is in VRAM, an NVFP4G16
@@ -38,6 +40,7 @@
 #include "ninfer_bench_common.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -61,6 +64,7 @@ constexpr double kRtx5090SustainedReadGBs = 1674.5;
 constexpr double kPcieMappedReadGBs = 48.0;
 
 double shared_expert_bytes(const ops::MoeGeometry& geometry) {
+    if (!geometry.has_shared_expert()) { return 0.0; }
     if (geometry.shared_codec == ops::MoeSharedCodec::Nvfp4Record) {
         return static_cast<double>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16));
     }
@@ -105,8 +109,49 @@ Weight fp8_weight(void* payload, std::int32_t rows, std::int32_t inputs) {
     return weight;
 }
 
+// The first columns of Nano's synthetic up matrices, which shift every up row's product below zero.
+constexpr int kNanoShiftColumns = 64;
+
+// One Nano record for every expert. The up codes are random except for the value -1 in the shift
+// columns, and every block scale is 1. With nano_input's activations an up product is normal with
+// a mean of -0.82 standard deviations, so 21% of the clamped ReLU² results are nonzero, as on
+// recorded coding-agent routes (22%). The down bytes, 0x7F, are a valid code pair and scale alike.
+std::vector<std::uint8_t> nano_record() {
+    constexpr auto kChunk = static_cast<std::size_t>(ops::kMoeMxfp4ChunkBytes);
+    constexpr auto& kG    = ops::kNanoMoe;
+    std::vector<std::uint8_t> record(static_cast<std::size_t>(kG.record_bytes(kG.base_codec())),
+                                     0x7F);
+    std::mt19937 rng(5);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (std::int64_t chunk = 0; chunk < kG.gate_up_chunks(); ++chunk) {
+        for (std::size_t i = 128; i < kChunk; ++i) {
+            const auto column = static_cast<std::int64_t>((i - 128) / 16 % 4) * 32 +
+                                chunk % kG.gate_up_k_chunks() * ops::kMoeChunkK;
+            record[static_cast<std::size_t>(chunk) * kChunk + i] =
+                column < kNanoShiftColumns ? std::uint8_t{0xAA}
+                                           : static_cast<std::uint8_t>(byte(rng));
+        }
+    }
+    return record;
+}
+
+// BF16 [768, tokens]: 1 in the shift columns, standard normal values in the others.
+DeviceBuffer nano_input(int tokens) {
+    const std::int32_t hidden = ops::kNanoMoe.hidden;
+    std::mt19937 rng(17);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<std::uint16_t> x(static_cast<std::size_t>(hidden) * tokens);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        const float value = static_cast<int>(i % hidden) < kNanoShiftColumns ? 1.0F : normal(rng);
+        x[i]              = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value) >> 16);
+    }
+    DeviceBuffer buffer(x.size() * sizeof(std::uint16_t));
+    buffer.copy_from_host(x.data(), buffer.bytes);
+    return buffer;
+}
+
 double flops_per_assignment(const ops::MoeGeometry& geometry) {
-    return 2.0 * 3.0 * geometry.hidden * geometry.intermediate;
+    return 2.0 * (geometry.gated() ? 3.0 : 2.0) * geometry.hidden * geometry.intermediate;
 }
 
 ops::MoeExpertCodec codec_of(const ops::MoeGeometry& geometry, int expert) {
@@ -313,14 +358,14 @@ Timing measure(const Point& point, const Stores& stores) {
     std::vector<std::int64_t> host_table(experts);
     std::size_t slot_offset = 0;
     for (int expert = 0; expert < experts; ++expert) {
-        const auto index      = static_cast<std::size_t>(expert);
-        const std::size_t off = stores.records.offsets[index];
-        const auto tag        = static_cast<std::uintptr_t>(codec_of(geometry, expert));
-        const auto device     = reinterpret_cast<std::uintptr_t>(stores.device) + off;
-        const auto mapped     = reinterpret_cast<std::uintptr_t>(stores.mapped) + off;
-        const bool host       = point.host[index] || point.deferred[index];
-        table[index]          = static_cast<std::int64_t>((host ? mapped : device) | tag);
-        host_table[index]     = static_cast<std::int64_t>(mapped | tag);
+        const auto index         = static_cast<std::size_t>(expert);
+        const std::size_t off    = stores.records.offsets[index];
+        const std::uintptr_t tag = codec_of(geometry, expert) == ops::MoeExpertCodec::F3G32;
+        const auto device        = reinterpret_cast<std::uintptr_t>(stores.device) + off;
+        const auto mapped        = reinterpret_cast<std::uintptr_t>(stores.mapped) + off;
+        const bool host          = point.host[index] || point.deferred[index];
+        table[index]             = static_cast<std::int64_t>((host ? mapped : device) | tag);
+        host_table[index]        = static_cast<std::int64_t>(mapped | tag);
         if (point.deferred[index]) {
             std::uintptr_t slot = device;
             if (point.fill) {
@@ -348,7 +393,9 @@ Timing measure(const Point& point, const Stores& stores) {
             static_cast<std::size_t>(std::count(point.ids.begin(), point.ids.end(), expert)));
     }
 
-    DeviceBuffer x = make_bf16(static_cast<std::size_t>(geometry.hidden) * tokens);
+    DeviceBuffer x = geometry == ops::kNanoMoe
+                         ? nano_input(tokens)
+                         : make_bf16(static_cast<std::size_t>(geometry.hidden) * tokens);
     DeviceBuffer y(static_cast<std::size_t>(geometry.hidden) * tokens * sizeof(std::uint16_t));
     DeviceBuffer ids_d(point.ids.size() * sizeof(std::int32_t));
     DeviceBuffer weights_d(weights.size() * sizeof(float));
@@ -373,18 +420,21 @@ Timing measure(const Point& point, const Stores& stores) {
         bank.shared_record = Tensor(
             stores.shared_record->p, DType::U8,
             {static_cast<std::int32_t>(geometry.record_bytes(ops::MoeExpertCodec::Nvfp4G16))});
-    } else {
+    } else if (geometry.has_shared_expert()) {
         const std::int32_t h = geometry.hidden;
         const std::int32_t i = geometry.intermediate;
         bank.shared_gate     = fp8_weight(stores.shared_fp8[0].p, i, h);
         bank.shared_up       = fp8_weight(stores.shared_fp8[1].p, i, h);
         bank.shared_down     = fp8_weight(stores.shared_fp8[2].p, h, i);
     }
-    bank.shared_matrix_scales = Tensor(stores.shared_scales->p, DType::FP32, {3});
+    if (geometry.has_shared_expert()) {
+        bank.shared_matrix_scales = Tensor(stores.shared_scales->p, DType::FP32, {3});
+    }
     Tensor x_t(x.p, DType::BF16, {geometry.hidden, tokens});
     Tensor ids_t(ids_d.p, DType::I32, {top_k, tokens});
     Tensor weights_t(weights_d.p, DType::FP32, {top_k, tokens});
-    Tensor shared_t(shared_d.p, DType::FP32, {tokens});
+    Tensor shared_t;
+    if (geometry.has_shared_expert()) { shared_t = Tensor(shared_d.p, DType::FP32, {tokens}); }
     Tensor y_t(y.p, DType::BF16, {geometry.hidden, tokens});
 
     const Stream stream;
@@ -414,9 +464,10 @@ Timing measure(const Point& point, const Stores& stores) {
         result.cold =
             measure_cold_graph(graph, *stores.flush, stream.get(), stores.warmup, stores.repeat);
     }
-    const double seconds = result.cold.median_us * 1.0e-6;
-    result.tflop_per_second =
-        flops_per_assignment(geometry) * (top_k + 1) * tokens / seconds / 1.0e12;
+    const double seconds    = result.cold.median_us * 1.0e-6;
+    result.tflop_per_second = flops_per_assignment(geometry) *
+                              (top_k + (geometry.has_shared_expert() ? 1 : 0)) * tokens / seconds /
+                              1.0e12;
     return result;
 }
 
@@ -496,8 +547,10 @@ void run_decode_point(int tokens, int lanes_option, int mapped, const Stores& st
         point.deferred[static_cast<std::size_t>(routed[i])] = true;
     }
     print(point, stores.geometry, "deferred", measure(point, stores));
-    point.fill = true;
-    print(point, stores.geometry, "filled", measure(point, stores));
+    if (stores.geometry != ops::kNanoMoe) { // whose Program fills by DMA
+        point.fill = true;
+        print(point, stores.geometry, "filled", measure(point, stores));
+    }
     point.fill     = false;
     point.host     = point.deferred;
     point.deferred = std::vector<bool>(stores.geometry.experts, false);
@@ -559,8 +612,10 @@ int main(int argc, char** argv) {
                     geometry = ops::kFlashNextMoe;
                 } else if (name == "qwen4") {
                     geometry = ops::kQwen4Moe;
+                } else if (name == "nano") {
+                    geometry = ops::kNanoMoe;
                 } else {
-                    throw std::invalid_argument("--geometry is flash-next or qwen4");
+                    throw std::invalid_argument("--geometry is flash-next, qwen4 or nano");
                 }
             } else if (arg == "--config" && i + 1 < argc) {
                 const std::string_view name(argv[++i]);
@@ -569,7 +624,7 @@ int main(int argc, char** argv) {
                 configs = {configs[index]};
             } else {
                 throw std::invalid_argument(
-                    "usage: ninfer_moe_experts_bench [--geometry flash-next|qwen4] "
+                    "usage: ninfer_moe_experts_bench [--geometry flash-next|qwen4|nano] "
                     "[--suite placement|decode] [--tokens T] [--lanes L] "
                     "[--config 0..2] [--activations a16|a8|both] [--mapped M] [--repeat N] "
                     "(placement "
@@ -594,6 +649,12 @@ int main(int argc, char** argv) {
         // Record contents only need finite values: E4M3 scale and code bytes of 0x11 decode to
         // small normal numbers in both codecs.
         std::vector<std::uint8_t> pattern(bytes, 0x11);
+        if (geometry == ops::kNanoMoe) {
+            const std::vector<std::uint8_t> record = nano_record();
+            for (const std::size_t offset : stores.records.offsets) {
+                std::ranges::copy(record, pattern.begin() + static_cast<std::ptrdiff_t>(offset));
+            }
+        }
         DeviceBuffer device_store(bytes);
         device_store.copy_from_host(pattern.data(), bytes);
         PinnedHost mapped_store(bytes);
