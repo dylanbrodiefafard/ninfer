@@ -1231,8 +1231,8 @@ depends on the identity:
   demand: the helper can still serve their routes, so mirrors alone do not justify evicting
   retained KV.
 - **mistral5-nano:** the routable records outside the VRAM slots
-  (`ExpertResidency::copyable_records`), rounded up to extents (45 copy slots per 408-page,
-  26,112-token extent) and bounded by the flex region. These records normally outnumber the
+  (`ExpertResidency::copyable_records`), rounded up to extents (8 copy slots per 408-page,
+  26,112-token extent, or 9 with the MTP head) and bounded by the flex region. These records normally outnumber the
   region's copy slots, so the demand is the whole region. With any nonzero headroom the condition
   below then always holds, and every expired nonexempt lane is evicted; with headroom 0, expiry
   stops only once every extent is lendable.

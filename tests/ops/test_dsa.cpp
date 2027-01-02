@@ -13,6 +13,8 @@
 // pages belong to no lane, and the oracles read a lane's state gathered back into slot order.
 #include "core/arena.h"
 #include "ninfer/ops/dsa.h"
+#include "ops/launcher/dsa.h"
+#include "ops/launcher/sparse_attention.h"
 #include "ops/moe_a8_activation_reference.h"
 #include "ops/op_tester.h"
 #include "ops/sanitizer_scope.h"
@@ -1315,8 +1317,43 @@ int invalid_argument_cases() {
     return failures;
 }
 
+// The workspace sizes bound every narrower call and shorter prefix, which a caller that sizes one
+// workspace for a range of calls relies on.
+int verify_workspace_bounds() {
+    int failures = 0;
+    for (const std::int32_t queries : {1, 12, 32, 300}) {
+        for (const std::int32_t visible : {4096, 94080, 409600}) {
+            const std::size_t select  = ops::dsa_index_select_workspace_bytes(queries, visible);
+            const std::size_t attend  = ops::dsa_selected_attention_workspace_bytes(queries, kTopK);
+            std::size_t select_needed = 0;
+            std::size_t attend_needed = 0;
+            for (std::int32_t q = 1; q <= queries; ++q) {
+                const std::int32_t splits = ops::detail::sparse_attention_splits(1, q, kTopK);
+                if (splits > 1) {
+                    attend_needed = std::max(attend_needed, static_cast<std::size_t>(q) * 16 *
+                                                                static_cast<std::size_t>(splits) *
+                                                                258 * sizeof(float));
+                }
+                for (std::int32_t v = ops::kDsaTopK + 64; v <= visible; v += 4096) {
+                    const auto chunk =
+                        static_cast<std::size_t>(ops::detail::dsa_score_chunk_queries(q, v));
+                    select_needed = std::max(select_needed,
+                                             chunk * static_cast<std::size_t>(v) * sizeof(float));
+                }
+            }
+            if (select < select_needed || attend < attend_needed) {
+                std::cout << "FAIL workspace bounds at " << queries << " queries, " << visible
+                          << " tokens\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 int run_full() {
-    int failures = append_case();
+    int failures = verify_workspace_bounds();
+    failures += append_case();
     // Two rows over both lanes plus padding, a lane outside the table and a slot past
     // max_visible_tokens; prefixes at and around the 2048 boundary and up to 9001 tokens, which a
     // select CTA cluster per query holds in shared memory.
@@ -1386,7 +1423,8 @@ int run_full() {
 
 // Reduced cases covering every kernel once for compute-sanitizer.
 int run_sanitizer() {
-    int failures = append_case();
+    int failures = verify_workspace_bounds();
+    failures += append_case();
     failures += select_case("sanitizer", 3072, 3000, {-1, 7, 2999, 2500}, {0, 1}, 501U);
     // Two queries past one CTA's shared memory: a select CTA cluster per query.
     failures += select_case("sanitizer cluster", 9216, 9100, {9099, 8500}, {1}, 503U, 5);

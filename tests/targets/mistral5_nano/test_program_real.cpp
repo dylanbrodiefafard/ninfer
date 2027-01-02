@@ -346,7 +346,7 @@ int lend_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
         failures += ok ? 0 : 1;
     };
     expect(extents.extents() == kLendExtents && extents.lendable_extents() == kLendExtents &&
-               program.experts().copy_slots() == kLendExtents * extents.slots_per_extent() &&
+               program.experts().copy_slots() >= kLendExtents * extents.slots_per_extent() &&
                program.experts().held_copy_slots() == program.experts().copy_slots(),
            "every extent starts with the residency");
     const auto copy_hits = [&program] {

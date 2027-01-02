@@ -170,9 +170,9 @@ void dsa_state_append(const Tensor& kv, const Tensor& index_key, const Tensor& k
                       DsaPagedState& state, DsaRowCache& cache, cudaStream_t stream);
 
 /**
- * Workspace bytes of dsa_index_select for `queries` = W*B packed query columns whose visible
- * prefixes are at most max_visible_tokens long. Zero when no query can see more than kDsaTopK
- * tokens.
+ * Workspace bytes that suffice for every dsa_index_select of at most `queries` = W*B packed query
+ * columns whose visible prefixes are at most max_visible_tokens long. Zero when no query can see
+ * more than kDsaTopK tokens.
  */
 [[nodiscard]] std::size_t dsa_index_select_workspace_bytes(std::int32_t queries,
                                                            std::int32_t max_visible_tokens);
@@ -258,8 +258,8 @@ void dsa_row_fetch(const Tensor& selected_ids, const Tensor& selected_count, con
                    cudaStream_t stream);
 
 /**
- * Workspace bytes of dsa_selected_attention for `queries` = W*B packed query columns and S
- * selected-id slots per query.
+ * Workspace bytes that suffice for every dsa_selected_attention of at most `queries` = W*B packed
+ * query columns and S selected-id slots per query.
  */
 [[nodiscard]] std::size_t dsa_selected_attention_workspace_bytes(std::int32_t queries,
                                                                  std::int32_t selected_slots);

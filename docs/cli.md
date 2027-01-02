@@ -439,14 +439,19 @@ memory; or, when the pool is smaller than the remainder, only in the artifact, r
 Startup places its MTP head's records in VRAM first when it drafts (every draft step routes
 through them) and last when it does not. VRAM is a cache: a decode, verification or draft call
 copies up to 20 routed host records per MoE layer into it while the block's mixer runs, each in
-place of the record with the lowest use score, a use count that halves every 32 rounds. A cached
+place of the record with the lowest use score: a use count that halves every 8 rounds plus a tenth
+of one that halves every 128. A cached
 record that also has a host slot is overwritten; one that only VRAM holds must first be copied to
 the host, which slows the uploads decode waits for (56 GB/s alone, 32 GB/s beside such copies on
-Gen5 x16), so the choice counts that copy as one more use. Prefill reads host records in place. KV
-pages that no request reserves extend that cache:
+Gen5 x16), so the choice counts that copy as one more use. Prefill copies the host records with the
+most routes into 128 slots for the call and reads the others in place. Between prefill steps, 96 of
+those slots and the device memory that only prefill needs (activations, workspace and the lane's key
+and value rows, about 1.6 GiB at the default chunk and 409,600 tokens of context) hold copies of host
+records for decode. KV pages that no request reserves extend that cache further:
 the pool lends whole extents of them (26,112 tokens; one record per sparse-attention layer, 8
 or, with the MTP head, 9 per extent) as copy slots that hold copies of host records, and takes an
-extent back, dropping its copies, before a request maps its pages. A routed host record then fills
+extent back before a request maps its pages. Copies with more use than records elsewhere in the
+cache move over those first; the others are dropped. A routed host record then fills
 a free copy slot or replaces a record of either kind. Copy slots are also what lets
 most replacements skip the copy to the host. When requests fill the pool and few remain, an
 `--expert-ram-capacity` about 5,000 MiB above the default host pool takes over that role. Serve

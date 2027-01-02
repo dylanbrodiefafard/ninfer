@@ -25,6 +25,39 @@ Tested Git revisions:
 - Adaptive chain controller, Qwen4-35B-A3B DFlash2 and Mistral 5 Nano MTP: `0776f7783`.
 - Mistral 5 Nano output head in host memory: against `e631d43bf`.
 - Sparse-attention token selection on tensor cores: against `88606c152`.
+- Mistral 5 Nano decode rounds: against `35adb3580`.
+
+## Mistral 5 Nano decode rounds (2027-01-01)
+
+Four changes against `35adb3580`, after which a GPU timeline of steady decode at four lanes puts
+2.5–3.2 ms of each 13 ms round in copies of host experts that the round waits for, and most of the
+rest in wide matrix products:
+
+- Memory that only prefill needs, and prefill's staging slots, hold copies of host experts between
+  prefill steps: 903 copy slots instead of 279 with an idle KV pool.
+- The cache replaces records by a use count that halves every 8 rounds plus a tenth of one that
+  halves every 128.
+- A MoE block routes before its mixer, so its expert copies start while the mixer runs.
+- The experts' down plane is stored by columns (`moe-expert-tiles-ungated-v2`), and the decode-width
+  kernel reads only the columns whose intermediate value is nonzero, token by token, so that a
+  token's result does not depend on the rest of the batch. Artifacts converted earlier must be
+  converted again.
+
+Workload: recorded coding-agent sessions, `--max-context 409600 --max-concurrency 8 --kv-capacity
+819200 --spec mtp --draft-tokens 3 --adaptive-draft`, on an RTX 5090. The same turns replayed at once,
+with prompts of 98,000 (four lanes) and 95,000 tokens (eight) on average:
+
+| | Base | New |
+|---|---:|---:|
+| Four lanes, seconds for 52 turns | 36.1, 37.1, 37.5 | 33.4, 35.4 |
+| Four lanes, decode tok/s | 333, 292, 335 | 362, 357 |
+| Four lanes, expert hit rate in decode | 94.4–94.5% | 95.9% |
+| Eight lanes, seconds for 72 turns | 45.5, 43.2 | 40.5, 36.4 |
+| Eight lanes, decode tok/s | 342, 343 | 360, 422 |
+
+The runs sample different text and choose different draft widths, so single runs differ by up to 20%.
+In rounds of four lanes at a fixed two drafts, without any prefill, a round takes 12.7 ms against
+14.6.
 
 ## Sparse-attention token selection (2026-12-31)
 

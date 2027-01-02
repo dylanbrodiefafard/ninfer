@@ -80,7 +80,8 @@ inline void log_program_startup(const Program& program, const ProgramOptions& op
     std::clog << "mistral5 routed experts: " << experts.vram_slots() << " VRAM slots ("
               << ExpertResidency::kSpareSlots << " spares), " << experts.host_slots()
               << " pinned host slots of " << ExpertResidency::kRecords << " records, "
-              << program.extents().slot_addresses().size() << " copy slots in "
+              << experts.copy_slots() << " copy slots, "
+              << program.extents().slot_addresses().size() << " of them in "
               << program.extents().extents() << " KV extents of "
               << program.extents().extent_pages() * kPageTokens << " tokens\n";
     if (options.draft_tokens > 0) {

@@ -83,10 +83,10 @@ struct SampledRows {
 
 /**
  * Runs lanes' tokens through the Geometry::blocks blocks and the head on one compute stream. At
- * every MoE block the router reads the block-start streams, so the block's routed ids are copied
- * to the host on a control stream while the mixer and the shared expert are enqueued; the host then
- * waits for them and the ExpertResidency prepares the block's table (and, in a decode-width call,
- * its promotions) before the routed experts are enqueued.
+ * every MoE block the router reads the block-start streams, so the block starts with its routing
+ * and the routed ids reach the host while the mixer runs; the host then waits for them and the
+ * ExpertResidency prepares the block's table (and, in a decode-width call, its promotions) before
+ * the routed experts are enqueued.
  *
  * A prefill chunk wider than kSubChunkTokens runs block by block over sub-chunks of at most that
  * width: at each MoE block every sub-chunk is routed first, the mixers then run sub-chunk after
@@ -97,13 +97,12 @@ struct SampledRows {
  * final hidden states span the chunk; every other activation and the workspace are sized for one
  * sub-chunk.
  *
- * A block's work that does not depend on its main-stream work runs concurrently on a side stream:
- * the routing (the shortcut read, the router, the routed ids and the latent input) beside the
- * mixer, the GDP z|a|b projection and gating beside the q|k|v projection, the attention and
- * indexer queries beside the key/value append, and the shared expert beside the routed experts.
- * The side work runs the same Ops on the same inputs, so the result does not depend on the
- * overlap. The main stream waits for every side segment before the block ends and before any
- * main-stream write to what the segment reads, so completing the main stream completes all work.
+ * Two pieces of a block's work run on a side stream: the copy of the residency's operands beside
+ * the mixer and the shared expert beside the routed experts. They run the same Ops on the same
+ * inputs, so the result does not depend on the overlap. The main stream waits for both before the
+ * block ends and before any main-stream write to what they read, so completing the main stream
+ * completes all work. Short kernels gain nothing there: one that becomes ready beside a wide
+ * projection waits until the projection leaves the device.
  *
  * A sampled or verified column's logits come from the NVFP4 head; ops::rescore_logits then replaces
  * the best of them, chosen among the column's eligible tokens, by the BF16 head's. The
@@ -113,12 +112,13 @@ struct SampledRows {
  * under the configuration that samples them. Draft steps take the NVFP4 head's argmax, and score()
  * uses the BF16 head alone.
  *
- * The model and the state must outlive the object, which owns the chunk-wide activations of calls
- * of up to max(max_chunk_tokens, state.lanes() * kVerifyWidth) columns, the other activations for
- * max(min(max_chunk_tokens, kSubChunkTokens), state.lanes() * kVerifyWidth) columns, the head's
- * logits for max(kScoreColumns, state.lanes() * kVerifyWidth) columns, the routed-expert, attention
- * and sampling workspace, the side stream's projection workspace, and the pinned staging of each
- * call's inputs and results. Calls come from one thread; each returns with its device work
+ * The model and the state must outlive the object, which owns the head's logits for
+ * max(kScoreColumns, state.lanes() * kVerifyWidth) columns, the pinned staging of each call's
+ * inputs and results, and the scratch: the activations, the workspaces and a prefill call's window
+ * of its lane's K|V rows. The scratch is one allocation sized for the widest prefill chunk at the
+ * lane capacity, and each call lays it out for its own width from the start. What lies beyond a
+ * round's layout serves the ExpertResidency as copy slots (scratch_slots) except while a prefill
+ * call needs it. Calls come from one thread; each returns with its device work
  * enqueued, and the sampling calls and score() return with it complete. Argument errors throw
  * std::invalid_argument before any work is enqueued; a CUDA failure throws and leaves the involved
  * lanes' state unspecified (they must be closed).
@@ -226,10 +226,19 @@ public:
 
     [[nodiscard]] std::int32_t max_chunk_tokens() const noexcept { return max_chunk_tokens_; }
 
-    [[nodiscard]] std::size_t activation_bytes() const noexcept { return activation_bytes_; }
+    // Device bytes of the activations at the widest call, and of the rest of the scratch.
+    [[nodiscard]] std::size_t activation_bytes() const {
+        return persistent_bytes_ + scratch_layout(max_columns_, 0).activation_bytes;
+    }
 
-    [[nodiscard]] std::size_t workspace_bytes() const noexcept {
-        return workspace_.capacity() + (side_workspace_ ? side_workspace_->capacity() : 0);
+    [[nodiscard]] std::size_t workspace_bytes() const {
+        return scratch_.bytes - scratch_layout(max_columns_, 0).activation_bytes;
+    }
+
+    // The scratch beyond a round's layout as record-sized slots, lowest first: the residency's
+    // scratch copy slots, of which a prefill call takes those its layout reaches.
+    [[nodiscard]] std::span<std::byte* const> scratch_slots() const noexcept {
+        return scratch_slots_;
     }
 
 private:
@@ -281,6 +290,35 @@ private:
         Tensor latent_mixed;  // BF16 [moe.hidden,T]
         Tensor latent_normed; // BF16 [moe.hidden,T]
     };
+
+    // The scratch of a call of some number of token columns whose prefill attention reads some
+    // number of K|V rows (none in a round): the activations in declaration order, the main and the
+    // side stream's workspace, then the row window, each from a 256-byte boundary.
+    struct ScratchLayout {
+        std::size_t activation_bytes      = 0;
+        std::size_t workspace_offset      = 0;
+        std::size_t workspace_bytes       = 0;
+        std::size_t side_workspace_offset = 0;
+        std::size_t side_workspace_bytes  = 0;
+        std::size_t window_codes_offset   = 0;
+        std::size_t window_scales_offset  = 0;
+        std::size_t bytes                 = 0;
+    };
+
+    // Columns every round's scratch is laid out at, so that the round's calls and settle_round
+    // share their activations.
+    [[nodiscard]] std::int32_t round_columns() const noexcept {
+        return state_.lanes() * kVerifyWidth;
+    }
+    template <class Visit>
+    static void visit_activations(std::int32_t columns, Visit&& visit);
+    [[nodiscard]] ScratchLayout scratch_layout(std::int32_t columns, std::int32_t rows) const;
+    // Points full_, the workspaces and the row window at the layout.
+    void bind_scratch(const ScratchLayout& layout, std::int32_t columns, std::int32_t rows);
+    // Start a call: exchange the scratch the call needs or frees with the residency, whose copies
+    // live in the rest, and lay the scratch out. Both precede the call's first write to it.
+    void begin_prefill(std::int32_t columns, std::int32_t rows, ExpertResidency& experts);
+    void begin_round(ExpertResidency& experts);
 
     // Where a pass's GDP state goes. InPlace advances the lane slots (a prefill chunk or a decode
     // round). Recorded, for a speculative round (lane == -1), reads the lane slots, leaves its
@@ -355,7 +393,7 @@ private:
 
     // The activations of the pass columns [first, first + count): the chunk-wide activations'
     // columns there, and the first `count` columns of every other one. Requires count <=
-    // max_sub_columns_ and first + count <= max_columns_.
+    // kSubChunkTokens and first + count <= the columns of the bound layout.
     [[nodiscard]] Activations columns(std::int32_t first, std::int32_t count) const;
     [[nodiscard]] Tensor allocate(DType dtype, std::initializer_list<std::int32_t> shape);
     // Device views of an Ingress or Egress field.
@@ -405,17 +443,16 @@ private:
     // Orders the main stream after the side work that `done` was last recorded after.
     void wait_side(const CudaEvent& done);
     void gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass& pass, Activations& a);
-    // A sparse-MQA mixer over `dsa` reading a.x_mix: attention_query forks the queries onto the
-    // side stream, attention_append writes the pass's key, value and indexer-key rows at its
-    // slots, and attention_read waits for the queries, selects and attends, leaving the output
-    // projection in a.mixer_update. A round reads the selected rows from the layer's row cache,
-    // which it fills first; a prefill chunk reads them from the State's row window, where
-    // run_blocks stages the lane's prefix, because its many queries select most of it.
+    // A sparse-MQA mixer over `dsa` reading a.x_mix: attention_query projects the queries,
+    // attention_append writes the pass's key, value and indexer-key rows at its slots, and
+    // attention_read selects and attends, leaving the output projection in a.mixer_update. A round
+    // reads the selected rows from the layer's row cache, which it fills first; a prefill chunk
+    // reads them from row_window_, where run_blocks stages the lane's prefix, because its many
+    // queries select most of it.
     void attention_append(const AttentionWeights& w, DsaLayer& dsa, const Pass& pass,
                           Activations& a);
     void attention_read(const AttentionWeights& w, DsaLayer& dsa, const Pass& pass, Activations& a);
-    // The query projection of a.x_mix, and the indexer query when selection reads it, on the side
-    // stream; queried_ completes after them.
+    // The query projection of a.x_mix, and the indexer query when selection reads it.
     void attention_query(const AttentionWeights& w, const Pass& pass, Activations& a);
     // The MTP head's stem for the pass's columns, hidden BF16 [H,T] and token ids I32 [T]:
     // x0 = projection([norm_e(embed(token)); norm_h(hidden)]) into the first [H,T] of a.streams'
@@ -428,10 +465,8 @@ private:
     void mtp_finish(const Pass& pass, Activations& a, ExpertResidency& experts, Tensor& out);
     void relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update,
                   Queue queue);
-    // On the side stream: routes a sub-chunk from its shortcut read, computes its latent input,
-    // and writes its ids to the pinned host buffer at its first column; ids_ready_ is recorded
-    // after them. The caller forks the side stream after the shortcut's producer and waits for the
-    // segment before the latent's consumer.
+    // Routes a sub-chunk from its shortcut read, writes its ids to the pinned host buffer at its
+    // first column, with ids_ready_ recorded after them, and computes its latent input.
     void route(const MoeWeights& w, Activations& a, std::int32_t first);
     // Waits for the routed ids of the pass's first `columns` columns (ids_ready_) and prepares the
     // residency's table for routed layer `layer` over all of them.
@@ -451,12 +486,17 @@ private:
     State& state_;
     cudaStream_t stream_           = nullptr;
     std::int32_t max_chunk_tokens_ = 0;
-    // Columns of the chunk-wide activations, and of the sub-chunk activations and workspace.
-    std::int32_t max_columns_     = 0;
-    std::int32_t max_sub_columns_ = 0;
+    std::int32_t max_columns_      = 0; // of the widest call
     std::vector<DeviceBuffer> buffers_;
-    std::size_t activation_bytes_ = 0;
+    std::size_t persistent_bytes_ = 0; // of buffers_
+    // The activations, workspaces and K|V row window of the current call (ScratchLayout).
+    ScratchLayout round_layout_;
+    DeviceBuffer scratch_;
+    std::vector<std::byte*> scratch_slots_;
+    bool round_scratch_ = true; // laid out for rounds
     Activations full_{};
+    // A prefill call's device copy of its lane's K|V rows in the current layer (State::stage_rows).
+    ops::DsaRows row_window_;
     Tensor logits_; // BF16 [kVocabRows, max(kScoreColumns, lanes * kVerifyWidth)]
     // Device images of Ingress and Egress, and score()'s per-column targets and results.
     Tensor ingress_device_;
@@ -489,7 +529,7 @@ private:
     std::int32_t round_rows_ = 0;
     WorkspaceArena workspace_;
     // The side stream and its projection workspace (see the class comment), absent when no side
-    // projection takes the A8 route at any supported width.
+    // projection takes the A8 route at the bound layout's width, as in every round.
     CudaStream side_stream_;
     std::optional<WorkspaceArena> side_workspace_;
     PinnedHostBuffer ingress_;
@@ -499,12 +539,8 @@ private:
     // Completes when the latest route's ids are in host_expert_ids_.
     CudaEvent ids_ready_{cudaEventDisableTiming};
     CudaEvent uploaded_{cudaEventDisableTiming};
-    // fork_side's record on the main stream, and the side segments' completions: the routing, the
-    // GDP gating, the attention queries and the shared expert.
+    // fork_side's record on the main stream, and the shared expert's completion on the side stream.
     CudaEvent forked_{cudaEventDisableTiming};
-    CudaEvent routed_{cudaEventDisableTiming};
-    CudaEvent gated_{cudaEventDisableTiming};
-    CudaEvent queried_{cudaEventDisableTiming};
     CudaEvent shared_done_{cudaEventDisableTiming};
 };
 

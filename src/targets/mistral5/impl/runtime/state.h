@@ -64,9 +64,6 @@ struct DsaLayer {
  *   row caches   per DSA layer an ops::DsaRowCache of kCachedRows rows per lane: the device copies
  *                a round's attention reads. Everything that replaces a lane's rows without
  *                dsa_state_append (open, unpack_continuation, copy_prefix) resets its caches.
- *   row window   an ops::DsaRows window of lane_capacity rows, shared by every layer: the device
- *                copy of one lane's whole prefix in one layer, which a prefill chunk's attention
- *                reads instead of the cache (stage_rows).
  *   lane_ids     I32 [4,lanes] holding lane l at element 4 l: the I32 [1] selector tensors of
  *                one-lane calls, each 16-byte aligned as the DSA Ops require.
  *   token_counts I32 [kVocabRows,lanes]: column l counts the tokens lane l sampled at positive
@@ -230,14 +227,13 @@ public:
     [[nodiscard]] DsaLayer& mtp_dsa();
     [[nodiscard]] MtpLaneState& mtp_lane(std::int32_t lane);
 
-    // Copies `lane`'s K|V rows of slots [first, first + count) in `layer` into the row window. The
-    // window keeps the rows of one lane and layer at a time: a caller stages every slot its queries
-    // can select after the last write of those slots on `stream`. Throws std::invalid_argument for
-    // slots outside the lane's mapped pages.
+    // Copies `lane`'s K|V rows of slots [first, first + count) in `layer` into the same rows of
+    // `window`, whose map is null: the device copy of one lane's prefix in one layer, which a
+    // prefill chunk's attention reads instead of the row cache. The caller stages every slot its
+    // queries can select after the last write of those slots on `stream`. Throws
+    // std::invalid_argument for slots outside the window or the lane's mapped pages.
     void stage_rows(const DsaLayer& layer, std::int32_t lane, std::int32_t first,
-                    std::int32_t count, cudaStream_t stream);
-
-    [[nodiscard]] const ops::DsaRows& row_window() const noexcept { return row_window_; }
+                    std::int32_t count, const ops::DsaRows& window, cudaStream_t stream);
 
     // I32 [1] holding `lane`, 16-byte aligned.
     [[nodiscard]] Tensor lane_id(std::int32_t lane) const;
@@ -275,7 +271,6 @@ private:
     std::unique_ptr<PagedKVPool> pool_;
     // The attention blocks' DSA layers, then the MTP head's when the drafter is enabled.
     std::array<DsaLayer, Geometry::attention_blocks.size() + 1> dsa_{};
-    ops::DsaRows row_window_;
     Tensor lane_ids_;
     Tensor token_counts_;
     Tensor allowed_;

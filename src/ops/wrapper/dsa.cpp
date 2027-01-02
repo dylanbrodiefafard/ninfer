@@ -205,9 +205,12 @@ constexpr std::size_t head_bytes(std::int32_t queries) {
     return static_cast<std::size_t>(queries) * kDsaIndexHeads * sizeof(float);
 }
 
+// The scores of one query chunk. This bounds every narrower call and shorter prefix, whose chunk
+// may fill more of kDsaScoreBytes than the widest call's whole queries do.
 constexpr std::size_t score_bytes(std::int32_t queries, std::int32_t max_visible_tokens) {
-    return static_cast<std::size_t>(detail::dsa_score_chunk_queries(queries, max_visible_tokens)) *
-           static_cast<std::size_t>(max_visible_tokens) * sizeof(float);
+    const std::size_t query_bytes = static_cast<std::size_t>(max_visible_tokens) * sizeof(float);
+    return std::min(static_cast<std::size_t>(queries) * query_bytes,
+                    std::max(detail::kDsaScoreBytes, query_bytes));
 }
 
 std::size_t attention_accumulator_bytes(std::int32_t queries, std::int32_t splits) {
@@ -389,10 +392,15 @@ std::size_t dsa_selected_attention_workspace_bytes(std::int32_t queries,
         throw std::invalid_argument(
             "dsa_selected_attention_workspace_bytes: queries or selected_slots out of range");
     }
-    const std::int32_t splits = detail::sparse_attention_splits(1, queries, selected_slots);
-    if (splits == 1) { return 0; }
-    return align_up(attention_accumulator_bytes(queries, splits)) +
-           align_up(attention_stats_bytes(queries, splits));
+    // Fewer queries split further, so the bytes are not monotone in them.
+    std::size_t capacity = 0;
+    for (std::int32_t count = 1; count <= queries; ++count) {
+        const std::int32_t splits = detail::sparse_attention_splits(1, count, selected_slots);
+        if (splits == 1) { continue; }
+        capacity = std::max(capacity, align_up(attention_accumulator_bytes(count, splits)) +
+                                          align_up(attention_stats_bytes(count, splits)));
+    }
+    return capacity;
 }
 
 void dsa_selected_attention(const Tensor& q, const Tensor& selected_ids,

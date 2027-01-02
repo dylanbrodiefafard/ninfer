@@ -66,8 +66,6 @@ struct StateLayout {
     std::optional<RecordsLayout> records;
     PagedKVPoolLayout dsa;
     std::vector<RowCacheLayout> row_caches; // per DSA layer
-    TensorRegion window_codes;
-    TensorRegion window_scales;
     TensorRegion lane_ids;
     TensorRegion token_counts;
     TensorRegion allowed;
@@ -136,10 +134,6 @@ StateLayout plan_state(std::int32_t lanes, std::int32_t lane_capacity, std::int6
             .clocks = builder.add_tensor(DType::I32, {lanes}, kAlignment, "K|V cache clocks"),
         });
     }
-    layout.window_codes =
-        builder.add_tensor(DType::U8, {kRowBytes, lane_capacity}, kAlignment, "K|V window codes");
-    layout.window_scales =
-        builder.add_tensor(DType::U8, {kRowScales, lane_capacity}, kAlignment, "K|V window scales");
     layout.lane_ids =
         builder.add_tensor(DType::I32, {kLaneIdStride, lanes}, kAlignment, "lane ids");
     layout.token_counts =
@@ -226,9 +220,6 @@ State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_
         const auto layer = static_cast<std::size_t>(block);
         dsa_.at(layer)   = bind_dsa_layer(*pool_, layout.row_caches.at(layer), span, block);
     }
-    row_window_   = ops::DsaRows{.codes  = layout.window_codes.bind(span),
-                                 .scales = layout.window_scales.bind(span),
-                                 .map    = Tensor()};
     lane_ids_     = layout.lane_ids.bind(span);
     token_counts_ = layout.token_counts.bind(span);
     allowed_      = layout.allowed.bind(span);
@@ -372,18 +363,18 @@ void State::reset_row_caches(std::int32_t lane, cudaStream_t stream) {
 }
 
 void State::stage_rows(const DsaLayer& layer, std::int32_t lane, std::int32_t first,
-                       std::int32_t count, cudaStream_t stream) {
+                       std::int32_t count, const ops::DsaRows& window, cudaStream_t stream) {
     const LaneState& state = open_lane(lane);
-    if (first < 0 || count < 0 || first > lane_capacity_ - count) {
-        throw std::invalid_argument("mistral5 State: staged rows exceed the lane capacity");
+    if (first < 0 || count < 0 || first > window.codes.ne[1] - count) {
+        throw std::invalid_argument("mistral5 State: staged rows exceed the row window");
     }
     // The codes and scales planes lead the layer's, in DsaRows order.
-    const std::array<const Tensor*, 2> window{&row_window_.codes, &row_window_.scales};
-    for (std::size_t plane = 0; plane < window.size(); ++plane) {
+    const std::array<const Tensor*, 2> planes{&window.codes, &window.scales};
+    for (std::size_t plane = 0; plane < planes.size(); ++plane) {
         copy_paged_kv_rows_to_device(
             state.pages, *pool_, layer.first_plane + plane, static_cast<std::uint32_t>(first),
             static_cast<std::uint32_t>(count),
-            static_cast<std::byte*>(window[plane]->data) + first * window[plane]->nb[1], stream);
+            static_cast<std::byte*>(planes[plane]->data) + first * planes[plane]->nb[1], stream);
     }
 }
 

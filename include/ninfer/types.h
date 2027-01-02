@@ -1119,8 +1119,8 @@ struct RoutedExpertStats {
     double file_read_seconds   = 0;
     std::uint64_t record_bytes = 0;
     std::uint32_t records      = 0;
-    // VRAM slots including the spare slots promotions and prefill staging write, the pinned host
-    // slots, and the copy slots of KV extents the pool currently lends.
+    // VRAM slots including the spare slots that promotions write, the pinned host slots, and the
+    // copy slots the cache holds now, in lent KV extents and in memory that only prefill needs.
     std::uint32_t vram_slots  = 0;
     std::uint32_t spare_slots = 0;
     std::uint32_t host_slots  = 0;

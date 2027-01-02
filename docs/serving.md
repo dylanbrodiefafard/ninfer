@@ -1277,15 +1277,16 @@ exposes its residency; for every other target these families render without samp
 counts routed records resolved per MoE layer of a forward call (one per record, however many of
 the call's tokens route to it; a prefill step's sub-chunks share its resolution), by `traffic` (`decode`: decode, verification and draft calls; `prefill`: prompt chunks and
 scoring) and by where the call read the record: `vram` (its own VRAM slot), `copy_slot` (a copy in a
-lent KV extent), `promoted` (copied from the host pool into a VRAM or copy slot for the call) or
+lent KV extent or in memory that only prefill needs), `promoted` (copied from the host pool into a
+VRAM or copy slot for the call) or
 `mapped` (read from pinned host memory in place). `ninfer_routed_expert_decode_evictions_total`
 counts decode promotions that copied a record only VRAM held to the host pool;
 `ninfer_routed_expert_file_reads_total` and `ninfer_routed_expert_file_read_seconds_total` count
 records read from the artifact because neither tier held them. `ninfer_routed_expert_slots{tier}`
-reports `vram` (including the `vram_spare` slots that promotions and prefill staging write),
-`host`, and `copy` (slots in KV extents the pool currently lends, which fall as requests take
-extents back); `ninfer_routed_expert_records` and `ninfer_routed_expert_record_bytes` size the
-model's records.
+reports `vram` (including the `vram_spare` slots that promotions write), `host`, and `copy` (slots in
+KV extents the pool currently lends, which fall as requests take extents back, and in memory that only
+prefill needs, which fall during a prefill step); `ninfer_routed_expert_records` and
+`ninfer_routed_expert_record_bytes` size the model's records.
 
 ```bash
 curl -s http://127.0.0.1:8080/metrics | head

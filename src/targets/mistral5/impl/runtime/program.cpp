@@ -95,22 +95,24 @@ void validate_sampling(const LaneSampling& sampling) {
     }
 }
 
-// The VRAM expert slots that leave kDeviceReserveBytes and the headroom of device memory free,
-// measured after every other device allocation of the Program; capped at every record plus the
-// spare promotion slots. Throws std::runtime_error when they would not exceed the spare slots.
+// The VRAM expert slots that, with the residency's staging slots, leave kDeviceReserveBytes and the
+// headroom of device memory free, measured after every other device allocation of the Program;
+// capped at every record plus the spare promotion slots. Throws std::runtime_error when they would
+// not exceed the spare slots.
 std::int32_t measured_vram_slots(std::size_t headroom_bytes) {
     std::size_t free_bytes  = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     const std::size_t reserve = Program::kDeviceReserveBytes + headroom_bytes;
     const std::size_t usable  = free_bytes > reserve ? free_bytes - reserve : 0;
-    const auto slots          = static_cast<std::int64_t>(usable / ExpertResidency::kRecordBytes);
+    const std::int64_t slots  = static_cast<std::int64_t>(usable / ExpertResidency::kRecordBytes) -
+                                ExpertResidency::kStagingSlots;
     if (slots <= ExpertResidency::kSpareSlots) {
         throw std::runtime_error(
             "mistral5 Program: " + std::to_string(usable >> 20) +
             " MiB of device memory remain for routed experts after the KV pool and the reserve, "
             "fewer than the " +
-            std::to_string(ExpertResidency::kSpareSlots + 1) +
+            std::to_string(ExpertResidency::kSpareSlots + ExpertResidency::kStagingSlots + 1) +
             " records it needs; lower --kv-capacity, the context or the concurrency");
     }
     return static_cast<std::int32_t>(
@@ -143,7 +145,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       extents_(state_.pool(), device.stream, device.copy_stream),
       vram_slots_(measured_vram_slots(options.kv_capacity_headroom_bytes)),
       experts_(model.expert_records(), vram_slots_, host_slots(options, vram_slots_), state_.mtp(),
-               extents_.slot_addresses()),
+               extents_.slot_addresses(), forward_.scratch_slots()),
       controls_(static_cast<std::size_t>(options.lanes)),
       mask_staging_(sizeof(std::uint32_t) *
                     static_cast<std::size_t>(State::kAllowedTokenWordStride) *
@@ -807,13 +809,15 @@ ProgramMemory Program::memory() const noexcept {
         .activation_bytes = forward_.activation_bytes(),
         .workspace_bytes  = forward_.workspace_bytes(),
         .resident_expert_bytes =
-            static_cast<std::size_t>(experts_.vram_slots()) * ExpertResidency::kRecordBytes,
+            static_cast<std::size_t>(experts_.vram_slots() + ExpertResidency::kStagingSlots) *
+            ExpertResidency::kRecordBytes,
         .tail_expert_bytes =
             static_cast<std::size_t>(experts_.host_slots()) * ExpertResidency::kRecordBytes,
         .file_expert_bytes =
-            static_cast<std::size_t>(ExpertResidency::kRecords -
-                                     (experts_.vram_slots() - ExpertResidency::kSpareSlots) -
-                                     experts_.host_slots()) *
+            static_cast<std::size_t>(std::max<std::int64_t>(
+                ExpertResidency::kRecords - (experts_.vram_slots() - ExpertResidency::kSpareSlots) -
+                    experts_.host_slots(),
+                0)) *
             ExpertResidency::kRecordBytes,
         .flex_cache_bytes = extents_.slot_addresses().size() * ExpertResidency::kRecordBytes,
     };

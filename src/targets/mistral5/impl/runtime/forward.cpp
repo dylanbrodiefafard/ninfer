@@ -62,14 +62,153 @@ std::int32_t checked_chunk_tokens(std::int32_t max_chunk_tokens) {
     return max_chunk_tokens;
 }
 
+// Bytes of a contiguous tensor.
+std::size_t tensor_bytes(DType dtype, std::initializer_list<std::int32_t> shape) {
+    std::size_t elements = 1;
+    for (const std::int32_t extent : shape) { elements *= static_cast<std::size_t>(extent); }
+    return elements * dtype_size(dtype);
+}
+
+constexpr std::size_t kScratchAlignment = 256;
+
+// Bytes of one K|V row's codes and scales in an ops::DsaRows window.
+constexpr std::int32_t kRowCodeBytes  = 2 * ops::kDsaHeadDim;
+constexpr std::int32_t kRowScaleBytes = 2 * ops::kDsaKvGroups;
+
 } // namespace
 
 Tensor Forward::allocate(DType dtype, std::initializer_list<std::int32_t> shape) {
-    std::size_t elements = 1;
-    for (const std::int32_t extent : shape) { elements *= static_cast<std::size_t>(extent); }
-    DeviceBuffer& buffer = buffers_.emplace_back(elements * dtype_size(dtype));
-    activation_bytes_ += buffer.bytes;
+    DeviceBuffer& buffer = buffers_.emplace_back(tensor_bytes(dtype, shape));
+    persistent_bytes_ += buffer.bytes;
     return Tensor(buffer.p, dtype, shape);
+}
+
+// Passes every activation's member, dtype and shape at `columns` token columns to `visit`. The
+// chunk-wide activations take t columns, the sub-chunk ones u.
+template <class Visit>
+void Forward::visit_activations(std::int32_t columns, Visit&& visit) {
+    const std::int32_t t = columns;
+    const std::int32_t u = std::min(columns, kSubChunkTokens);
+    visit(&Activations::token_ids, DType::I32, {t});
+    visit(&Activations::slots, DType::I32, {t});
+    visit(&Activations::embedded, DType::BF16, {kH, u});
+    visit(&Activations::streams, DType::BF16, {kH, kStreams, t});
+    visit(&Activations::x_mix, DType::BF16, {kH, u});
+    visit(&Activations::x_shortcut, DType::BF16, {kH, u});
+    visit(&Activations::x_ffn, DType::BF16, {kH, u});
+    visit(&Activations::mixer_update, DType::BF16, {kH, u});
+    visit(&Activations::ffn_update, DType::BF16, {kH, u});
+    visit(&Activations::routed, DType::BF16, {kH, u});
+    visit(&Activations::hidden, DType::BF16, {kH, t});
+    visit(&Activations::gdp_qkv, DType::BF16, {Geometry::gdp_conv_channels, u});
+    visit(&Activations::gdp_projection, DType::BF16, {ops::kGdpControlProjectionRows, u});
+    visit(&Activations::gdp_query, DType::BF16, {Geometry::gdp_query_rows, u});
+    visit(&Activations::gdp_key, DType::BF16, {Geometry::gdp_key_rows, u});
+    visit(&Activations::gdp_value, DType::BF16, {Geometry::gdp_value_rows, u});
+    visit(&Activations::gdp_decay, DType::FP32, {kGdpHeads, u});
+    visit(&Activations::gdp_beta, DType::FP32, {kGdpUpdates, kGdpHeads, u});
+    visit(&Activations::gdp_out, DType::BF16, {kGdpValueDim, kGdpHeads, u});
+    visit(&Activations::gdp_normed, DType::BF16, {Geometry::gdp_output_rows, u});
+    visit(&Activations::attention_query, DType::BF16, {ops::kDsaHeadDim, ops::kDsaQueryHeads, u});
+    visit(&Activations::attention_kv, DType::BF16, {Geometry::attention_kv_rows, u});
+    visit(&Activations::attention_out, DType::BF16, {Geometry::attention_query_rows, u});
+    visit(&Activations::index_normed, DType::BF16, {kH, u});
+    visit(&Activations::index_query, DType::BF16, {ops::kDsaIndexHeadDim, ops::kDsaIndexHeads, u});
+    visit(&Activations::index_key, DType::BF16, {ops::kDsaIndexHeadDim, u});
+    visit(&Activations::selected_ids, DType::I32, {Geometry::index_topk, u});
+    visit(&Activations::selected_count, DType::I32, {u});
+    visit(&Activations::dense_hidden, DType::BF16, {Geometry::dense_intermediate, u});
+    visit(&Activations::router_logits, DType::FP32, {kMoe.experts, u});
+    visit(&Activations::expert_ids, DType::I32, {kMoe.top_k, t});
+    visit(&Activations::route_weights, DType::FP32, {kMoe.top_k, t});
+    visit(&Activations::latent, DType::BF16, {kMoe.hidden, t});
+    visit(&Activations::latent_mixed, DType::BF16, {kMoe.hidden, u});
+    visit(&Activations::latent_normed, DType::BF16, {kMoe.hidden, u});
+}
+
+Forward::ScratchLayout Forward::scratch_layout(std::int32_t columns, std::int32_t rows) const {
+    ScratchLayout layout;
+    const auto place = [&layout](std::size_t bytes) {
+        const std::size_t offset = layout.bytes;
+        layout.bytes += (bytes + kScratchAlignment - 1) / kScratchAlignment * kScratchAlignment;
+        return offset;
+    };
+    visit_activations(columns, [&](Tensor Activations::* /*activation*/, DType dtype,
+                                   std::initializer_list<std::int32_t> shape) {
+        static_cast<void>(place(tensor_bytes(dtype, shape)));
+    });
+    layout.activation_bytes        = layout.bytes;
+    const std::int32_t sub_columns = std::min(columns, kSubChunkTokens);
+    layout.workspace_bytes         = std::max(
+        {ops::moe_experts_workspace_capacity_bytes(kMoe, sub_columns,
+                                                   ops::MoeActivationProfile::A16),
+         ops::dsa_index_select_workspace_bytes(sub_columns, state_.lane_capacity()),
+         ops::dsa_row_fetch_workspace_bytes(Geometry::index_topk, kVerifyWidth, state_.lanes()),
+         ops::dsa_selected_attention_workspace_bytes(sub_columns, Geometry::index_topk),
+         // The widest-K MXFP8 projection, the dense FFN down, bounds every projection's A8
+         // activation codes and scales.
+         ops::linear_workspace_capacity_bytes(QType::FP8_E4M3FN_G32_UE8M0, kH,
+                                              Geometry::dense_intermediate,
+                                              ops::LinearPolicy::AllowA8, 1, sub_columns),
+         ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, state_.lanes()),
+         ops::rescore_logits_workspace_bytes(kTokenDomain, state_.lanes() * kVerifyWidth),
+         ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(kTokenDomain, 1, kMaxDrafts,
+                                                                        1, state_.lanes())});
+    // The widest-K side projection, the shared expert's down, bounds the side stream's A8
+    // activation codes and scales; below the A8 threshold no side projection takes any.
+    layout.side_workspace_bytes = ops::linear_workspace_capacity_bytes(
+        QType::FP8_E4M3FN_G32_UE8M0, kH, Geometry::shared_intermediate, ops::LinearPolicy::AllowA8,
+        1, sub_columns);
+    layout.workspace_offset      = place(layout.workspace_bytes);
+    layout.side_workspace_offset = place(layout.side_workspace_bytes);
+    const auto window_rows       = static_cast<std::size_t>(rows);
+    layout.window_codes_offset   = place(window_rows * kRowCodeBytes);
+    layout.window_scales_offset  = place(window_rows * kRowScaleBytes);
+    return layout;
+}
+
+void Forward::bind_scratch(const ScratchLayout& layout, std::int32_t columns, std::int32_t rows) {
+    auto* const base = static_cast<std::byte*>(scratch_.p);
+    std::size_t at   = 0;
+    visit_activations(columns, [&](Tensor Activations::* activation, DType dtype,
+                                   std::initializer_list<std::int32_t> shape) {
+        full_.*activation = Tensor(base + at, dtype, shape);
+        at += (tensor_bytes(dtype, shape) + kScratchAlignment - 1) / kScratchAlignment *
+              kScratchAlignment;
+    });
+    workspace_ = WorkspaceArena(DeviceSpan{base + layout.workspace_offset, layout.workspace_bytes});
+    side_workspace_.reset();
+    if (layout.side_workspace_bytes > 0) {
+        side_workspace_.emplace(
+            DeviceSpan{base + layout.side_workspace_offset, layout.side_workspace_bytes});
+    }
+    row_window_ = {};
+    if (rows > 0) {
+        row_window_.codes =
+            Tensor(base + layout.window_codes_offset, DType::U8, {kRowCodeBytes, rows});
+        row_window_.scales =
+            Tensor(base + layout.window_scales_offset, DType::U8, {kRowScaleBytes, rows});
+    }
+}
+
+void Forward::begin_prefill(std::int32_t columns, std::int32_t rows, ExpertResidency& experts) {
+    const ScratchLayout layout = scratch_layout(columns, rows);
+    const std::size_t round    = round_layout_.bytes;
+    const std::size_t taken    = layout.bytes <= round
+                                     ? 0
+                                     : (layout.bytes - round + ExpertResidency::kRecordBytes - 1) /
+                                           ExpertResidency::kRecordBytes;
+    // The last slot ends below the widest layout's end, whose remainder no slot covers.
+    experts.begin_prefill(static_cast<std::int32_t>(std::min(taken, scratch_slots_.size())),
+                          stream_);
+    bind_scratch(layout, columns, rows);
+    round_scratch_ = false;
+}
+
+void Forward::begin_round(ExpertResidency& experts) {
+    experts.begin_round();
+    if (!round_scratch_) { bind_scratch(round_layout_, round_columns(), 0); }
+    round_scratch_ = true;
 }
 
 Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_tokens,
@@ -77,73 +216,18 @@ Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_to
     : model_(model), state_(state), stream_(stream),
       max_chunk_tokens_(checked_chunk_tokens(max_chunk_tokens)),
       max_columns_(std::max(max_chunk_tokens_, state.lanes() * kVerifyWidth)),
-      max_sub_columns_(
-          std::max(std::min(max_chunk_tokens_, kSubChunkTokens), state.lanes() * kVerifyWidth)),
-      workspace_(std::max(
-          {ops::moe_experts_workspace_capacity_bytes(kMoe, max_sub_columns_,
-                                                     ops::MoeActivationProfile::A16),
-           ops::dsa_index_select_workspace_bytes(max_sub_columns_, state.lane_capacity()),
-           ops::dsa_row_fetch_workspace_bytes(Geometry::index_topk, kVerifyWidth, state.lanes()),
-           ops::dsa_selected_attention_workspace_bytes(max_sub_columns_, Geometry::index_topk),
-           // The widest-K MXFP8 projection, the dense FFN down, bounds every projection's A8
-           // activation codes and scales.
-           ops::linear_workspace_capacity_bytes(QType::FP8_E4M3FN_G32_UE8M0, kH,
-                                                Geometry::dense_intermediate,
-                                                ops::LinearPolicy::AllowA8, 1, max_sub_columns_),
-           ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, state.lanes()),
-           ops::rescore_logits_workspace_bytes(kTokenDomain, state.lanes() * kVerifyWidth),
-           ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-               kTokenDomain, 1, kMaxDrafts, 1, state.lanes())})),
-      ingress_(sizeof(Ingress)), egress_(sizeof(Egress)),
+      round_layout_(scratch_layout(round_columns(), 0)),
+      scratch_(scratch_layout(max_columns_, state.lane_capacity()).bytes),
+      workspace_(DeviceSpan{scratch_.p, scratch_.bytes}), ingress_(sizeof(Ingress)),
+      egress_(sizeof(Egress)),
       tokens_(sizeof(std::int32_t) * static_cast<std::size_t>(max_columns_)),
       host_expert_ids_(sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) *
                        static_cast<std::size_t>(max_columns_)) {
-    // The widest-K side projection, the shared expert's down, bounds the side stream's A8
-    // activation codes and scales; below the A8 threshold no side projection takes any.
-    if (const std::size_t side_bytes = ops::linear_workspace_capacity_bytes(
-            QType::FP8_E4M3FN_G32_UE8M0, kH, Geometry::shared_intermediate,
-            ops::LinearPolicy::AllowA8, 1, max_sub_columns_);
-        side_bytes > 0) {
-        side_workspace_.emplace(side_bytes);
+    for (std::size_t at = round_layout_.bytes; at + ExpertResidency::kRecordBytes <= scratch_.bytes;
+         at += ExpertResidency::kRecordBytes) {
+        scratch_slots_.push_back(static_cast<std::byte*>(scratch_.p) + at);
     }
-    // Chunk-wide activations take t columns, the sub-chunk scratch u.
-    const std::int32_t t  = max_columns_;
-    const std::int32_t u  = max_sub_columns_;
-    full_.token_ids       = allocate(DType::I32, {t});
-    full_.slots           = allocate(DType::I32, {t});
-    full_.embedded        = allocate(DType::BF16, {kH, u});
-    full_.streams         = allocate(DType::BF16, {kH, kStreams, t});
-    full_.x_mix           = allocate(DType::BF16, {kH, u});
-    full_.x_shortcut      = allocate(DType::BF16, {kH, u});
-    full_.x_ffn           = allocate(DType::BF16, {kH, u});
-    full_.mixer_update    = allocate(DType::BF16, {kH, u});
-    full_.ffn_update      = allocate(DType::BF16, {kH, u});
-    full_.routed          = allocate(DType::BF16, {kH, u});
-    full_.hidden          = allocate(DType::BF16, {kH, t});
-    full_.gdp_qkv         = allocate(DType::BF16, {Geometry::gdp_conv_channels, u});
-    full_.gdp_projection  = allocate(DType::BF16, {ops::kGdpControlProjectionRows, u});
-    full_.gdp_query       = allocate(DType::BF16, {Geometry::gdp_query_rows, u});
-    full_.gdp_key         = allocate(DType::BF16, {Geometry::gdp_key_rows, u});
-    full_.gdp_value       = allocate(DType::BF16, {Geometry::gdp_value_rows, u});
-    full_.gdp_decay       = allocate(DType::FP32, {kGdpHeads, u});
-    full_.gdp_beta        = allocate(DType::FP32, {kGdpUpdates, kGdpHeads, u});
-    full_.gdp_out         = allocate(DType::BF16, {kGdpValueDim, kGdpHeads, u});
-    full_.gdp_normed      = allocate(DType::BF16, {Geometry::gdp_output_rows, u});
-    full_.attention_query = allocate(DType::BF16, {ops::kDsaHeadDim, ops::kDsaQueryHeads, u});
-    full_.attention_kv    = allocate(DType::BF16, {Geometry::attention_kv_rows, u});
-    full_.attention_out   = allocate(DType::BF16, {Geometry::attention_query_rows, u});
-    full_.index_normed    = allocate(DType::BF16, {kH, u});
-    full_.index_query     = allocate(DType::BF16, {ops::kDsaIndexHeadDim, ops::kDsaIndexHeads, u});
-    full_.index_key       = allocate(DType::BF16, {ops::kDsaIndexHeadDim, u});
-    full_.selected_ids    = allocate(DType::I32, {Geometry::index_topk, u});
-    full_.selected_count  = allocate(DType::I32, {u});
-    full_.dense_hidden    = allocate(DType::BF16, {Geometry::dense_intermediate, u});
-    full_.router_logits   = allocate(DType::FP32, {kMoe.experts, u});
-    full_.expert_ids      = allocate(DType::I32, {kMoe.top_k, t});
-    full_.route_weights   = allocate(DType::FP32, {kMoe.top_k, t});
-    full_.latent          = allocate(DType::BF16, {kMoe.hidden, t});
-    full_.latent_mixed    = allocate(DType::BF16, {kMoe.hidden, u});
-    full_.latent_normed   = allocate(DType::BF16, {kMoe.hidden, u});
+    bind_scratch(round_layout_, round_columns(), 0);
     logits_ =
         allocate(DType::BF16, {kVocabRows, std::max(kScoreColumns, state.lanes() * kVerifyWidth)});
     ingress_device_     = allocate(DType::U8, {static_cast<std::int32_t>(sizeof(Ingress))});
@@ -295,13 +379,9 @@ void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass&
     Tensor beta  = records ? records->beta.view({kGdpUpdates, kGdpHeads, columns}) : a.gdp_beta;
     const Tensor key_rows   = records ? records->key : a.gdp_key;
     const Tensor value_rows = records ? records->value : a.gdp_value;
-    // The z|a|b projection and gating run beside the q|k|v projection, which takes far longer.
-    fork_side();
-    project(a.x_mix, w.gate_decay_beta, a.gdp_projection, Queue::Side);
-    ops::gdp_gating(a.gdp_projection, w.a_log, w.dt_bias, decay, beta, side_stream_.get());
-    record_side(gated_);
+    project(a.x_mix, w.gate_decay_beta, a.gdp_projection, Queue::Main);
+    ops::gdp_gating(a.gdp_projection, w.a_log, w.dt_bias, decay, beta, stream_);
     project(a.x_mix, w.query_key_value, qkv, Queue::Main);
-    wait_side(gated_);
     if (pass.lane >= 0) {
         // One lane advances its slots in place.
         Tensor conv = state_.gdp_convolution(gdp_index, pass.lane);
@@ -371,17 +451,15 @@ void Forward::attention_append(const AttentionWeights& w, DsaLayer& dsa, const P
 void Forward::attention_query(const AttentionWeights& w, const Pass& pass, Activations& a) {
     const IndexerWeights& indexer = w.indexer;
     const std::int32_t t          = pass.columns();
-    fork_side();
     Tensor query(a.attention_query.data, DType::BF16, {Geometry::attention_query_rows, t});
-    project(a.x_mix, w.query, query, Queue::Side);
+    project(a.x_mix, w.query, query, Queue::Main);
     // Selection reads the indexer query only once some prefix exceeds the top-k.
     if (pass.max_visible > Geometry::index_topk) {
         ops::layer_norm(a.x_mix, indexer.query_norm, indexer.query_norm_bias, kIndexNormEps,
-                        a.index_normed, side_stream_.get());
+                        a.index_normed, stream_);
         Tensor index_query(a.index_query.data, DType::BF16, {Geometry::indexer_query_rows, t});
-        project(a.index_normed, indexer.query, index_query, Queue::Side);
+        project(a.index_normed, indexer.query, index_query, Queue::Main);
     }
-    record_side(queried_);
 }
 
 void Forward::attention_read(const AttentionWeights& w, DsaLayer& dsa, const Pass& pass,
@@ -392,7 +470,6 @@ void Forward::attention_read(const AttentionWeights& w, DsaLayer& dsa, const Pas
     const Tensor head_rows(static_cast<std::uint16_t*>(indexer.key_weights.data) +
                                static_cast<std::size_t>(Geometry::indexer_key_dim) * kH,
                            DType::BF16, {kH, ops::kDsaIndexHeads});
-    wait_side(queried_);
     Tensor selected_ids(a.selected_ids.data, DType::I32, {Geometry::index_topk, width, rows});
     Tensor selected_count(a.selected_count.data, DType::I32, {width, rows});
     {
@@ -416,8 +493,8 @@ void Forward::attention_read(const AttentionWeights& w, DsaLayer& dsa, const Pas
         ops::dsa_selected_attention(Tensor(a.attention_query.data, DType::BF16,
                                            {ops::kDsaHeadDim, ops::kDsaQueryHeads, width, rows}),
                                     selected_ids, selected_count, pass.lanes,
-                                    windowed ? state_.row_window() : dsa.cache.rows, heads,
-                                    workspace_, stream_);
+                                    windowed ? row_window_ : dsa.cache.rows, heads, workspace_,
+                                    stream_);
     }
     project(a.attention_out, w.output, a.mixer_update, Queue::Main);
 }
@@ -432,11 +509,10 @@ void Forward::relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden,
 
 void Forward::route(const MoeWeights& w, Activations& a, std::int32_t first) {
     const std::int32_t t = a.x_shortcut.ne[1];
-    cudaStream_t side    = side_stream_.get();
-    ops::bf16_projection(a.x_shortcut, w.router, a.router_logits, side);
+    ops::bf16_projection(a.x_shortcut, w.router, a.router_logits, stream_);
     Tensor no_shared_scale;
     ops::moe_route(a.router_logits, w.router_bias, a.expert_ids, a.route_weights, no_shared_scale,
-                   Tensor(), 1, side);
+                   Tensor(), 1, stream_);
     const std::size_t id_bytes =
         sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(t);
     // A kernel writes the ids into the mapped host buffer: a device-to-host DMA would queue behind
@@ -444,9 +520,9 @@ void Forward::route(const MoeWeights& w, Activations& a, std::int32_t first) {
     copy_device_rows_async(static_cast<std::int32_t*>(host_expert_ids_.data()) +
                                static_cast<std::size_t>(kMoe.top_k) *
                                    static_cast<std::size_t>(first),
-                           id_bytes, a.expert_ids.data, id_bytes, id_bytes, 1, side);
-    CUDA_CHECK(cudaEventRecord(ids_ready_.get(), side));
-    project(a.x_shortcut, w.latent_down, a.latent, Queue::Side);
+                           id_bytes, a.expert_ids.data, id_bytes, id_bytes, 1, stream_);
+    CUDA_CHECK(cudaEventRecord(ids_ready_.get(), stream_));
+    project(a.x_shortcut, w.latent_down, a.latent, Queue::Main);
 }
 
 PreparedExperts Forward::prepare_routed(std::int32_t layer, std::int32_t columns,
@@ -455,7 +531,7 @@ PreparedExperts Forward::prepare_routed(std::int32_t layer, std::int32_t columns
     const std::span<const std::int32_t> ids(
         static_cast<const std::int32_t*>(host_expert_ids_.data()),
         static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(columns));
-    return experts.prepare(layer, ids, traffic, stream_);
+    return experts.prepare(layer, ids, traffic, stream_, side_stream_.get());
 }
 
 void Forward::routed_update(const MoeWeights& w, const PreparedExperts& prepared, Activations& a) {
@@ -509,12 +585,9 @@ void Forward::mtp_finish(const Pass& pass, Activations& a, ExpertResidency& expe
     const std::int32_t t = pass.columns();
     const Tensor x0(a.streams.data, DType::BF16, {kH, t});
     // The routed experts read the pre-attention residual x0 (the shortcut, spec Section 6), so
-    // the routing runs on the side stream beside the attention. Nothing writes x0 before the
-    // routed update waits for it.
-    fork_side();
-    ops::rmsnorm(x0, w.shortcut_norm, Geometry::norm_eps, false, a.x_shortcut, side_stream_.get());
+    // the routing precedes the attention, which then hides the promotions.
+    ops::rmsnorm(x0, w.shortcut_norm, Geometry::norm_eps, false, a.x_shortcut, stream_);
     route(w.moe, a, 0);
-    record_side(routed_);
     attention_query(w.attention, pass, a);
     attention_read(w.attention, state_.mtp_dsa(), pass, a);
     Tensor r1(static_cast<std::uint16_t*>(a.streams.data) + static_cast<std::size_t>(kH) * t,
@@ -522,12 +595,12 @@ void Forward::mtp_finish(const Pass& pass, Activations& a, ExpertResidency& expe
     CUDA_CHECK(cudaMemcpyAsync(r1.data, x0.data, x0.bytes(), cudaMemcpyDeviceToDevice, stream_));
     ops::residual_add(a.mixer_update, r1, stream_);
     ops::rmsnorm(r1, w.ffn_norm, Geometry::norm_eps, false, a.x_ffn, stream_);
+    // The operand copy that prepare enqueues on the side stream precedes the shared expert there.
+    const PreparedExperts prepared =
+        prepare_routed(Geometry::mtp_routed_layer, t, ExpertTraffic::Decode, experts);
     fork_side();
     relu_ffn(w.moe.shared, a.x_ffn, a.dense_hidden, a.ffn_update, Queue::Side);
     record_side(shared_done_);
-    const PreparedExperts prepared =
-        prepare_routed(Geometry::mtp_routed_layer, t, ExpertTraffic::Decode, experts);
-    wait_side(routed_);
     routed_update(w.moe, prepared, a);
     ops::residual_add(a.routed, r1, stream_);
     wait_side(shared_done_);
@@ -550,19 +623,15 @@ void Forward::run_blocks(std::span<SubChunk> subs, ExpertResidency& experts) {
         const BlockWeights& w = model_.blocks.at(static_cast<std::size_t>(block));
         const FfnKind ffn     = Geometry::ffn(block);
         // The router reads the block-start streams (the shortcut), so every sub-chunk's routing
-        // runs on the side stream beside the mixers, and the host prepares the residency while
-        // they run. The mixers' first stream write waits for it, since the shortcut reads read
-        // the streams the write updates in place.
-        bool routing = ffn == FfnKind::Moe;
-        if (routing) {
-            fork_side();
+        // precedes the mixers, and the host prepares the residency while they run. On a stream
+        // beside the mixers the router would wait for their first wide projection, which fills the
+        // device, and the promotions would start that much later.
+        if (ffn == FfnKind::Moe) {
             for (SubChunk& sub : subs) {
                 ops::wide_residual_read(sub.a.streams, w.moe.shortcut_read.logits,
-                                        w.moe.shortcut_read.norm, sub.a.x_shortcut,
-                                        side_stream_.get());
+                                        w.moe.shortcut_read.norm, sub.a.x_shortcut, stream_);
                 route(w.moe, sub.a, sub.first);
             }
-            record_side(routed_);
         }
         // A sub-chunk's mixer reads the state its predecessors appended in this block.
         const bool attention   = Geometry::is_attention(block);
@@ -570,7 +639,8 @@ void Forward::run_blocks(std::span<SubChunk> subs, ExpertResidency& experts) {
         const std::int32_t gdp = attention ? -1 : gdp_index++;
         if (attention && traffic == ExpertTraffic::Prefill) {
             const Pass& chunk = subs.front().pass;
-            state_.stage_rows(*dsa, chunk.lane, 0, chunk.max_visible - chunk.width, stream_);
+            state_.stage_rows(*dsa, chunk.lane, 0, chunk.max_visible - chunk.width, row_window_,
+                              stream_);
         }
         for (SubChunk& sub : subs) {
             ops::wide_residual_read(sub.a.streams, w.mixer_read.logits, w.mixer_read.norm,
@@ -580,15 +650,11 @@ void Forward::run_blocks(std::span<SubChunk> subs, ExpertResidency& experts) {
                 attention_append(w.attention, *dsa, sub.pass, sub.a);
                 if (traffic == ExpertTraffic::Prefill) {
                     state_.stage_rows(*dsa, sub.pass.lane, sub.pass.max_visible - sub.pass.width,
-                                      sub.pass.width, stream_);
+                                      sub.pass.width, row_window_, stream_);
                 }
                 attention_read(w.attention, *dsa, sub.pass, sub.a);
             } else {
                 gdp_mixer(w.gdp, gdp, sub.pass, sub.a);
-            }
-            if (routing) {
-                wait_side(routed_);
-                routing = false;
             }
             ops::wide_residual_write(sub.a.streams, sub.a.mixer_update, Tensor(),
                                      w.mixer_write.write_logits, w.mixer_write.retention_logits,
@@ -606,13 +672,12 @@ void Forward::run_blocks(std::span<SubChunk> subs, ExpertResidency& experts) {
                                          sub.a.streams, stream_);
                 continue;
             }
-            // The shared expert runs on the side stream beside the routed experts.
+            // One table over the whole pass's routes serves every sub-chunk. Its copy on the side
+            // stream precedes the shared expert there, which runs beside the routed experts.
+            if (!prepared) { prepared = prepare_routed(moe_index++, columns, traffic, experts); }
             fork_side();
             relu_ffn(w.moe.shared, sub.a.x_ffn, sub.a.dense_hidden, sub.a.ffn_update, Queue::Side);
             record_side(shared_done_);
-            // One table over the whole pass's routes, prepared once the first shared expert is
-            // enqueued, serves every sub-chunk.
-            if (!prepared) { prepared = prepare_routed(moe_index++, columns, traffic, experts); }
             routed_update(w.moe, *prepared, sub.a);
             wait_side(shared_done_);
             ops::wide_residual_write(sub.a.streams, sub.a.routed, sub.a.ffn_update,
@@ -664,6 +729,7 @@ Tensor Forward::prefill_chunk(std::int32_t lane, std::span<const std::int32_t> t
     }
     check_tokens(tokens);
     const auto columns_count = static_cast<std::int32_t>(t);
+    begin_prefill(columns_count, first + columns_count, experts);
     wait_staging();
     std::copy(tokens.begin(), tokens.end(), static_cast<std::int32_t*>(tokens_.data()));
     upload(columns_count);
@@ -746,6 +812,7 @@ void Forward::decode(std::span<const std::int32_t> lanes, std::span<const std::i
                                     std::to_string(state_.lanes()) + " rows with one token each");
     }
     check_tokens(tokens);
+    begin_round(experts);
     wait_staging();
     Ingress& in              = ingress();
     std::int32_t max_visible = 0;
@@ -807,6 +874,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     }
     check_tokens(anchors);
     const std::int32_t width = k + 1;
+    begin_round(experts);
     wait_staging();
     Ingress& in                 = ingress();
     std::int32_t verify_visible = 0;

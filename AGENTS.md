@@ -170,14 +170,17 @@ the device memory left after the weights, KV pool, activations, workspace and a 
 a cache over a pinned host pool (`--expert-ram-capacity`, default every record outside VRAM) read
 through mapped memory, with records neither holds read from the artifact on demand. Whole 408-page
 extents of KV pages no request reserves extend that cache as copy slots holding copies of host
-records, which the pool drops when it takes an extent back. A cached record that also has a host
-slot is clean, and replacing it needs no transfer; host slots beyond the default keep VRAM records
-clean. A decode, verification or draft call promotes a routed host record into a free copy slot or
-in place of the record with the lowest use score, a use count that halves every 32 rounds, with one
-use added for a record VRAM alone holds. Such a record is copied to the host slot of the most used
-clean record, which then stays in VRAM alone. Prefill stages the host records with the most routes
-in the spare slots for one MoE layer of a prefill step, whose sub-chunks of at most 4,096 tokens
-they serve alike, and reads the others in place. Its GDP and
+records. Between prefill steps so do the memory only prefill needs (its activations, workspace and
+K|V row window beyond a round's width) and its 96 staging slots. Whoever takes copy slots back first
+moves their records with more use over the least used clean ones, within the device. A cached record
+that also has a host slot is clean, and replacing it needs no transfer; host slots beyond the default
+keep VRAM records clean. A decode, verification or draft call promotes a routed host record into a
+free copy slot or in place of the record with the lowest use score, with one use added for a record
+VRAM alone holds. The score is a use count that halves every 8 rounds plus a tenth of one that halves
+every 128. A replaced record that VRAM alone holds is copied to the host slot of the most used clean
+record, which then stays in VRAM alone. Prefill stages the host records with the most routes in the staging and spare slots for
+one MoE layer of a prefill step, whose sub-chunks of at most 4,096 tokens they serve alike, and reads
+the others in place. Its GDP and
 latent projections are MXFP8. Its sparse-attention (DSA) KV is FP8 only (`--kv-dtype fp8`, the
 CLI/server default for this identity) in a shared paged pool (automatic: every lane's context)
 whose key and value rows live in pinned host memory while the index that selects them stays in
@@ -287,7 +290,7 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/qwen4` | the Qwen4-family runtime: Program (Forward, State, expert residency: the slot cache, or the resident placement behind the leaf's resident-experts trait, optional gfx1201 helper placement/round scheduling behind the leaf's helper trait, the n-gram row codec, hash and resident-tier policy over the core row store, and the PLE row feeder), the model view, and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`: option mapping, startup, disk-identity and memory hooks); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers, and it reuses the shared Qwen3.6 frontend | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its geometry with the expert-helper trait, the package, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code, the Engine scheduler; Ops remain in `src/ops` |
 | `src/targets/qwen4_35b_a3b` | the Qwen4-35B-A3B identity, binder and `LoadedModel` (`docs/maintainer/qwen4-35b-a3b-artifact.md`), its geometry (resident experts, no helper) and compiled expert placement prior, the package and its registry entry, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
-| `src/targets/mistral5` | the Mistral 5 family runtime: Program, State (GDP slots, the shared paged DSA pool, continuation images), Forward, the two-tier expert residency (VRAM cache over a pinned host pool, extended by copy slots in lent KV extents, replacing records by decayed use and transfer cost), and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); it reuses the shared Qwen3.6 frontend in its Mistral v15 dialect | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
+| `src/targets/mistral5` | the Mistral 5 family runtime: Program, State (GDP slots, the shared paged DSA pool, continuation images), Forward, the two-tier expert residency (VRAM cache over a pinned host pool, extended by copy slots in lent KV extents and prefill memory, replacing records by decayed use and transfer cost), and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); it reuses the shared Qwen3.6 frontend in its Mistral v15 dialect | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/mistral5_nano` | the mistral5-nano identity, binder and `LoadedModel`, its geometry and compiled expert placement prior, the package and its registry entry, and its instantiation of the Mistral 5 family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, and the paged-Program `EngineProgram` (`runtime/engine/paged_program/`): the adapter that maps the ConcurrentExecutor's Program surface onto a family Program whose state is a shared paged KV pool plus per-lane continuation images (request bookkeeping, admission, retention, RAM/SSD tiers, windows, suspension), compiled once per leaf against the Program contract its impl header documents | model mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |

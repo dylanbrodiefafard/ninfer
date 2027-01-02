@@ -494,8 +494,8 @@ from device memory in one of two forms (`ops::DsaRows`):
   most one round can select (four columns of 2,048), so every selected row always fits.
   `dsa_row_fetch` copies the selected rows that are absent, replacing the least recently used;
 - a prefill chunk, whose queries together select most of the prefix, reads a window holding one lane's
-  rows of one layer by slot. `State::stage_rows` copies the prefix before the layer's first sub-chunk and
-  each sub-chunk's rows after their append.
+  rows of one layer by slot, which lies in the prefill call's scratch. `State::stage_rows` copies the
+  prefix before the layer's first sub-chunk and each sub-chunk's rows after their append.
 
 A cached row always equals the state's: `dsa_state_append` drops the slots it writes, which covers
 rejected drafts and rewinds, and opening a lane, restoring an image or forking a prefix resets the lane's
@@ -583,10 +583,11 @@ expert cache, which lends whole extents of unreserved QSA pages to its F3 slot p
 (`KvExpertExtents`, [Flash-Next plan](qwen3.8-flash-next-plan.md#kv-pages-as-expert-cache-slots-2026-11-15)),
 and the Mistral 5 Nano expert residency, which lends whole 408-page extents of unreserved DSA pages
 as copy slots holding copies of host-pool records (`KvExtents`; only the device planes of an extent
-carry slots). Nano's taking an
-extent back drops its copies and makes the compute stream wait for the promotion stream's latest
-copy; a returned slot is written only by a later decode call's promotion, which follows the host's
-wait on that call's routed ids and therefore every earlier compute-stream use of the pages. The
+carry slots). Nano's taking an extent back moves its most used copies within the device, drops the
+others and makes the compute stream wait for the promotion stream's latest copy; a returned slot is
+written only by a later decode call's promotion, which follows the host's wait on that call's routed
+ids, or by the moves of a later borrow, before which the promotion stream waits for the compute
+stream; both follow every earlier compute-stream use of the pages. The
 Flash-Next ordering contract: a run is restored, and the cache's slots over it borrowed, on the compute stream
 before any lane maps its pages; a run is withheld only when every page is free, after the compute
 stream has waited for the transfer fence of each lane that last owned those pages and after the

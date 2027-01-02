@@ -2,8 +2,9 @@
 // records carry their own index in their first and last words, so a record read from the wrong
 // place, or before the copy that brings it there completes, is caught by its stamps. Random
 // decode and prefill calls over three routed layers drive promotions, replacements of clean and
-// exclusive records, moves out of copy slots, file reads, and copy slots borrowed and returned
-// between calls, with the host pool below, at and above the size the used layers need.
+// exclusive records, moves out of copy slots, file reads, and copy slots that the KV pool and
+// prefill calls take back and return, with the host pool below, at and above the size the used
+// layers need.
 
 #include "artifact_fixture.h"
 #include "core/cuda_handles.h"
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -135,16 +137,22 @@ struct Scenario {
 };
 
 nano::ExpertResidencyStats run(const RecordBank& bank, const Scenario& scenario) {
-    const ninfer::DeviceBuffer pages(static_cast<std::size_t>(scenario.copy_slots) * kRecordBytes);
+    constexpr std::int32_t kScratch = 40;
+    const ninfer::DeviceBuffer pages(static_cast<std::size_t>(scenario.copy_slots + kScratch) *
+                                     kRecordBytes);
     std::vector<std::byte*> addresses;
-    addresses.reserve(static_cast<std::size_t>(scenario.copy_slots));
-    for (std::int32_t c = 0; c < scenario.copy_slots; ++c) {
+    addresses.reserve(pages.bytes / kRecordBytes);
+    for (std::int32_t c = 0; c < scenario.copy_slots + kScratch; ++c) {
         addresses.push_back(static_cast<std::byte*>(pages.p) +
                             static_cast<std::size_t>(c) * kRecordBytes);
     }
+    const std::span<std::byte* const> kv =
+        std::span(addresses).first(static_cast<std::size_t>(scenario.copy_slots));
+    const std::span<std::byte* const> scratch = std::span(addresses).subspan(kv.size());
     ExpertResidency experts(bank.file(), scenario.vram_slots, scenario.host_slots,
-                            nano::MtpExecution::Enabled, addresses);
+                            nano::MtpExecution::Enabled, kv, scratch);
     const ninfer::CudaStream stream;
+    const ninfer::CudaStream side;
     std::mt19937 random(20261225);
     // Squaring a uniform draw skews routes toward low ids, so scores separate as real routes do.
     const auto expert = [&] {
@@ -169,8 +177,19 @@ nano::ExpertResidencyStats run(const RecordBank& bank, const Scenario& scenario)
         const bool prefill       = call % 50 == 49;
         std::vector<std::int32_t> routes(static_cast<std::size_t>(kTopK) * (prefill ? 4096 : 6));
         std::ranges::generate(routes, expert);
-        const nano::PreparedExperts prepared = experts.prepare(
-            layer, routes, prefill ? ExpertTraffic::Prefill : ExpertTraffic::Decode, stream.get());
+        if (prefill) {
+            // The call writes the scratch slots it takes as soon as it has started.
+            const std::int32_t taken = call % 100 == 99 ? kScratch : kScratch / 4;
+            experts.begin_prefill(taken, stream.get());
+            CUDA_CHECK(cudaMemsetAsync(scratch.front(), 0xff,
+                                       static_cast<std::size_t>(taken) * kRecordBytes,
+                                       stream.get()));
+        } else {
+            experts.begin_round();
+        }
+        const nano::PreparedExperts prepared =
+            experts.prepare(layer, routes, prefill ? ExpertTraffic::Prefill : ExpertTraffic::Decode,
+                            stream.get(), side.get());
         std::ranges::sort(routes);
         routes.erase(std::ranges::unique(routes).begin(), routes.end());
         check_operands(prepared, layer, routes, stream.get(),
@@ -195,7 +214,7 @@ int main() {
         expect(small.file_reads > 0 && small.decode_evictions > 0,
                "a small host pool reads the file and evicts");
         const nano::ExpertResidencyStats no_copies =
-            run(bank, {"no copy slots", kSpares + 200, 0, kUsedRecords});
+            run(bank, {"no lent extents", kSpares + 200, 0, kUsedRecords});
         expect(no_copies.decode_evictions > 0, "exclusive records are evicted");
         const nano::ExpertResidencyStats copies =
             run(bank, {"copy slots", kSpares + 200, 120, kUsedRecords});

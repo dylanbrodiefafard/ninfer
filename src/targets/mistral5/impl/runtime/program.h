@@ -97,8 +97,9 @@ struct ProgramMemory {
     std::size_t state_bytes = 0; // GDP, paged DSA and sampling state of every lane
     // Forward activations.
     std::size_t activation_bytes = 0;
-    std::size_t workspace_bytes  = 0;
-    // Routed-expert records: the VRAM slots (spare promotion slots included), the pinned host
+    // Forward workspaces and a prefill call's K|V row window.
+    std::size_t workspace_bytes = 0;
+    // Routed-expert records: the VRAM slots (spare and staging slots included), the pinned host
     // pool read through mapped memory, and the records neither holds at startup, read from the
     // artifact file on demand.
     std::size_t resident_expert_bytes = 0;
@@ -133,7 +134,8 @@ struct RoundRows {
  * Owns the parts of the Program and wires them in dependency order: the State of every lane, the
  * Forward, the KvExtents over the State's DSA pool, then the ExpertResidency, whose VRAM slots
  * take the device memory the first two leave beyond kDeviceReserveBytes and the configured
- * headroom, whose host pool is pinned after them, and whose copy slots are the extents' slots.
+ * headroom, whose host pool is pinned after them, and whose copy slots are the extents' slots and
+ * the Forward's scratch slots.
  * Every lane operation that maps DSA pages first takes back the extents it needs
  * (KvExtents::make_room), and every one that releases pages lends fully free extents back
  * (give_back), so only pages no lane reserves hold expert copies. The model must outlive the

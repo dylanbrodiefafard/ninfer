@@ -3,7 +3,7 @@
 // The shared DSA pool's idle pages as routed-expert copy slots: whole extents of consecutive pages
 // that hold no KV are withheld from the pool and lent to the ExpertResidency, whose copy slots hold
 // copies of host-pool records, and the pool takes them back before it maps their pages. A copied
-// record keeps its durable host copy, so taking an extent back only drops copies.
+// record keeps its durable host copy, so taking an extent back transfers nothing to the host.
 
 #include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/runtime/expert_residency.h"
@@ -46,7 +46,8 @@ namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
  * for its fence and drains any disk restore the lane owns. give_back then returns fully free
  * extents after those joins and the block-table unmap of State::close or State::resize; the
  * residency writes a returned slot only from a later prepare, whose host wait on the call's routed
- * ids follows all of that compute-stream work. DSA consumers never read a slot before writing it,
+ * ids follows all of that compute-stream work, or from a later borrow, which makes the promotion
+ * stream wait for it. DSA consumers never read a slot before writing it,
  * so pages taken back hold record bytes without zeroing. Not thread-safe; the pool and the
  * residency must outlive this object.
  */
